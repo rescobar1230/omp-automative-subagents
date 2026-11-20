@@ -2,7 +2,7 @@
 
 omp port of the orchestration extension from [`rescobar1230/pi-automative-subagents`](https://github.com/rescobar1230/pi-automative-subagents) (`pi-extension/subagents`).
 
-No port code has landed yet; the port plan is still being drawn up.
+No port code has landed yet. The port plan is in [`docs/port-plan.md`](docs/port-plan.md), and work is tracked as one GitHub issue per phase (#1–#10).
 
 ## Development
 
