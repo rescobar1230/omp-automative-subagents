@@ -99,7 +99,7 @@ pi's sentinel, `.exit` sidecar and pane fields have no omp source. Rebuild `owne
 ## 6. Phases (vertical TDD slices)
 
 0. **Spikes** (throwaway, results recorded in `docs/spikes.md`):
-   - S1: does an extension tool named in a restricted child's frontmatter `tools:` get admitted? ("Extension tools cannot widen the restricted tool set.") If not, document the required agent definition change.
+   - S1: **resolved (supervisor, 2026-11-20):** yes, a restricted child may use extension tools. List them in the agent's frontmatter `tools:` (see `docs/spikes.md`).
    - S2: does `pi.events` receive `task:subagent:lifecycle` for grandchildren, and does it carry `sessionFile` and the parent agent id?
    - S3: what happens to those events after the old owner is parked, and for worker-thread-hosted children?
    - S4: is `runStructuredSubagent` reachable through `pi.pi`?
