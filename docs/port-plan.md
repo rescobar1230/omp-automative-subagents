@@ -55,9 +55,9 @@ In pi, the supervisor watches every worker pane, so a fresh owner can re-attach 
 
 Options:
 - **A. Commit only once workers are quiescent.** `commit` requires zero running workers in the registry (as observed through lifecycle events). Simple, fail-closed, and matches what CONTINUITY.md §3 already tells omp orchestrators to do. Cost: a handover waits for long-running workers.
-- **B. Capture lifecycle events and relay them.** Module state is shared across sessions in one process, so the extension instance bound to the old owner records worker lifecycle events into the registry, and the instance bound to the new owner drains them as follow-up messages. Preserves pi semantics, but depends on the retired owner's session staying live until its children finish (it may be parked after `task.agentIdleTtlMs`), and on everything sharing one process (worker threads re-import extensions; the registry is file-backed, so this works as long as every instance uses the same lock discipline).
+- **B. Capture lifecycle events and relay them.** The old owner's instance records its workers' lifecycle events into the registry (it is their direct parent, S2), and the new owner's instance drains them as follow-up messages. S3 showed this is feasible: an owner with running workers stays live and doesn't park until they finish. The registry file plus its lock is the shared channel, since module state isn't shared across worker threads.
 
-**Decision (supervisor, 2026-11-20):** A in v1. B stays a later slice once spike S3 proves the bus behaves across parking and worker threads.
+**Decision (supervisor, 2026-11-20):** A in v1. B is a later slice (#10); S3 removed its main blocker.
 
 ### 4.2 Launching the fresh owner (hard)
 pi's harness spawned the replacement process itself. An omp extension has no documented API to spawn a subagent. Options:
@@ -73,7 +73,7 @@ pi replayed a loadout snapshot so a replacement couldn't widen tools. In omp the
 omp auto-compacts and has no built-in context warnings, but the extension can build pi's parent-warning channel itself. **Decision (supervisor, 2026-11-20): keep the warnings.**
 
 - **Sampling (child side).** The extension factory is rebound into every subagent session. In a child (`ctx.agent.kind === "sub"`), sample `ctx.getContextUsage()` at `turn_end` / `agent_end` and publish `{childId, parentId, agentName, tokens, contextWindow, model, observedAt}`.
-- **Transport.** Primary: `pi.events`, the one `EventBus` shared by all extension instances in the process. Fallback, and also what lets warnings survive a reload: the same atomic per-child telemetry file pi used (`activity.ts` / `context-policy.ts` persistence), read by the parent on `ctx.setInterval`. Spike S6 decides whether the bus alone reaches children hosted on worker threads.
+- **Transport (revised by S6).** `pi.events` is per session: a child's emit never reaches its parent. The transport is the atomic per-child telemetry file pi used (`activity.ts` / `context-policy.ts` persistence), written under the parent's session artifacts directory and keyed by child id. The parent reads its direct children's files on `ctx.setInterval`; its lifecycle events tell it which ids to read. This works across worker threads and survives reloads.
 - **Delivery (parent side).** The instance whose session id equals `parentId` runs the unchanged `context-policy` thresholds and dedup: specialists warn at 256k and go urgent at 512k; orchestrators and unknown roles at 75% and 90%; rearm below 65%. It injects `pi.sendMessage({customType: "subagent_context_warning", …}, {deliverAs: "aside", triggerTurn: true})`, so a busy parent sees the warning at its next step boundary and an idle parent wakes. Warnings go to the immediate parent only, as in pi.
 - **Interaction with compaction.** A warning is useful only if it fires before omp compacts the child. Document that `compaction.threshold*` (or `task.agentCompactionThresholdOverrides[role]`) must sit above the warning threshold, or the child compacts first and the warning carries no lead time.
 - **Managed 127k trigger.** Unchanged: the owner's own session samples usage at `turn_end` and, at or above 127,000 tokens, records the intent and fences itself (`prepare`). Set `task.agentCompactionThresholdOverrides["mp-orchestrator"]` above 127k.
@@ -81,7 +81,7 @@ omp auto-compacts and has no built-in context warnings, but the extension can bu
 Why not use `write agent://<parent>`? It needs the model to act and requires `write` in the child's tool list. Warnings have to be automatic and must not depend on the child's tools.
 
 ### 4.5 Owner exit diagnostics
-pi's sentinel, `.exit` sidecar and pane fields have no omp source. Rebuild `owner.exitDiagnostics` from `lifecycle.status` and `session_shutdown`, and drop the sentinel-only reasons. The "hard kill is never observed" caveat changes: omp reports `aborted`.
+pi's sentinel, `.exit` sidecar and pane fields have no omp source. Rebuild `owner.exitDiagnostics` from the `task:subagent:lifecycle` status the supervisor receives (`completed`/`failed`/`aborted`), and drop the sentinel-only reasons. `session_shutdown` also fires when an idle agent is parked (S3), so it is not evidence of owner death. The "hard kill is never observed" caveat changes: omp reports `aborted`.
 
 ### 4.6 Supervisor identity
 "Supervisor" = `ctx.agent.kind === "main"` plus the session id recorded at establishment. A foreign main session (another omp process on the same coordination dir) is rejected by the existing session-identity checks.
@@ -91,20 +91,21 @@ pi's sentinel, `.exit` sidecar and pane fields have no omp source. Rebuild `owne
 | Tool | Who | Notes |
 | --- | --- | --- |
 | `subagent_handover` | main session (mutations); exact current owner (`status`, `reconcile`) | Same actions as pi: `establish` (new: replaces `subagent({managed})`), `prepare`, `commit`, `cancel`, `mandate`, `reconcile`, `record`, `status`, `recover`, `stop`. |
-| `subagent_ready` | current managed owner only | Same contract. |
-| `subagent_adopt` | fresh owner only | New: claims the launch token (§4.2). |
+| `subagent_ready` | current managed owner only | Same contract. S1: the tool reaches every child, so it rejects any caller other than the current owner (`ctx.agent.id` plus session id). |
+| `subagent_adopt` | fresh owner only | New: claims the launch token (§4.2). Same caller check. |
 
 `establish` binds a managed owner to the next `task` spawn of the named agent through `before_subagent_spawn` and the first `session_start` in that child.
 
 ## 6. Phases (vertical TDD slices)
 
 0. **Spikes** (throwaway, results recorded in `docs/spikes.md`):
-   - S1: **resolved (supervisor, 2026-11-20):** yes, a restricted child may use extension tools. List them in the agent's frontmatter `tools:` (see `docs/spikes.md`).
-   - S2: does `pi.events` receive `task:subagent:lifecycle` for grandchildren, and does it carry `sessionFile` and the parent agent id?
-   - S3: what happens to those events after the old owner is parked, and for worker-thread-hosted children?
-   - S4: is `runStructuredSubagent` reachable through `pi.pi`?
-   - S5: does a `tool_call` block from a parent-loaded extension apply inside a restricted child?
-   - S6: does a `pi.events` emit from a child (including one hosted on a worker thread) reach the parent's extension instance? Does `ctx.getContextUsage()` return token and window values in a subagent?
+   - Results for S1–S6 are in `docs/spikes.md` (all observed live on omp 19.0.0). Plan impact:
+   - S1: extension tools reach **every** child, even when its `tools:` list omits them. Owner-only tools gate on caller identity. The fence must also cover `write xd://<tool>`.
+   - S2: lifecycle events go to the direct parent only, and carry `sessionFile` and the dotted id. The owner records its own workers.
+   - S3: lifecycle delivery crosses worker threads. An owner can't park while workers run. `session_shutdown` fires on parking.
+   - S4: `runStructuredSubagent` is not exposed, so §4.2 A stands.
+   - S5: parent-loaded `tool_call` blocks apply in restricted children and grandchildren.
+   - S6: `getContextUsage()` works in subagents. `pi.events` is per session, so warnings use a file transport (§4.4).
 1. **Core import.** Copy `coordination`, `projection`, `verification` and the trimmed `context-policy` into `src/core/`. Replace the tmux identity with `OwnerIdentity {agentId, sessionFile, runtimeId}`. Port `phase3-coordination.test.mjs` (217 cases, core-level) to `tests/core/*.test.ts`. Gate: `npm run check` green.
 2. **Adapter skeleton.** `src/omp/extension.ts` plus a `package.json` `omp.extensions` entry (unique entry directory name, per the keep-going PORTING note). `establish`, `status`, `stop`, `mandate`, `reconcile`, `record`. Test against a fake `ExtensionAPI`/`ctx` harness (the counterpart of pi's `phase3-harness.mjs`).
 3. **Fence and worker inventory.** `tool_call` fence for owner and stop states; lifecycle bus to `registerWorker`/`finishWorker` and the event ledger; dispatch gating through `before_subagent_spawn` (`block` when the mandate or stop gate refuses).
@@ -112,7 +113,7 @@ pi's sentinel, `.exit` sidecar and pane fields have no omp source. Rebuild `owne
 5. **Context monitoring** (§4.4): child sampling, bus plus file transport, parent-side warning delivery, and the automatic 127k managed trigger. Port `context-monitoring.test.mjs`.
 6. **Exit diagnostics and milestones polish** (§4.5). Port `phase3-combined` cross-feature cases.
 7. **Live rehearsal** in a disposable project with a real `mp-orchestrator`: establish → dispatch → stop → handover → adopt → accept. Record it in `docs/verification/`.
-8. **Cutover.** Install into `~/.omp/agent/extensions/` (or `extensions:` config). Update `matt-pocock-delegation/{HANDOVER,CONTINUITY}.md` and `agents/mp-orchestrator.md`, which currently say these tools don't exist in omp. Update the README.
+8. **Cutover.** Install into `~/.omp/agent/extensions/` (or `extensions:` config). Update `matt-pocock-delegation/{HANDOVER,CONTINUITY}.md` and `agents/mp-orchestrator.md`, which currently say these tools don't exist in omp. Update the README. Frontmatter `tools:` doesn't gate extension tools (S1), so `mp-orchestrator.md` needs no tool-list change.
 9. **Optional:** handover with live workers (§4.1 B).
 
 ## 7. Out of scope
