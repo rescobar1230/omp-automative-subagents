@@ -1,6 +1,9 @@
 import type { ExtensionContext, ToolResult } from "../host.ts";
 import type { Runtime } from "../extension.ts";
 import { establish } from "./establish.ts";
+import { mandate } from "./mandate.ts";
+import { reconcile } from "./reconcile.ts";
+import { record } from "./record.ts";
 import { status } from "./status.ts";
 import { stop } from "./stop.ts";
 
@@ -32,6 +35,9 @@ export type ActionHandler = (
 /** Slices append one line each: `<action>: <handler>,`. */
 export const actions: Partial<Record<Action, ActionHandler>> = {
   establish,
+  mandate,
+  reconcile,
+  record,
   status,
   stop,
 };
