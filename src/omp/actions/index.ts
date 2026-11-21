@@ -1,5 +1,6 @@
 import type { ExtensionContext, ToolResult } from "../host.ts";
 import type { Runtime } from "../extension.ts";
+import { stop } from "./stop.ts";
 
 /** `subagent_handover` actions (plan §5). */
 export const ACTIONS = [
@@ -27,7 +28,9 @@ export type ActionHandler = (
 ) => Promise<ToolResult>;
 
 /** Slices append one line each: `<action>: <handler>,`. */
-export const actions: Partial<Record<Action, ActionHandler>> = {};
+export const actions: Partial<Record<Action, ActionHandler>> = {
+  stop: stop,
+};
 
 /** Slices append one line each: `<tool>: <handler>,`. */
 export const ownerTools: Partial<Record<OwnerTool, ActionHandler>> = {};
