@@ -156,6 +156,20 @@ Later slices code against these, and only the integrator changes them:
   - It has a second module instance that stands in for a worker thread (S3, S6).
 - **`tests/core/helpers.ts`:** temp dirs, a fake clock, and module isolation (the counterparts of pi's `local-loader`, `module-namespace` and `lifecycle-isolation`).
 
+#### 6.3.1 Known `src/core` changes for later slices
+Wave 0 copied the core with only the identity and default-root swap (C0) and trimmed the context modules to what their own ported tests used (P1). The changes below were found by diffing `main` @ `2359f01` against pi @ `747e11b`. Each is applied **by the integrator** in its own commit before the named slice is dispatched. Slices do not edit `src/core`.
+
+| # | Change | File | Needed by | Why |
+| --- | --- | --- | --- | --- |
+| K1 | Restore `agentEndWaiting()` and `agentEndDone()` on `SubagentActivityRecorder` (pi `activity.ts` 69–70, 472–481), plus their noop entries | `activity.ts` | P2, D3 | P1 kept only `sessionStart`, `turnEnd`, `modelSelect`, `sessionCompact` and `toolExecutionStart`. §4.4 samples at `agent_end` as well as `turn_end`, and pi wrote the `waiting`/`done` phase there (pi `subagent-done.ts` 317–370). Without these, the parent can't tell a parked child from a running one. |
+| K2 | Restore `sessionShutdown(reason)` and the `SubagentShutdownReason` type | `activity.ts` | P2, D5 | The telemetry file must record that a child session ended. Parking also fires `session_shutdown` (S3), so the reason has to be stored rather than read as death (§4.5). |
+| K3 | Add omp exit sources and reasons. `OWNER_EXIT_SOURCES` gains `"lifecycle"`, and `OWNER_EXIT_REASONS` gains `"lifecycle-completed"`, `"lifecycle-failed"` and `"lifecycle-aborted"`. Keep the pi values readable for old records, but stop producing them. | `coordination.ts` 701–709 and the validator at ~1150 | D5 | Today the reasons are all tmux evidence (`sentinel`, `exit-sidecar-*`, `watcher-error`). §4.5 rebuilds diagnostics from `task:subagent:lifecycle` status. `markOwnerExited` would otherwise reject or mislabel lifecycle evidence. |
+| K4 | Make worker host fields optional for omp workers. `surface`, `interactive`, `cli`, `sentinelFile` and `entryCountAtRunStart` become nullable in `WorkerRecord` (~840–862) and `validateWorker`, and the omp lifecycle id goes in `runtimeId` | `coordination.ts` | B2 | `registerWorker` requires the full pi worker shape, pane surface and sentinel file included. omp lifecycle events carry only `{id, agent, sessionFile, status, index}` (S2). Without this, B2 has to invent pane values. |
+| K5 | Owner `surface` and `HandoverRecord.paneCleanup`: leave them in place. `paneCleanup` stays optional and unused, and `surface` is written as the omp agent id. | `coordination.ts` | D2 | No change needed for v1. Recorded here so D2 doesn't remove them: old registries and the T3/T1 ported tests read them. Removing them is a separate cleanup after L2. |
+| K6 | Optional: restore `formatContextBadge` / `formatContextUsageGauge` | `context-policy.ts` | none planned | P1 dropped them along with the status widget (ctxmon 404–626). Restore them only if `status` output (A1) chooses to show a gauge, which the plan doesn't require. |
+
+K1, K2 and K4 block wave 1 slices (B2, P2), so the integrator applies them on `main` before wave 1 is dispatched. K3 lands before wave 2 (D5). Each change comes with a core test in `tests/core/` written red first. T1–T3 port pi's existing core tests against the copied core, and those must still pass after K1–K4.
+
 ### 6.4 Slices
 Test sources are pi files under `test/` at `747e11b`, given as line ranges: `coord` = `phase3-coordination.test.mjs`, `hand` = `phase3-handover.test.mjs`, `ctxmon` = `context-monitoring.test.mjs`, `comb` = `phase3-combined.test.mjs`.
 
