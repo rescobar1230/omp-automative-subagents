@@ -1,0 +1,443 @@
+/**
+ * B1: the `tool_call` fence for owner and stop states (brief, B1 split of
+ * `hand` 3828–4679). Seam: fake host `fire("tool_call")`, including
+ * `write xd://<tool>`, asserting `{block, reason}`. Registry preconditions are
+ * built with `src/core` APIs, never through sibling actions.
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, test } from "node:test";
+
+import {
+  ensureEvent,
+  establishImplementation,
+  finishWorker,
+  ownerFromInput,
+  readImplementation,
+  recordWorkerShutdown,
+  registerWorker,
+  requestStop,
+  resultEventId,
+  updateWorker,
+  type ImplementationState,
+  type WorkerRecord,
+} from "../../src/core/coordination.ts";
+import type { ToolCallEvent } from "../../src/omp/host.ts";
+import { createHarness, type FakeSession, type Harness } from "./harness.ts";
+
+const IMPL = "impl-1";
+
+function establish(h: Harness, supervisor: FakeSession, owner: FakeSession) {
+  return establishImplementation({
+    coordinationDir: h.coordinationDir,
+    implementationId: IMPL,
+    supervisorSessionId: supervisor.sessionId,
+    supervisorSessionFile: supervisor.sessionFile,
+    owner: ownerFromInput(
+      {
+        generation: 1,
+        name: owner.agentName,
+        agent: "mp-orchestrator",
+        // Invariant 2: runtimeId and surface are the omp agent id.
+        runtimeId: owner.agentId,
+        surface: owner.agentId,
+        sessionFile: owner.sessionFile,
+        sessionId: owner.sessionId,
+        activityFile: null,
+        contextStateFile: null,
+        task: "brief",
+        loadout: null,
+        ownerIdentity: { agentId: owner.agentId, sessionFile: owner.sessionFile, runtimeId: "rt-owner" },
+      },
+      1_700_000_000_000,
+    ),
+  });
+}
+
+function stop(h: Harness, supervisor: FakeSession) {
+  return requestStop({
+    coordinationDir: h.coordinationDir,
+    implementationId: IMPL,
+    supervisorSessionId: supervisor.sessionId,
+    supervisorSessionFile: supervisor.sessionFile,
+    isSubagentProcess: false,
+    reason: "operator stop",
+  });
+}
+
+/** Invariant 3 worker identity: runtimeId = workerId, K4 host fields null. */
+function workerRecord(session: FakeSession): WorkerRecord {
+  return {
+    workerId: session.agentId,
+    runId: `call-${session.agentId}`,
+    runtimeId: session.agentId,
+    name: session.agentId.split(".").at(-1) ?? session.agentId,
+    agent: "mp-worker",
+    task: "slice",
+    surface: null,
+    sessionFile: session.sessionFile,
+    sessionId: null,
+    activityFile: null,
+    contextStateFile: null,
+    loadout: null,
+    status: "running",
+    ownerGeneration: 1,
+    spawnedByWorkerId: null,
+    interactive: null,
+    cli: null,
+    sentinelFile: null,
+    entryCountAtRunStart: null,
+    startedAt: 1_700_000_000_100,
+    finishedAt: null,
+    lastResultEventId: null,
+  };
+}
+
+function register(h: Harness, session: FakeSession): WorkerRecord {
+  const worker = workerRecord(session);
+  registerWorker({ coordinationDir: h.coordinationDir, implementationId: IMPL, generation: 1, worker });
+  return worker;
+}
+
+function finish(h: Harness, worker: WorkerRecord) {
+  return finishWorker({
+    coordinationDir: h.coordinationDir,
+    implementationId: IMPL,
+    generation: 1,
+    workerId: worker.workerId,
+    expectedRunId: worker.runId,
+    resultEventId: null,
+  });
+}
+
+function current(h: Harness): ImplementationState {
+  const state = readImplementation(h.coordinationDir, IMPL);
+  assert.ok(state);
+  return state;
+}
+
+function disposition(h: Harness, workerId: string, runId: string) {
+  return current(h).shutdown?.workers.find((entry) => entry.workerId === workerId && entry.runId === runId);
+}
+
+function xd(tool: string, args: unknown) {
+  return { path: `xd://${tool}`, content: JSON.stringify(args) };
+}
+
+let callCount = 0;
+function call(session: FakeSession, toolName: string, input: Record<string, unknown> = {}) {
+  callCount += 1;
+  const event: ToolCallEvent = { toolName, toolCallId: `tc-${callCount}`, input };
+  return session.fire("tool_call", event);
+}
+
+describe("owner fence under a durable stop (hand 3992, tool_call part)", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let owner: FakeSession;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    owner = await h.addSession({ id: "Orch", kind: "sub", parent: main });
+    establish(h, main, owner);
+    stop(h, main);
+  });
+  afterEach(() => h.dispose());
+
+  test("a mutating write is blocked with a reason that names the stop", async () => {
+    const result = await call(owner, "write", { path: "notes.md", content: "x" });
+    assert.equal(result?.block, true);
+    assert.match(result?.reason ?? "", /stop/i);
+  });
+
+  test("task dispatch is blocked with a reason that names the stop", async () => {
+    const result = await call(owner, "task", { agent: "mp-worker", task: "must not start" });
+    assert.equal(result?.block, true);
+    assert.match(result?.reason ?? "", /stop/i);
+  });
+
+  test("omp read-only tools stay available for evidence collection", async () => {
+    for (const tool of ["read", "grep", "glob", "wait"]) {
+      assert.equal(await call(owner, tool, { path: "notes.md" }), undefined, tool);
+    }
+  });
+
+  test("subagent_ready stays available for checkpoint preservation", async () => {
+    assert.equal(await call(owner, "subagent_ready", { handover_id: "h", generation: 1 }), undefined);
+    assert.equal(await call(owner, "write", xd("subagent_ready", { generation: 1 })), undefined);
+  });
+
+  test("write xd://subagent_handover with a mutating action is blocked by the stop", async () => {
+    for (const action of ["stop", "mandate", "prepare", "record"]) {
+      const result = await call(owner, "write", xd("subagent_handover", { action, implementation: IMPL }));
+      assert.equal(result?.block, true, action);
+      assert.match(result?.reason ?? "", /stop/i, action);
+    }
+  });
+
+  test("write xd://<read-only tool> counts as that tool", async () => {
+    assert.equal(await call(owner, "write", xd("read", { path: "notes.md" })), undefined);
+  });
+
+  test("write xd:// with unparseable content is treated as mutating", async () => {
+    const result = await call(owner, "write", { path: "xd://read", content: "{not json" });
+    assert.equal(result?.block, true);
+    assert.match(result?.reason ?? "", /stop/i);
+  });
+
+  test("exact-owner subagent_handover status is allowed, directly and through xd://", async () => {
+    assert.equal(await call(owner, "subagent_handover", { action: "status", implementation: IMPL }), undefined);
+    assert.equal(await call(owner, "write", xd("subagent_handover", { action: "status", implementation: IMPL })), undefined);
+  });
+
+  test("status for another implementation does not take the exact-owner exception", async () => {
+    const result = await call(owner, "subagent_handover", { action: "status", implementation: "impl-other" });
+    assert.equal(result?.block, true);
+  });
+
+  test("reconcile with extra scope keys does not take the exact-owner exception", async () => {
+    const result = await call(owner, "subagent_handover", {
+      action: "reconcile",
+      implementation: IMPL,
+      expected_revision: 1,
+      expected_digest: "a".repeat(64),
+      scope: "widen",
+    });
+    assert.equal(result?.block, true);
+  });
+});
+
+describe("owner fence without a stop", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let owner: FakeSession;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    owner = await h.addSession({ id: "Orch", kind: "sub", parent: main });
+    establish(h, main, owner);
+  });
+  afterEach(() => h.dispose());
+
+  test("an active owner may write and dispatch", async () => {
+    assert.equal(await call(owner, "write", { path: "notes.md", content: "x" }), undefined);
+    assert.equal(await call(owner, "task", { agent: "mp-worker", task: "t" }), undefined);
+  });
+
+  test("the supervisor session is never fenced by this hook", async () => {
+    stop(h, main);
+    assert.equal(await call(main, "write", { path: "notes.md", content: "x" }), undefined);
+  });
+
+  test("unmanaged sessions pass even with a stopped registry on disk", async () => {
+    const stranger = await h.addSession({ id: "Other", kind: "sub", parent: main });
+    stop(h, main);
+    assert.equal(await call(stranger, "write", { path: "notes.md", content: "x" }), undefined);
+    assert.equal(await call(stranger, "task", { agent: "mp-worker", task: "t" }), undefined);
+  });
+
+  test("an unreadable registry blocks with a reason (fail closed)", async () => {
+    const dir = join(h.coordinationDir, "implementations", "impl-0-corrupt");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "state.json"), "{not json");
+    const result = await call(owner, "read", { path: "notes.md" });
+    assert.equal(result?.block, true);
+    assert.match(result?.reason ?? "", /registry unreadable/i);
+  });
+});
+
+describe("worker rules (pi index.ts 5595–5636)", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let w: FakeSession;
+  let worker: WorkerRecord;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    const owner = await h.addSession({ id: "Orch", kind: "sub", parent: main });
+    w = await h.addSession({ id: "Orch.W", kind: "sub", parent: owner });
+    establish(h, main, owner);
+    worker = register(h, w);
+  });
+  afterEach(() => h.dispose());
+
+  test("a running worker of the dispatching generation may dispatch", async () => {
+    assert.equal(await call(w, "task", { agent: "mp-scout", task: "t" }), undefined);
+  });
+
+  test("after a stop a worker keeps ordinary tool work", async () => {
+    stop(h, main);
+    assert.equal(await call(w, "write", { path: "notes.md", content: "x" }), undefined);
+    assert.equal(await call(w, "read", { path: "notes.md" }), undefined);
+  });
+
+  test("after a stop every omp dispatch tool is blocked for a worker", async () => {
+    stop(h, main);
+    const dispatches: Array<[string, Record<string, unknown>]> = [
+      ["task", { agent: "mp-scout", task: "t" }],
+      ["write", { path: "agent://Orch.X", content: "resume" }],
+      ["subagent_ready", {}],
+      ["subagent_handover", { action: "status", implementation: IMPL }],
+      ["write", xd("subagent_handover", { action: "status", implementation: IMPL })],
+    ];
+    for (const [tool, input] of dispatches) {
+      const result = await call(w, tool, input);
+      assert.equal(result?.block, true, `${tool} ${JSON.stringify(input)}`);
+      assert.match(result?.reason ?? "", /no longer the dispatching owner/);
+    }
+  });
+
+  test("a finished worker run is blocked from any tool", async () => {
+    finish(h, worker);
+    const result = await call(w, "read", { path: "notes.md" });
+    assert.equal(result?.block, true);
+    assert.match(result?.reason ?? "", /already recorded as finished/);
+  });
+});
+
+describe("stop relay to running workers (hand 4269 relay, 4373, 4559, 4611)", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let owner: FakeSession;
+  let live: WorkerRecord;
+  let done: WorkerRecord;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    owner = await h.addSession({ id: "Orch", kind: "sub", parent: main });
+    establish(h, main, owner);
+    live = register(h, await h.addSession({ id: "Orch.Live", kind: "sub", parent: owner }));
+    done = register(h, await h.addSession({ id: "Orch.Done", kind: "sub", parent: owner }));
+    finish(h, done);
+  });
+  afterEach(() => h.dispose());
+
+  test("4269: the owner relays the stop to a running worker exactly once per run", async () => {
+    stop(h, main);
+    const relay = { path: "agent://Orch.Live", content: "STOP: end your turn" };
+    assert.equal(await call(owner, "write", relay), undefined, "first relay is allowed");
+    assert.equal(disposition(h, live.workerId, live.runId)?.delivery?.state, "sending");
+
+    const repeat = await call(owner, "write", relay);
+    assert.equal(repeat?.block, true, "a second relay for the same run is refused");
+    assert.match(repeat?.reason ?? "", /already claimed/);
+
+    const toFinished = await call(owner, "write", { path: "agent://Orch.Done", content: "STOP" });
+    assert.equal(toFinished?.block, true, "finished workers are never messaged");
+    assert.match(toFinished?.reason ?? "", /stop/i);
+    assert.equal(disposition(h, done.workerId, done.runId)?.delivery, null);
+
+    assert.equal(await call(owner, "write", { path: "proc://Orch.Live/kill", content: "" }), undefined);
+
+    // Accounting completes on terminal worker evidence.
+    assert.equal(current(h).execution.state, "stop_requested");
+    finish(h, live);
+    assert.equal(current(h).execution.state, "stopped");
+  });
+
+  test("4269: a relay to an agent that is not a worker of this implementation is blocked", async () => {
+    stop(h, main);
+    const result = await call(owner, "write", { path: "agent://Elsewhere", content: "STOP" });
+    assert.equal(result?.block, true);
+    assert.match(result?.reason ?? "", /stop/i);
+  });
+
+  test("4269: a stop relay is only for the stopped state; without a stop agent:// follows dispatch rules", async () => {
+    assert.equal(await call(owner, "write", { path: "agent://Orch.Live", content: "steer" }), undefined);
+    assert.equal(disposition(h, live.workerId, live.runId), undefined, "no shutdown claim without a stop");
+  });
+
+  test("4373: an interrupted send left as `sending` is never resent", async () => {
+    stop(h, main);
+    recordWorkerShutdown({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      workerId: live.workerId,
+      runId: live.runId,
+      state: "sending",
+      targetSessionFile: live.sessionFile,
+    });
+    const result = await call(owner, "write", { path: "agent://Orch.Live", content: "STOP" });
+    assert.equal(result?.block, true);
+    assert.match(result?.reason ?? "", /already claimed/);
+    assert.equal(current(h).execution.state, "stop_requested");
+    assert.equal(disposition(h, live.workerId, live.runId)?.delivery?.state, "sending");
+  });
+
+  test("4559: a same-run target change refuses the relay and records not_sent", async () => {
+    stop(h, main);
+    updateWorker({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      generation: 1,
+      workerId: live.workerId,
+      patch: { runtimeId: "Orch.Moved" },
+    });
+    const result = await call(owner, "write", { path: "agent://Orch.Live", content: "STOP" });
+    assert.equal(result?.block, true, "the old address is not used");
+    assert.match(result?.reason ?? "", /target identity changed/);
+    const moved = await call(owner, "write", { path: "agent://Orch.Moved", content: "STOP" });
+    assert.equal(moved?.block, true, "the new identity is not trusted without a fresh exact binding");
+
+    const record = disposition(h, live.workerId, live.runId);
+    assert.equal(record?.delivery?.state, "not_sent");
+    assert.match(record?.delivery?.error ?? "", /target changed/);
+    assert.equal(current(h).workers[live.workerId]?.runtimeId, "Orch.Moved");
+
+    finish(h, live);
+    assert.equal(current(h).execution.state, "stopped");
+  });
+
+  test("4559: after a run change the new run is claimable once and the old run's record is untouched", async () => {
+    stop(h, main);
+    const relay = { path: "agent://Orch.Live", content: "STOP" };
+    assert.equal(await call(owner, "write", relay), undefined);
+    const oldRecord = disposition(h, live.workerId, live.runId);
+    assert.equal(oldRecord?.delivery?.state, "sending");
+
+    updateWorker({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      generation: 1,
+      workerId: live.workerId,
+      patch: { runId: "run-2" },
+    });
+    assert.equal(await call(owner, "write", relay), undefined, "the new run gets its own single relay");
+    const second = await call(owner, "write", relay);
+    assert.equal(second?.block, true);
+    assert.match(second?.reason ?? "", /already claimed/);
+
+    assert.deepEqual(disposition(h, live.workerId, live.runId), oldRecord, "old run evidence is unchanged");
+    assert.equal(disposition(h, live.workerId, "run-2")?.delivery?.state, "sending");
+  });
+
+  test("4611: a completion recorded before the claim refuses the relay without a send attempt", async () => {
+    stop(h, main);
+    ensureEvent({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      event: {
+        id: resultEventId(live.workerId, live.runId),
+        kind: "result",
+        workerId: live.workerId,
+        name: live.name,
+        runId: live.runId,
+        ownerGeneration: 1,
+        payload: { summary: "completed between snapshot and claim" },
+      },
+    });
+    assert.equal(current(h).workers[live.workerId]?.status, "running", "inventory still says running");
+    const result = await call(owner, "write", { path: "agent://Orch.Live", content: "STOP" });
+    assert.equal(result?.block, true);
+    assert.match(result?.reason ?? "", /terminal evidence/);
+    const record = disposition(h, live.workerId, live.runId);
+    assert.equal(record?.terminal?.provenance, "result_event");
+    assert.equal(record?.delivery, null, "the claim did not pretend an attempt was recorded");
+    assert.equal(current(h).execution.state, "stopped", "the durable event resolves the run");
+  });
+});
