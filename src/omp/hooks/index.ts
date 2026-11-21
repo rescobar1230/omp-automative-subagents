@@ -6,6 +6,8 @@ import type {
   SubagentLifecycleEvent,
 } from "../host.ts";
 import type { Runtime } from "../extension.ts";
+import { gateWorkerSpawn } from "./dispatch.ts";
+import { recordWorkerLifecycle } from "./lifecycle.ts";
 
 export type HookHandler<K extends ExtensionEventName> = (
   event: ExtensionEvents[K],
@@ -25,7 +27,7 @@ export const hooks: HookTable = {
   turn_end: [],
   agent_end: [],
   tool_call: [],
-  before_subagent_spawn: [],
+  before_subagent_spawn: [gateWorkerSpawn],
 };
 
 export type LifecycleHandler = (
@@ -39,4 +41,4 @@ export type LifecycleHandler = (
  * session's ctx (S2: only the direct parent receives a child's events).
  * Slices append one entry each.
  */
-export const lifecycle: LifecycleHandler[] = [];
+export const lifecycle: LifecycleHandler[] = [recordWorkerLifecycle];
