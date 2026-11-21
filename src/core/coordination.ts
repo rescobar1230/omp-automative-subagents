@@ -839,12 +839,13 @@ export interface WorkerRecord {
   workerId: string;
   /** Per-run identity; distinct from the stable workerId and conversation id. */
   runId: string;
-  /** Original PI_SUBAGENT_ID of the current run (activity snapshot join key). */
+  /** Run's runtime identity: pi PI_SUBAGENT_ID, or the omp lifecycle agent id. */
   runtimeId: string;
   name: string;
   agent: string | null;
   task: string;
-  surface: string;
+  /** pi pane surface; null for omp workers, which have no pane (K4). */
+  surface: string | null;
   sessionFile: string;
   /** Canonical session header id only; never fabricated from a name. */
   sessionId: string | null;
@@ -854,10 +855,11 @@ export interface WorkerRecord {
   status: WorkerStatus;
   ownerGeneration: number;
   spawnedByWorkerId: string | null;
-  interactive: boolean;
+  /** pi host fields below are null for omp workers (K4). */
+  interactive: boolean | null;
   cli: string | null;
   sentinelFile: string | null;
-  entryCountAtRunStart: number;
+  entryCountAtRunStart: number | null;
   startedAt: number;
   finishedAt: number | null;
   lastResultEventId: string | null;
@@ -1251,17 +1253,20 @@ function validateWorker(value: unknown): WorkerRecord | null {
       throw corrupt(`worker identity ${field} is missing or empty`);
     }
   }
-  for (const field of ["name", "surface", "sessionFile"] as const) {
+  for (const field of ["name", "sessionFile"] as const) {
     if (typeof value[field] !== "string" || !(value[field] as string).trim()) {
       throw corrupt(`worker descriptor ${field} is missing or empty`);
     }
+  }
+  if (value.surface !== null && (typeof value.surface !== "string" || !value.surface.trim())) {
+    throw corrupt("worker descriptor surface is missing or empty");
   }
   // The loops above validate these fields but TypeScript cannot narrow indexed
   // access; bind explicit validated locals instead of widening the return type.
   const workerId = value.workerId as string;
   const runId = value.runId as string;
   const name = value.name as string;
-  const surface = value.surface as string;
+  const surface = value.surface as string | null;
   const sessionFile = value.sessionFile as string;
   return {
     workerId,
@@ -1283,10 +1288,13 @@ function validateWorker(value: unknown): WorkerRecord | null {
     status: value.status === "finished" ? "finished" : "running",
     ownerGeneration: isNonNegativeInteger(value.ownerGeneration) ? value.ownerGeneration : 1,
     spawnedByWorkerId: isStringOrNull(value.spawnedByWorkerId) ? value.spawnedByWorkerId : null,
-    interactive: typeof value.interactive === "boolean" ? value.interactive : true,
+    // Absent in pi records means interactive; explicit null is an omp worker.
+    interactive: typeof value.interactive === "boolean" || value.interactive === null ? value.interactive : true,
     cli: isStringOrNull(value.cli) ? value.cli : null,
     sentinelFile: isStringOrNull(value.sentinelFile) ? value.sentinelFile : null,
-    entryCountAtRunStart: isNonNegativeInteger(value.entryCountAtRunStart) ? value.entryCountAtRunStart : 0,
+    entryCountAtRunStart: value.entryCountAtRunStart === null
+      ? null
+      : isNonNegativeInteger(value.entryCountAtRunStart) ? value.entryCountAtRunStart : 0,
     startedAt: isFiniteNumber(value.startedAt) ? value.startedAt : 0,
     finishedAt: isFiniteNumber(value.finishedAt) ? value.finishedAt : null,
     lastResultEventId: isStringOrNull(value.lastResultEventId) ? value.lastResultEventId : null,

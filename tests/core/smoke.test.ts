@@ -238,3 +238,64 @@ describe("default coordination root", () => {
     });
   });
 });
+
+// ── omp worker records (K4): no pane, sentinel, or CLI host fields ──────────
+
+describe("omp worker records", () => {
+  function ompWorker(root: string): coordinationModule.WorkerRecord {
+    return {
+      workerId: "Orch.Worker",
+      runId: "run-1",
+      runtimeId: "Orch.Worker",
+      name: "Worker",
+      agent: "mp-worker",
+      task: "Implement slice.",
+      surface: null,
+      sessionFile: join(root, "sessions", "Orch.Worker.jsonl"),
+      sessionId: null,
+      activityFile: null,
+      contextStateFile: null,
+      loadout: null,
+      status: "running",
+      ownerGeneration: 1,
+      spawnedByWorkerId: null,
+      interactive: null,
+      cli: null,
+      sentinelFile: null,
+      entryCountAtRunStart: null,
+      startedAt: 1_700_000_000_100,
+      finishedAt: null,
+      lastResultEventId: null,
+    };
+  }
+
+  it("registers a worker without host fields and reads them back as null", () =>
+    withRoot((root) => {
+      establishRegistry(root);
+      coordination.registerWorker({
+        coordinationDir: coordDir(root),
+        implementationId: IMPLEMENTATION,
+        generation: 1,
+        worker: ompWorker(root),
+      });
+
+      const worker = read(root)?.workers["Orch.Worker"];
+      assert.ok(worker);
+      assert.equal(worker.surface, null);
+      assert.equal(worker.interactive, null);
+      assert.equal(worker.cli, null);
+      assert.equal(worker.sentinelFile, null);
+      assert.equal(worker.entryCountAtRunStart, null);
+      assert.equal(worker.runtimeId, "Orch.Worker");
+    }));
+
+  it("still rejects a worker whose surface is an empty string", () =>
+    withRoot((root) => {
+      establishRegistry(root);
+      const worker = { ...ompWorker(root), surface: "" };
+      const state = JSON.parse(readFileSync(statePath(root), "utf8"));
+      state.workers = { [worker.workerId]: worker };
+      writeFileSync(statePath(root), JSON.stringify(state));
+      expectError(() => read(root), "corrupt");
+    }));
+});
