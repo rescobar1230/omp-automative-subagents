@@ -96,25 +96,148 @@ pi's sentinel, `.exit` sidecar and pane fields have no omp source. Rebuild `owne
 
 `establish` binds a managed owner to the next `task` spawn of the named agent through `before_subagent_spawn` and the first `session_start` in that child.
 
-## 6. Phases (vertical TDD slices)
+## 6. Execution plan: parallel waves
 
-0. **Spikes** (throwaway, results recorded in `docs/spikes.md`):
-   - Results for S1–S6 are in `docs/spikes.md` (all observed live on omp 19.0.0). Plan impact:
-   - S1: extension tools reach **every** child, even when its `tools:` list omits them. Owner-only tools gate on caller identity. The fence must also cover `write xd://<tool>`.
-   - S2: lifecycle events go to the direct parent only, and carry `sessionFile` and the dotted id. The owner records its own workers.
-   - S3: lifecycle delivery crosses worker threads. An owner can't park while workers run. `session_shutdown` fires on parking.
-   - S4: `runStructuredSubagent` is not exposed, so §4.2 A stands.
-   - S5: parent-loaded `tool_call` blocks apply in restricted children and grandchildren.
-   - S6: `getContextUsage()` works in subagents. `pi.events` is per session, so warnings use a file transport (§4.4).
-1. **Core import.** Copy `coordination`, `projection`, `verification` and the trimmed `context-policy` into `src/core/`. Replace the tmux identity with `OwnerIdentity {agentId, sessionFile, runtimeId}`. Port `phase3-coordination.test.mjs` (217 cases, core-level) to `tests/core/*.test.ts`. Gate: `npm run check` green.
-2. **Adapter skeleton.** `src/omp/extension.ts` plus a `package.json` `omp.extensions` entry (unique entry directory name, per the keep-going PORTING note). `establish`, `status`, `stop`, `mandate`, `reconcile`, `record`. Test against a fake `ExtensionAPI`/`ctx` harness (the counterpart of pi's `phase3-harness.mjs`).
-3. **Fence and worker inventory.** `tool_call` fence for owner and stop states; lifecycle bus to `registerWorker`/`finishWorker` and the event ledger; dispatch gating through `before_subagent_spawn` (`block` when the mandate or stop gate refuses).
-4. **Handover v1.** `prepare`, `subagent_ready`, quiescence (no running owner turn, zero running workers), `commit` with launch token, `subagent_adopt`, `cancel`, `recover`. Port the relevant cases from `phase3-handover.test.mjs` (245 cases; many are pane- or tmux-specific and get deleted, not re-pinned).
-5. **Context monitoring** (§4.4): child sampling, bus plus file transport, parent-side warning delivery, and the automatic 127k managed trigger. Port `context-monitoring.test.mjs`.
-6. **Exit diagnostics and milestones polish** (§4.5). Port `phase3-combined` cross-feature cases.
-7. **Live rehearsal** in a disposable project with a real `mp-orchestrator`: establish → dispatch → stop → handover → adopt → accept. Record it in `docs/verification/`.
-8. **Cutover.** Install into `~/.omp/agent/extensions/` (or `extensions:` config). Update `matt-pocock-delegation/{HANDOVER,CONTINUITY}.md` and `agents/mp-orchestrator.md`, which currently say these tools don't exist in omp. Update the README. Frontmatter `tools:` doesn't gate extension tools (S1), so `mp-orchestrator.md` needs no tool-list change.
-9. **Optional:** handover with live workers (§4.1 B).
+Spike results S1–S6 (phase 0, issue #1) are in `docs/spikes.md`. In short:
+- S1: extension tools reach every child, so owner-only tools gate on caller identity. The fence also covers `write xd://<tool>`.
+- S2: lifecycle events go to the direct parent only.
+- S3: lifecycle delivery crosses worker threads, and `session_shutdown` also fires when an agent is parked.
+- S4: `runStructuredSubagent` is not exposed.
+- S5: a parent's `tool_call` blocks apply in its children.
+- S6: `pi.events` is per session, so context warnings use a file transport.
+
+The remaining work is cut into **slices**: units of work that one subagent can finish in its own worktree without waiting on siblings. Slices run in **waves**. Every slice in a wave depends only on merged work from earlier waves.
+
+### 6.1 Subagent model
+Every implementation and review subagent in this port runs **`claude-code/claude-opus-5-5` with `thinking: medium`**. The user-level `mp-*` definitions resolve to `@specialist` (`deepseek/deepseek-flash`) with `thinking: high` or `low`. So wave 0 first adds project-local overrides in `.omp/agents/` for the agents the port uses: `mp-worker`, `mp-debugger`, `mp-spec-reviewer` and `mp-standards-reviewer`. Each copy keeps the same name, tools and body, and sets `model: claude-code/claude-opus-5-5` and `thinking: medium`. Before any slice is dispatched, confirm in `/agents` that the project copies win. The orchestrator stays `mp-orchestrator`, which is already Opus.
+
+### 6.2 Parallel-safety rules
+1. **One worktree per slice:** `git worktree add ../omp-port-wt/<slice> -b slice/<slice> main`, then `npm ci` inside it. The slice runs `npm run check` in its worktree before it reports.
+2. **File ownership:** each slice creates or edits only the files listed for it in §6.4. Every other file is read-only to it.
+3. **Hot files:** these belong to the integrator.
+   - `src/core/**` (frozen after wave 0)
+   - `src/omp/extension.ts`
+   - `src/omp/host.ts`
+   - `src/omp/caller.ts`
+   - `tests/omp/harness.ts`
+   - `tests/core/helpers.ts`
+   - `package.json`
+   - `tsconfig.json`
+
+   A slice that needs a change in one of them puts the diff and the reason in its report, and the integrator applies it.
+
+   One exception: a slice may append its own one-line registration to `src/omp/actions/index.ts` or `src/omp/hooks/index.ts`. Conflicts there are adjacent-line merges, and the integrator resolves them.
+4. **Set up preconditions through the core, not through sibling actions.** A slice's tests build registry state with `src/core` APIs, for example a prepared handover or a running worker, and never call another slice's action. That is what keeps slices within a wave independent.
+5. **One test file per slice**, named in §6.4. No slice edits another slice's test file.
+6. **Port behavior, not hosting.** pi cases about tmux, panes, sentinels or `.exit` sidecars are deleted, not re-pinned. Each slice lists the cases it deleted in its report.
+7. **Merge gate:** the integrator merges a wave's slices in table order, runs `npm run check` after every merge, and opens the next wave only when the merged `main` is green.
+8. **Report format:** changed files, `npm run check` output, deleted pi cases, and requested changes to hot files.
+
+### 6.3 Contract landed by wave 0
+Later slices code against these, and only the integrator changes them:
+- **`src/core/`:**
+  - `coordination.ts`, `projection.ts` and `verification.ts`.
+  - `session.ts`, trimmed to the `SubagentLoadout` validation that `coordination` imports.
+  - `context-policy.ts` and `activity.ts`, trimmed to the telemetry file.
+  - `owner-identity.ts`, which exports `OwnerIdentity {agentId, sessionFile, runtimeId}` and replaces the `SurfaceIdentity` import from `tmux.ts`.
+- **`src/omp/host.ts`:** the subset of omp's `ExtensionAPI` and `ctx` that the port uses:
+  - `registerTool` and `on` for `session_start`, `session_shutdown`, `turn_end`, `agent_end`, `tool_call` and `before_subagent_spawn`;
+  - `pi.events` for `task:subagent:lifecycle`;
+  - `sendMessage`, `ctx.setInterval`, `ctx.getContextUsage`, `ctx.agent` and `ctx.sessionManager`.
+- **`src/omp/extension.ts`:** the factory.
+  - It builds a per-session `Runtime` `{identity, coordinationDir, now}`.
+  - It registers `subagent_handover`, `subagent_ready` and `subagent_adopt`.
+  - It dispatches actions through the `Record<Action, ActionHandler>` table in `src/omp/actions/index.ts`, and hooks through the per-event handler arrays in `src/omp/hooks/index.ts`.
+- **`src/omp/caller.ts`:** `classifyCaller(ctx, registry)` returns `"supervisor" | "current-owner" | "fresh-owner" | "other"`. Every gate in the port goes through it (§4.6, S1).
+- **`tests/omp/harness.ts`:** a fake host.
+  - It runs several sessions (main, owner, workers) over one temp coordination dir.
+  - It fires hooks and emits lifecycle events to the direct parent only (S2).
+  - It captures `sendMessage` calls.
+  - It has a second module instance that stands in for a worker thread (S3, S6).
+- **`tests/core/helpers.ts`:** temp dirs, a fake clock, and module isolation (the counterparts of pi's `local-loader`, `module-namespace` and `lifecycle-isolation`).
+
+### 6.4 Slices
+Test sources are pi files under `test/` at `747e11b`, given as line ranges: `coord` = `phase3-coordination.test.mjs`, `hand` = `phase3-handover.test.mjs`, `ctxmon` = `context-monitoring.test.mjs`, `comb` = `phase3-combined.test.mjs`.
+
+```mermaid
+graph LR
+  C0 --> T1 & T2 & T3 & A1 & A2 & A3 & B1 & B2
+  H0 --> A1 & A2 & A3 & B1 & B2 & P2
+  P1 --> P2
+  A1 & B1 & B2 --> D1 & D2
+  A1 & B1 & P2 --> D3
+  A2 --> D4
+  B2 --> D5
+  D1 & D2 & D3 & D4 & D5 & T1 & T2 & T3 & A3 --> X1 & X2 & R1
+  X1 & X2 & R1 --> L1 --> L2
+```
+
+**Wave 0: foundation (3 in parallel).** Agent overrides (§6.1) land first, from the integrator.
+
+| Slice | Scope | Owns | Ports |
+| --- | --- | --- | --- |
+| C0 core import | Copy `coordination`, `projection`, `verification` and the trimmed `session`. Swap in `OwnerIdentity`. Move the default root to `~/.omp/agent/coordination/`. Get it to typecheck. | `src/core/{coordination,projection,verification,session,owner-identity}.ts`, `tests/core/helpers.ts`, `tests/core/smoke.test.ts` | `coord` 264–336 (establishment smoke) |
+| H0 host contract | `host.ts`, factory, empty action and hook tables, `caller.ts`, fake host harness | `src/omp/{host,extension,caller}.ts`, `src/omp/actions/index.ts`, `src/omp/hooks/index.ts`, `tests/omp/harness.ts`, the `package.json` `omp.extensions` entry (unique entry directory name) | none (harness is exercised from wave 1 on) |
+| P1 context core | Trimmed `context-policy` (thresholds, hysteresis, dedup persistence) and `activity` (atomic per-child telemetry file) | `src/core/{context-policy,activity}.ts`, `tests/core/context.test.ts` | `ctxmon` 76–135, 201–404, 1012–1197 (drop "context display" 404–626, which is the status widget) |
+
+**Wave 1: core coverage and first adapter features (9 in parallel).**
+
+| Slice | Scope | Owns | Ports |
+| --- | --- | --- | --- |
+| T1 registry tests | Establishment, persistence, transitions, authority, owner replacement, pending events, loadout, identity, context intent | `tests/core/registry.test.ts` | `coord` 336–2494 |
+| T2 stop tests | Stop intent, fencing, shutdown accounting and its review-stage regressions | `tests/core/stop.test.ts` | `coord` 2494–4146 |
+| T3 continuation tests | Continuation view, verification snapshots and ledger, mandate, restart | `tests/core/continuation.test.ts` | `coord` 4146–6132 (drop 6132–6385, pane cleanup) |
+| A1 establish and status | `establish` (binds the owner to the next `task` spawn of the named agent and to that child's first `session_start`), `status`, exact-owner read-only status | `src/omp/actions/{establish,status}.ts`, `tests/omp/establish-status.test.ts` | `hand` 104–410, 4679–5154, 6386–6487 |
+| A2 stop | `stop`, and shutdown accounting fed by lifecycle events | `src/omp/actions/stop.ts`, `tests/omp/stop.test.ts` | `hand` 3828–4525 |
+| A3 mandate, reconcile, record | `mandate`, `reconcile`, and `record` with the candidate-bound verification ledger | `src/omp/actions/{mandate,reconcile,record}.ts`, `tests/omp/mandate-record.test.ts` | `hand` 5154–5534, 6487–7961 |
+| B1 fence | `tool_call` fence for the owner and stop states, covering `write xd://<tool>` (S1, S5) | `src/omp/hooks/fence.ts`, `tests/omp/fence.test.ts` | the fence cases inside `hand` 3828–4217 (A2 keeps the stop-action cases) |
+| B2 workers and dispatch | Lifecycle to `registerWorker`/`finishWorker` and the event ledger. `before_subagent_spawn` blocks when the mandate or the stop gate refuses. | `src/omp/hooks/{lifecycle,dispatch}.ts`, `tests/omp/workers.test.ts` | `hand` 4525–4679 |
+| P2 context adapter | Child sampling at `turn_end`/`agent_end`, the telemetry file under the parent's session artifacts dir, parent polling on `ctx.setInterval`, `subagent_context_warning` delivery (§4.4) | `src/omp/hooks/context.ts`, `tests/omp/context.test.ts` | `ctxmon` 135–201, 626–1012 |
+
+**Wave 2: handover and lifecycle features (5 in parallel).**
+
+| Slice | Scope | Owns | Ports |
+| --- | --- | --- | --- |
+| D1 prepare, ready, cancel, recover | `prepare`, `subagent_ready`, quiescence (no running owner turn and zero running workers, §4.1 A), `cancel`, `recover`, reload | `src/omp/actions/{prepare,cancel,recover}.ts`, `src/omp/tools/ready.ts`, `tests/omp/prepare.test.ts` | `hand` 410–2654 (prepare, ready, quiescence and cancel cases), 2654–3199 |
+| D2 commit and adopt | `commit` with a single-use launch token and the exact `task` call. `before_subagent_spawn` checks the token against the journal. `subagent_adopt`. Mark the old owner retired. | `src/omp/actions/commit.ts`, `src/omp/hooks/launch.ts`, `src/omp/tools/adopt.ts`, `tests/omp/commit-adopt.test.ts` | `hand` 410–2654 (commit and adopt cases), 10170–11026 (only the "mark retired, no further wakes" behavior) |
+| D3 127k trigger | The owner samples itself at `turn_end`, and at 127,000 tokens or more it records the intent and calls `prepare` through the core | `src/omp/hooks/managed-trigger.ts`, `tests/omp/managed-trigger.test.ts` | `hand` 3199–3828 |
+| D4 restart | Fresh restart authorization (#6) | `src/omp/actions/restart.ts` (or the integrator-approved action it maps to), `tests/omp/restart.test.ts` | `hand` 7961–9359 |
+| D5 exit diagnostics and milestones | `owner.exitDiagnostics` from lifecycle `completed`/`failed`/`aborted` (§4.5), milestone and acceptance reporting | `src/omp/hooks/exit-diagnostics.ts`, `tests/omp/exit-milestones.test.ts` | `hand` 9359–10170, 5534–6386 |
+
+D1 and D2 split `hand` 410–2654 by test name. The integrator writes the case-by-case split into both task briefs before dispatching them.
+
+**Wave 3: cross-feature coverage and review (3 in parallel).**
+
+| Slice | Scope | Owns | Ports |
+| --- | --- | --- | --- |
+| X1 combined A | Combined scenarios 1–7 | `tests/omp/combined-a.test.ts` | `comb` 159–755 |
+| X2 combined B | Combined scenarios 8–13 | `tests/omp/combined-b.test.ts` | `comb` 755–end |
+| R1 review | Independent read-only spec and standards review of merged `main` against this plan (`mp-spec-reviewer` and `mp-standards-reviewer`) | the report only | none |
+
+Fixes from X1, X2 and R1 go back to the slice that owns the file, as a repair slice.
+
+**Wave 4: serial.**
+- **L1 live rehearsal:** in a disposable project with a real `mp-orchestrator`, run establish → dispatch → stop → handover → adopt → accept. Record it in `docs/verification/`.
+- **L2 cutover:**
+  - Install into `~/.omp/agent/extensions/` or through `extensions:` config.
+  - Update `matt-pocock-delegation/{HANDOVER,CONTINUITY}.md` and `agents/mp-orchestrator.md`, which today say these tools don't exist in omp. Port the workflow-procedure checks from `hand` 11026–end into those docs.
+  - Note the compaction-threshold requirement (§4.4).
+  - Update the README.
+  - `mp-orchestrator.md` needs no tool-list change (S1).
+
+**Later (optional): handover with live workers** (§4.1 B, #10). This is its own wave once L2 has shipped.
+
+### 6.5 Issues
+Each slice is one `ready-for-agent` issue, and the `Blocked by:` line in each issue mirrors the graph in §6.4. Phase issues #2–#9 are closed as superseded and point to their slices. #10 remains the optional later wave.
+
+| Wave | Slice → issue |
+| --- | --- |
+| 0 | C0 #11, H0 #12, P1 #13 |
+| 1 | T1 #14, T2 #15, T3 #16, A1 #17, A2 #18, A3 #19, B1 #20, B2 #21, P2 #22 |
+| 2 | D1 #23, D2 #24, D3 #25, D4 #26, D5 #27 |
+| 3 | X1 #28, X2 #29, R1 #30 |
+| 4 | L1 #31, L2 #32 |
+| Later | #10 |
 
 ## 7. Out of scope
 tmux layout and panes, status widget, `subagent`/`subagent_message`/`subagents_list`/`ask_question`, error retry, safe_bash, claude pane plugin, pi `--no-extensions` loadout replay.
@@ -123,4 +246,5 @@ tmux layout and panes, status widget, `subagent`/`subagent_message`/`subagents_l
 1. Worker adoption across generations: v1 = commit only once workers are quiescent (§4.1 A).
 2. Fresh-owner launch: model-mediated token through `before_subagent_spawn` (§4.2 A).
 3. Context warnings: kept, through an extension-built parent channel (§4.4).
-4. Tracking: one GitHub issue per phase in `rescobar1230/omp-automative-subagents`.
+4. Tracking: one GitHub issue per slice in `rescobar1230/omp-automative-subagents` (§6.5). This replaces one issue per phase.
+5. Execution: slices in parallel waves, one worktree per slice, on `claude-code/claude-opus-5-5` with medium thinking (§6).
