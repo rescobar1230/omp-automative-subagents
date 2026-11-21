@@ -1,0 +1,206 @@
+import { resolve } from "node:path";
+
+import {
+  canDispatch,
+  claimWorkerShutdownSend,
+  isExecutionFenced,
+  recordWorkerShutdown,
+  type ImplementationState,
+  type OwnerLease,
+} from "../../core/coordination.ts";
+import type { BlockResult, ExtensionContext, ToolCallEvent } from "../host.ts";
+import { findCallerImplementation } from "../registry.ts";
+import type { HookHandler } from "./index.ts";
+
+/** omp read-only tools, mapped onto the core's pi name `read` (invariant 5). */
+const OMP_READ_ONLY_TOOLS: Record<string, true> = { read: true, grep: true, glob: true, wait: true };
+
+/** Reconcile is scope-free: any other key refuses the exception (pi `RECONCILE_INPUT_KEYS`, minus `coordination_dir`, invariant 1). */
+const RECONCILE_INPUT_KEYS: Record<string, true> = {
+  action: true,
+  implementation: true,
+  expected_revision: true,
+  expected_digest: true,
+};
+
+const AGENT_TARGET = /^agent:\/\/([^/?#]+)$/;
+const PROC_KILL_TARGET = /^proc:\/\/([^/?#]+)\/kill$/;
+
+/**
+ * The call the fence decides on. `write xd://<tool>` is a call of `<tool>`
+ * with the `content` JSON as its input (invariant 6, S1); `input` is null when
+ * that content does not parse to an object, and such a call counts as mutating.
+ */
+interface EffectiveCall {
+  toolName: string;
+  input: Record<string, unknown> | null;
+}
+
+function effectiveCall(event: ToolCallEvent): EffectiveCall {
+  const path = event.input.path;
+  if (event.toolName !== "write" || typeof path !== "string" || !path.startsWith("xd://")) {
+    return { toolName: event.toolName, input: event.input };
+  }
+  const toolName = path.slice("xd://".length).replace(/\/+$/, "");
+  try {
+    const parsed: unknown = JSON.parse(String(event.input.content));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { toolName, input: parsed as Record<string, unknown> };
+    }
+  } catch {}
+  return { toolName, input: null };
+}
+
+/** The tool name passed to core `canDispatch`. */
+function dispatchToolName(call: EffectiveCall): string {
+  if (!call.input) return "write";
+  return Object.hasOwn(OMP_READ_ONLY_TOOLS, call.toolName) ? "read" : call.toolName;
+}
+
+/** omp's dispatch tools: spawning, steering/resuming, and handover acknowledgement (pi `index.ts` 5614). */
+function isDispatchCall(call: EffectiveCall): boolean {
+  if (call.toolName === "task" || call.toolName === "subagent_ready" || call.toolName === "subagent_handover") {
+    return true;
+  }
+  return call.toolName === "write" && typeof call.input?.path === "string" && call.input.path.startsWith("agent://");
+}
+
+function block(reason: string): BlockResult {
+  return { block: true, reason };
+}
+
+/** Exact durable owner identity (invariant 2): session file and `ctx.agent.id`. */
+function holdsExactLease(ctx: ExtensionContext, lease: OwnerLease): boolean {
+  const sessionFile = ctx.sessionManager.getSessionFile();
+  return !!sessionFile && resolve(sessionFile) === resolve(lease.sessionFile) && lease.runtimeId === ctx.agent.id;
+}
+
+/** pi `isExactOwnerActionInvocation`, addressed by `implementation` only (invariant 1). */
+function isExactOwnerStatusOrReconcile(call: EffectiveCall, state: ImplementationState, lease: OwnerLease): boolean {
+  const input = call.input;
+  if (call.toolName !== "subagent_handover" || !input) return false;
+  if (input.action !== "status" && input.action !== "reconcile") return false;
+  if (typeof input.implementation !== "string" || input.implementation.trim() !== state.implementationId) return false;
+  if (!state.owner || state.owner.generation !== lease.generation) return false;
+  if (input.action === "reconcile") {
+    if (state.owner.status !== "active") return false;
+    if (!Number.isInteger(input.expected_revision) || (input.expected_revision as number) < 1) return false;
+    if (typeof input.expected_digest !== "string" || !/^[0-9a-f]{64}$/.test(input.expected_digest)) return false;
+    return Object.keys(input).every((key) => Object.hasOwn(RECONCILE_INPUT_KEYS, key));
+  }
+  return ["active", "retiring", "pending_adoption"].includes(state.owner.status);
+}
+
+/**
+ * While stopped, the exact owner may relay the stop to its own running workers
+ * (invariant 4): `write agent://<workerId>` once per run through the core
+ * claim, or `write proc://<workerId>/kill`. Returns undefined when the call is
+ * not such a relay, so the ordinary fence decides.
+ */
+function stopRelay(
+  call: EffectiveCall,
+  state: ImplementationState,
+  coordinationDir: string,
+): BlockResult | "allow" | undefined {
+  const path = call.toolName === "write" ? call.input?.path : undefined;
+  if (typeof path !== "string") return undefined;
+  const kill = PROC_KILL_TARGET.exec(path);
+  const message = AGENT_TARGET.exec(path);
+  const targetId = kill?.[1] ?? message?.[1];
+  if (!targetId) return undefined;
+  const worker = state.workers[targetId];
+  if (!worker || worker.status !== "running") return undefined;
+  if (kill) return "allow";
+  const refused = (reason: string) =>
+    block(`Stop relay to worker "${targetId}" refused: ${reason} One shutdown message per worker run.`);
+  try {
+    // `agent://<id>` addresses the omp agent whose runtime id is `<id>`
+    // (invariant 3). A same-run record that no longer names that runtime is a
+    // changed target: neither the old address nor the new identity is used,
+    // and the refusal is recorded against the current record, as pi did.
+    if (worker.runtimeId !== targetId) {
+      recordWorkerShutdown({
+        coordinationDir,
+        implementationId: state.implementationId,
+        workerId: worker.workerId,
+        runId: worker.runId,
+        state: "not_sent",
+        targetSessionFile: worker.sessionFile,
+        expectedSessionFile: worker.sessionFile,
+        expectedRuntimeId: worker.runtimeId,
+        error: `worker target changed after the stop snapshot (runtime ${worker.runtimeId}, address ${targetId}); no shutdown message was sent`,
+      });
+      return refused("the worker target identity changed after the stop snapshot.");
+    }
+    // The claim re-reads under the registry lock and refuses a run or target
+    // that changed since this read, and any already-sent or terminal run.
+    const claim = claimWorkerShutdownSend({
+      coordinationDir,
+      implementationId: state.implementationId,
+      workerId: worker.workerId,
+      runId: worker.runId,
+      expectedSessionFile: worker.sessionFile,
+      expectedRuntimeId: targetId,
+    });
+    if (claim.claimed) return "allow";
+    return refused(`${claim.reason}.`);
+  } catch (error) {
+    return refused(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function fenceWorker(call: EffectiveCall, state: ImplementationState, workerId: string): BlockResult | void {
+  const worker = state.workers[workerId];
+  if (!worker || worker.status !== "running") {
+    return block("This worker run is already recorded as finished; stop rather than mutating the implementation.");
+  }
+  if (!isDispatchCall(call)) return;
+  const handoverBlocking = state.handover?.phase === "prepared" || state.handover?.phase === "committed";
+  const canDispatchNow =
+    !!state.owner &&
+    state.owner.generation === worker.ownerGeneration &&
+    state.owner.status === "active" &&
+    !handoverBlocking &&
+    !isExecutionFenced(state);
+  if (canDispatchNow) return;
+  return block(
+    `This worker belongs to generation ${worker.ownerGeneration}, which is no longer the dispatching owner. ` +
+      "Keep doing your assigned tool work but do not spawn/steer/resume agents or acknowledge handovers.",
+  );
+}
+
+/**
+ * Ownership and stop fence for every tool call (pi `index.ts` 5551–5697).
+ * Unmanaged sessions and the supervisor pass (invariant 8); an unreadable
+ * registry blocks (fail closed).
+ */
+export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
+  let found;
+  try {
+    found = findCallerImplementation(ctx, runtime.coordinationDir);
+  } catch (error) {
+    return block(
+      `Coordination registry unreadable; refusing to run tools. ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!found || found.caller === "supervisor") return;
+  const { state } = found;
+  const call = effectiveCall(event);
+  if (found.caller === "worker") return fenceWorker(call, state, found.workerId ?? "");
+
+  const lease = found.caller === "current-owner" ? state.owner : state.handover?.toOwner;
+  if (!lease) return block("Managed owner lease is missing; stop work.");
+  const exact = holdsExactLease(ctx, lease);
+  if (exact && isExactOwnerStatusOrReconcile(call, state, lease)) return;
+  if (exact && found.caller === "current-owner" && isExecutionFenced(state)) {
+    const relay = stopRelay(call, state, runtime.coordinationDir);
+    if (relay === "allow") return;
+    if (relay) return relay;
+  }
+  const decision = canDispatch(state, lease.generation, dispatchToolName(call), {
+    sessionFile: ctx.sessionManager.getSessionFile() ?? null,
+    runtimeId: ctx.agent.id,
+  });
+  if (decision.allowed) return;
+  return block(decision.reason ?? "Blocked by the managed handover fence.");
+};

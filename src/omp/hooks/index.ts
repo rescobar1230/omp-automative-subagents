@@ -6,6 +6,7 @@ import type {
   SubagentLifecycleEvent,
 } from "../host.ts";
 import type { Runtime } from "../extension.ts";
+import { fence } from "./fence.ts";
 
 export type HookHandler<K extends ExtensionEventName> = (
   event: ExtensionEvents[K],
@@ -24,7 +25,7 @@ export const hooks: HookTable = {
   session_shutdown: [],
   turn_end: [],
   agent_end: [],
-  tool_call: [],
+  tool_call: [fence],
   before_subagent_spawn: [],
 };
 
