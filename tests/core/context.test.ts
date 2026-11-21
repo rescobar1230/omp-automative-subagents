@@ -497,4 +497,39 @@ describe("activity context telemetry", () => {
       assert.equal(snapshot.ok ? undefined : snapshot.reason, "invalid");
     });
   });
+
+  // pi test/test.ts "records waiting and final done states" (K1).
+  it("records waiting and final done states at agent_end", () => {
+    withTempDir((dir) => {
+      let currentNow = 2_000;
+      const activityFile = activity.getSubagentActivityFile(dir, "child-1");
+      const recorder = activity.createSubagentActivityRecorder({
+        runningChildId: "child-1",
+        activityFile,
+        now: () => currentNow,
+      });
+
+      recorder.sessionStart();
+      currentNow = 3_000;
+      recorder.agentEndWaiting();
+      let snapshot = readActivity(activityFile);
+      assert.equal(snapshot.latestEvent, "agent_end");
+      assert.equal(snapshot.phase, "waiting");
+      assert.equal(snapshot.waitingSince, 3_000);
+
+      currentNow = 4_000;
+      recorder.agentEndDone();
+      snapshot = readActivity(activityFile);
+      assert.equal(snapshot.phase, "done");
+      assert.equal(snapshot.agentActive, false);
+      assert.equal(snapshot.waitingSince, undefined);
+
+      // Done is final: later events no longer rewrite the snapshot.
+      currentNow = 5_000;
+      recorder.turnEnd(9);
+      snapshot = readActivity(activityFile);
+      assert.equal(snapshot.phase, "done");
+      assert.equal(snapshot.updatedAt, 4_000);
+    });
+  });
 });

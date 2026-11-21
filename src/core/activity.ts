@@ -66,6 +66,10 @@ export type ActivityReadResult =
  */
 export interface SubagentActivityRecorder {
   sessionStart(contextUsage?: ContextUsageReading | null): void;
+  /** `agent_end` with the session staying alive (parked/idle): phase `waiting`. */
+  agentEndWaiting(): void;
+  /** `agent_end` that ends the child: phase `done`; the recorder stops writing. */
+  agentEndDone(): void;
   turnEnd(turnIndex?: number, contextUsage?: ContextUsageReading | null): void;
   modelSelect(contextUsage?: ContextUsageReading | null): void;
   sessionCompact(contextUsage?: ContextUsageReading | null): void;
@@ -243,6 +247,8 @@ export function writeSubagentActivityFile(activityFile: string, activity: Subage
 function createNoopRecorder(): SubagentActivityRecorder {
   return {
     sessionStart() {},
+    agentEndWaiting() {},
+    agentEndDone() {},
     turnEnd() {},
     modelSelect() {},
     sessionCompact() {},
@@ -380,6 +386,15 @@ export function createSubagentActivityRecorder(params: {
     flushNow();
   }
 
+  function markDone(latestEvent: SubagentActivityEvent): void {
+    record(latestEvent, (current) => {
+      current.phase = "done";
+      clearActiveState(current);
+      delete current.waitingSince;
+    });
+    disable();
+  }
+
   return {
     sessionStart(contextUsage) {
       record("session_start", (current) => {
@@ -388,6 +403,16 @@ export function createSubagentActivityRecorder(params: {
         delete current.waitingSince;
         applyContextUsage(current, contextUsage);
       });
+    },
+    agentEndWaiting() {
+      record("agent_end", (current, observedAt) => {
+        clearActiveState(current);
+        current.phase = "waiting";
+        current.waitingSince = observedAt;
+      });
+    },
+    agentEndDone() {
+      markDone("agent_end");
     },
     turnEnd(turnIndex, contextUsage) {
       record("turn_end", (current) => {
