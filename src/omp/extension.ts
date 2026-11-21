@@ -23,6 +23,8 @@ export interface Runtime {
   identity: RuntimeIdentity;
   coordinationDir: string;
   now: () => number;
+  /** This session's `pi.sendMessage`; hooks deliver messages into their own session only. */
+  sendMessage: ExtensionAPI["sendMessage"];
 }
 
 const HOOK_EVENTS: readonly ExtensionEventName[] = [
@@ -88,6 +90,7 @@ function register(pi: ExtensionAPI, coordinationDir: string): void {
       },
       coordinationDir,
       now: Date.now,
+      sendMessage: (message, options) => pi.sendMessage(message, options),
     };
     sessionCtx = ctx;
     await runHooks("session_start", event, ctx, runtime);

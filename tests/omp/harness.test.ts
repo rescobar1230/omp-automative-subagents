@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import type { ImplementationState, OwnerLease } from "../../src/core/coordination.ts";
 import { classifyCaller, type CallerState } from "../../src/omp/caller.ts";
+import { ACTIONS, actions } from "../../src/omp/actions/index.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 import type { Runtime } from "../../src/omp/extension.ts";
 import { hooks, lifecycle, type LifecycleHandler } from "../../src/omp/hooks/index.ts";
@@ -151,11 +152,14 @@ describe("fake host harness", () => {
     assert.match(result.content[0]!.text, /frobnicate/);
   });
 
-  test("an unimplemented action reports it is not available", async () => {
+  test("an unimplemented action reports it is not available", async (t) => {
+    // Pick an action no slice has registered yet, so this holds as actions land.
+    const missing = ACTIONS.find((action) => !actions[action]);
+    if (!missing) return t.skip("every subagent_handover action is implemented");
     const s = await h.addSession({ id: "toolS2", kind: "main" });
-    const result = await s.callTool("subagent_handover", { action: "status" });
+    const result = await s.callTool("subagent_handover", { action: missing });
     assert.equal(result.isError, true);
-    assert.match(result.content[0]!.text, /status.*not available/);
+    assert.match(result.content[0]!.text, new RegExp(`${missing}.*not available`));
   });
 
   test("captured sendMessage calls are recorded per session", async () => {
@@ -188,6 +192,22 @@ describe("fake host harness", () => {
     }
     // Both instances share the hooks table (only extension.ts is re-evaluated).
     assert.deepEqual(seen, [h.coordinationDir, h.coordinationDir]);
+  });
+
+  test("runtime.sendMessage delivers into the hook's own session", async () => {
+    let send: Runtime["sendMessage"] | undefined;
+    const capture = (_event: unknown, _ctx: unknown, runtime: Runtime) => {
+      send ??= runtime.sendMessage;
+    };
+    hooks.session_start.push(capture);
+    let s: FakeSession;
+    try {
+      s = await h.addSession({ id: "sendS", kind: "main" });
+    } finally {
+      hooks.session_start.splice(hooks.session_start.indexOf(capture), 1);
+    }
+    send!({ customType: "t", content: "x" }, { deliverAs: "aside", triggerTurn: true });
+    assert.deepEqual(s.sent, [{ message: { customType: "t", content: "x" }, options: { deliverAs: "aside", triggerTurn: true } }]);
   });
 
   test("lifecycle events reach the parent's lifecycle handlers with its session ctx and runtime", async () => {
