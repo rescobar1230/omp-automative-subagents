@@ -2,6 +2,7 @@ import type { ExtensionContext, ToolResult } from "../host.ts";
 import type { Runtime } from "../extension.ts";
 import { establish } from "./establish.ts";
 import { status } from "./status.ts";
+import { stop } from "./stop.ts";
 
 /** `subagent_handover` actions (plan §5). */
 export const ACTIONS = [
@@ -32,6 +33,7 @@ export type ActionHandler = (
 export const actions: Partial<Record<Action, ActionHandler>> = {
   establish,
   status,
+  stop,
 };
 
 /** Slices append one line each: `<tool>: <handler>,`. */
