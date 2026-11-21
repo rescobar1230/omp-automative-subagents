@@ -1,0 +1,33 @@
+import type { ExtensionContext, ToolResult } from "../host.ts";
+import type { Runtime } from "../extension.ts";
+
+/** `subagent_handover` actions (plan §5). */
+export const ACTIONS = [
+  "establish",
+  "prepare",
+  "commit",
+  "cancel",
+  "mandate",
+  "reconcile",
+  "record",
+  "status",
+  "recover",
+  "stop",
+] as const;
+
+export type Action = (typeof ACTIONS)[number];
+
+/** Owner-only tools that take no `action` (plan §5). */
+export type OwnerTool = "subagent_ready" | "subagent_adopt";
+
+export type ActionHandler = (
+  params: Record<string, unknown>,
+  ctx: ExtensionContext,
+  runtime: Runtime,
+) => Promise<ToolResult>;
+
+/** Slices append one line each: `<action>: <handler>,`. */
+export const actions: Partial<Record<Action, ActionHandler>> = {};
+
+/** Slices append one line each: `<tool>: <handler>,`. */
+export const ownerTools: Partial<Record<OwnerTool, ActionHandler>> = {};

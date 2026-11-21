@@ -1,0 +1,112 @@
+import { randomUUID } from "node:crypto";
+
+import { defaultCoordinationDir } from "../core/coordination.ts";
+import type { OwnerIdentity } from "../core/owner-identity.ts";
+import { ACTIONS, actions, ownerTools, type Action, type ActionHandler, type OwnerTool } from "./actions/index.ts";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionEventName,
+  ExtensionEventResults,
+  ExtensionEvents,
+  ToolResult,
+} from "./host.ts";
+import { hooks, type HookHandler } from "./hooks/index.ts";
+
+/** This session's identity; `sessionFile` is null for unpersisted sessions. */
+export type RuntimeIdentity = Omit<OwnerIdentity, "sessionFile"> & { sessionFile: string | null };
+
+/** Per-session state built at `session_start` (plan §6.3). */
+export interface Runtime {
+  identity: RuntimeIdentity;
+  coordinationDir: string;
+  now: () => number;
+}
+
+const HOOK_EVENTS: readonly ExtensionEventName[] = [
+  "session_shutdown",
+  "turn_end",
+  "agent_end",
+  "tool_call",
+  "before_subagent_spawn",
+];
+
+export function errorResult(text: string): ToolResult {
+  return { content: [{ type: "text", text }], isError: true };
+}
+
+async function runHooks<K extends ExtensionEventName>(
+  event: K,
+  payload: ExtensionEvents[K],
+  ctx: ExtensionContext,
+  runtime: Runtime,
+): Promise<ExtensionEventResults[K]> {
+  for (const handler of hooks[event] as HookHandler<K>[]) {
+    const result = await handler(payload, ctx, runtime);
+    if (result) return result;
+  }
+  return undefined as ExtensionEventResults[K];
+}
+
+export default function extension(pi: ExtensionAPI): void {
+  let runtime: Runtime | null = null;
+
+  pi.on("session_start", async (event, ctx) => {
+    runtime = {
+      identity: {
+        agentId: ctx.agent.id,
+        sessionFile: ctx.sessionManager.getSessionFile() ?? null,
+        runtimeId: randomUUID(),
+      },
+      coordinationDir: defaultCoordinationDir(),
+      now: Date.now,
+    };
+    await runHooks("session_start", event, ctx, runtime);
+  });
+
+  for (const name of HOOK_EVENTS) {
+    pi.on(name, (async (event: never, ctx: ExtensionContext) =>
+      runtime ? runHooks(name, event, ctx, runtime) : undefined) as never);
+  }
+
+  function dispatch(label: string, handler: ActionHandler | undefined) {
+    return async (params: Record<string, unknown>, ctx: ExtensionContext): Promise<ToolResult> => {
+      if (!handler) return errorResult(`${label} is not available in this build.`);
+      if (!runtime) return errorResult(`${label} called before session_start.`);
+      return handler(params, ctx, runtime);
+    };
+  }
+
+  pi.registerTool({
+    name: "subagent_handover",
+    label: "Subagent handover",
+    description: "Managed-owner coordination: establish, prepare, commit, cancel, mandate, reconcile, record, status, recover, stop.",
+    parameters: {
+      type: "object",
+      properties: { action: { type: "string", enum: [...ACTIONS] } },
+      required: ["action"],
+      additionalProperties: true,
+    },
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const action = params.action;
+      if (typeof action !== "string" || !(ACTIONS as readonly string[]).includes(action)) {
+        return errorResult(`Unknown subagent_handover action ${JSON.stringify(action)}.`);
+      }
+      return dispatch(`subagent_handover action "${action}"`, actions[action as Action])(params, ctx);
+    },
+  });
+
+  const ownerToolDescriptions: Record<OwnerTool, string> = {
+    subagent_ready: "Current managed owner only: acknowledge readiness.",
+    subagent_adopt: "Fresh owner only: claim the launch token and adopt the handover.",
+  };
+  for (const name of Object.keys(ownerToolDescriptions) as OwnerTool[]) {
+    pi.registerTool({
+      name,
+      label: name,
+      description: ownerToolDescriptions[name],
+      parameters: { type: "object", properties: {}, additionalProperties: true },
+      execute: (_toolCallId, params, _signal, _onUpdate, ctx) => dispatch(name, ownerTools[name])(params, ctx),
+    });
+  }
+}
