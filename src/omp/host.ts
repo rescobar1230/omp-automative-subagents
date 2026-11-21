@@ -1,0 +1,185 @@
+// Minimal structural type surface of the omp 19 extension host that this port
+// uses (plan §6.3). omp ships as a compiled binary and no `@oh-my-pi/*` package
+// is installed, so these are local declarations, not imports. The real host
+// object passed to the factory satisfies them structurally.
+//
+// Source of truth: packages/coding-agent/src/extensibility/extensions/types.ts
+// in can1357/oh-my-pi (omp 19.x), the `omp://extensions.md` docs, and the live
+// spikes in docs/spikes.md. Shapes marked UNCERTAIN were not observed directly;
+// drift from real omp is caught by the L1 live check, not by unit tests.
+
+// ── Handler context ─────────────────────────────────────────────────────────
+
+/** `ctx.agent`: the agent this session runs (omp://extensions.md, "Handler context"). */
+export interface AgentInfo {
+  kind: "main" | "sub";
+  /** Dotted for nested agents, e.g. `Owner.Worker` (S2). */
+  id: string;
+  name: string;
+  depth: number;
+  parentId?: string;
+}
+
+/** `ctx.getContextUsage()` as observed in subagents at `turn_end` (S6). */
+export interface ContextUsage {
+  /** UNCERTAIN: may be null when no estimate exists yet (not observed). */
+  tokens: number | null;
+  contextWindow: number;
+  /** Percent of the window, 0–100 (S6 observed 0.39 for 3947/1000000). */
+  percent: number | null;
+}
+
+export interface SessionManagerView {
+  getSessionId(): string;
+  /** Absent for sessions that are not persisted (e.g. `--no-session`). */
+  getSessionFile(): string | undefined;
+}
+
+/** Opaque managed-timer handle (`ctx.setInterval` result). */
+export type TimerHandle = unknown;
+
+export interface ExtensionContext {
+  cwd: string;
+  agent: AgentInfo;
+  sessionManager: SessionManagerView;
+  /** UNCERTAIN: may return undefined before the first model response. */
+  getContextUsage(): ContextUsage | undefined;
+  setInterval(fn: () => void, ms: number): TimerHandle;
+  clearTimer(handle: TimerHandle): void;
+}
+
+// ── Events (`pi.on`) ────────────────────────────────────────────────────────
+
+/** UNCERTAIN: payload fields beyond these are not read by the port. */
+export type SessionStartEvent = object;
+export type SessionShutdownEvent = object;
+export type TurnEndEvent = object;
+export interface AgentEndEvent {
+  willContinue?: boolean;
+}
+
+export interface ToolCallEvent {
+  toolName: string;
+  toolCallId: string;
+  input: Record<string, unknown>;
+}
+
+export interface BlockResult {
+  block: true;
+  reason: string;
+}
+
+/** omp://extensions.md "Subagent lifecycle". UNCERTAIN beyond `agent`. */
+export interface BeforeSubagentSpawnEvent {
+  agent: string;
+  invocationKind?: string;
+  modelRole?: string;
+  patterns?: string[];
+  spawnKey?: string;
+}
+
+export interface ExtensionEvents {
+  session_start: SessionStartEvent;
+  session_shutdown: SessionShutdownEvent;
+  turn_end: TurnEndEvent;
+  agent_end: AgentEndEvent;
+  tool_call: ToolCallEvent;
+  before_subagent_spawn: BeforeSubagentSpawnEvent;
+}
+
+/** What a handler may return per event; only the blocking events return anything. */
+export interface ExtensionEventResults {
+  session_start: void;
+  session_shutdown: void;
+  turn_end: void;
+  agent_end: void;
+  tool_call: BlockResult | void;
+  before_subagent_spawn: BlockResult | void;
+}
+
+export type ExtensionEventName = keyof ExtensionEvents;
+
+export type ExtensionHandler<K extends ExtensionEventName> = (
+  event: ExtensionEvents[K],
+  ctx: ExtensionContext,
+) => ExtensionEventResults[K] | Promise<ExtensionEventResults[K]>;
+
+// ── Session event bus (`pi.events`) ─────────────────────────────────────────
+
+export const SUBAGENT_LIFECYCLE_CHANNEL = "task:subagent:lifecycle";
+
+/** S2 payload, delivered to the DIRECT parent's instance only. */
+export interface SubagentLifecycleEvent {
+  /** Dotted child id; the parent id is the prefix. */
+  id: string;
+  agent: string;
+  parentToolCallId: string;
+  detached: boolean;
+  agentSource: string;
+  /** Observed: started, completed. UNCERTAIN: failed, aborted (plan §4.5). */
+  status: "started" | "completed" | "failed" | "aborted";
+  /** The child's session JSONL path. */
+  sessionFile: string;
+  index: number;
+}
+
+/** Per-session bus (S6): an emit never reaches another session. */
+export interface EventBus {
+  /** UNCERTAIN: return value (unsubscribe) is not relied on. */
+  on(channel: string, handler: (data: unknown) => void): unknown;
+  emit(channel: string, data: unknown): void;
+}
+
+// ── Tools and messages ──────────────────────────────────────────────────────
+
+export interface TextContent {
+  type: "text";
+  text: string;
+}
+
+export interface ToolResult {
+  content: TextContent[];
+  details?: Record<string, unknown>;
+  /** UNCERTAIN: honored by omp's result normalization; harmless if ignored. */
+  isError?: boolean;
+}
+
+/** Plain JSON-schema object (no typebox; omp accepts JSON schema). */
+export type JsonSchema = Record<string, unknown>;
+
+export interface ToolDefinition {
+  name: string;
+  label: string;
+  description: string;
+  parameters: JsonSchema;
+  execute(
+    toolCallId: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    onUpdate: unknown,
+    ctx: ExtensionContext,
+  ): Promise<ToolResult>;
+}
+
+export interface CustomMessage {
+  customType: string;
+  content: string;
+  display?: boolean;
+  details?: unknown;
+}
+
+export interface SendMessageOptions {
+  deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+  triggerTurn?: boolean;
+}
+
+// ── Extension API ───────────────────────────────────────────────────────────
+
+export interface ExtensionAPI {
+  registerTool(tool: ToolDefinition): void;
+  on<K extends ExtensionEventName>(event: K, handler: ExtensionHandler<K>): void;
+  events: EventBus;
+  sendMessage(message: CustomMessage, options?: SendMessageOptions): void;
+}
+
+export type ExtensionFactory = (pi: ExtensionAPI) => void;
