@@ -59,6 +59,9 @@ export type ActivityReadResult =
   | { ok: true; activity: SubagentActivityState }
   | { ok: false; reason: "missing" | "invalid" | "wrong-id"; error?: string };
 
+/** omp `SessionShutdownEvent.reason`, same values as pi. */
+export type SubagentShutdownReason = "quit" | "reload" | "new" | "resume" | "fork";
+
 /**
  * Child-side writer for the per-child telemetry file. Trimmed from pi to the
  * context-carrying boundaries; turn/tool activity otherwise travels as omp
@@ -70,6 +73,12 @@ export interface SubagentActivityRecorder {
   agentEndWaiting(): void;
   /** `agent_end` that ends the child: phase `done`; the recorder stops writing. */
   agentEndDone(): void;
+  /**
+   * `session_shutdown`. Only `quit` is final (`done`); other reasons leave the
+   * last snapshot in place and stop writing. omp parking also fires this event
+   * (S3); the reason it carries there was not observed.
+   */
+  sessionShutdown(reason: SubagentShutdownReason): void;
   turnEnd(turnIndex?: number, contextUsage?: ContextUsageReading | null): void;
   modelSelect(contextUsage?: ContextUsageReading | null): void;
   sessionCompact(contextUsage?: ContextUsageReading | null): void;
@@ -249,6 +258,7 @@ function createNoopRecorder(): SubagentActivityRecorder {
     sessionStart() {},
     agentEndWaiting() {},
     agentEndDone() {},
+    sessionShutdown() {},
     turnEnd() {},
     modelSelect() {},
     sessionCompact() {},
@@ -413,6 +423,10 @@ export function createSubagentActivityRecorder(params: {
     },
     agentEndDone() {
       markDone("agent_end");
+    },
+    sessionShutdown(reason) {
+      if (reason === "quit") markDone("session_shutdown");
+      else disable();
     },
     turnEnd(turnIndex, contextUsage) {
       record("turn_end", (current) => {

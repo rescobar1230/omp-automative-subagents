@@ -532,4 +532,48 @@ describe("activity context telemetry", () => {
       assert.equal(snapshot.updatedAt, 4_000);
     });
   });
+
+  // pi test/test.ts "does not mark reload shutdown as the final done snapshot" (K2).
+  it("does not mark a reload shutdown as the final done snapshot", () => {
+    withTempDir((dir) => {
+      let currentNow = 1_000;
+      const activityFile = activity.getSubagentActivityFile(dir, "child-1");
+      const recorder = activity.createSubagentActivityRecorder({
+        runningChildId: "child-1",
+        activityFile,
+        now: () => currentNow,
+      });
+
+      recorder.sessionStart();
+      recorder.sessionShutdown("reload");
+      let snapshot = readActivity(activityFile);
+      assert.equal(snapshot.phase, "starting");
+      assert.equal(snapshot.latestEvent, "session_start");
+
+      // The recorder is disabled after a non-quit shutdown.
+      currentNow = 2_000;
+      recorder.turnEnd(1);
+      snapshot = readActivity(activityFile);
+      assert.equal(snapshot.latestEvent, "session_start");
+    });
+  });
+
+  it("records a quit shutdown as the final done snapshot", () => {
+    withTempDir((dir) => {
+      const activityFile = activity.getSubagentActivityFile(dir, "child-1");
+      const recorder = activity.createSubagentActivityRecorder({
+        runningChildId: "child-1",
+        activityFile,
+        now: () => 1_000,
+      });
+
+      recorder.sessionStart();
+      recorder.agentEndWaiting();
+      recorder.sessionShutdown("quit");
+      const snapshot = readActivity(activityFile);
+      assert.equal(snapshot.latestEvent, "session_shutdown");
+      assert.equal(snapshot.phase, "done");
+      assert.equal(snapshot.waitingSince, undefined);
+    });
+  });
 });
