@@ -6,6 +6,7 @@ import type {
   SubagentLifecycleEvent,
 } from "../host.ts";
 import type { Runtime } from "../extension.ts";
+import { completeEstablishment, markEstablishmentSpawn } from "../actions/establish.ts";
 
 export type HookHandler<K extends ExtensionEventName> = (
   event: ExtensionEvents[K],
@@ -20,12 +21,12 @@ export type HookTable = { [K in ExtensionEventName]: HookHandler<K>[] };
  * wins and later handlers are skipped. Slices append one entry each.
  */
 export const hooks: HookTable = {
-  session_start: [],
+  session_start: [completeEstablishment],
   session_shutdown: [],
   turn_end: [],
   agent_end: [],
   tool_call: [],
-  before_subagent_spawn: [],
+  before_subagent_spawn: [markEstablishmentSpawn],
 };
 
 export type LifecycleHandler = (
