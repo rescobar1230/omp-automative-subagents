@@ -7,6 +7,7 @@ import type {
 } from "../host.ts";
 import type { Runtime } from "../extension.ts";
 import { completeEstablishment, markEstablishmentSpawn } from "../actions/establish.ts";
+import { contextAgentEnd, contextLifecycle, contextSessionShutdown, contextSessionStart, contextTurnEnd } from "./context.ts";
 import { gateWorkerSpawn } from "./dispatch.ts";
 import { fence } from "./fence.ts";
 import { recordWorkerLifecycle } from "./lifecycle.ts";
@@ -24,10 +25,10 @@ export type HookTable = { [K in ExtensionEventName]: HookHandler<K>[] };
  * wins and later handlers are skipped. Slices append one entry each.
  */
 export const hooks: HookTable = {
-  session_start: [completeEstablishment],
-  session_shutdown: [],
-  turn_end: [],
-  agent_end: [],
+  session_start: [completeEstablishment, contextSessionStart],
+  session_shutdown: [contextSessionShutdown],
+  turn_end: [contextTurnEnd],
+  agent_end: [contextAgentEnd],
   tool_call: [fence],
   // markEstablishmentSpawn acts only in main sessions, gateWorkerSpawn only in the current owner.
   before_subagent_spawn: [markEstablishmentSpawn, gateWorkerSpawn],
@@ -44,4 +45,4 @@ export type LifecycleHandler = (
  * session's ctx (S2: only the direct parent receives a child's events).
  * Slices append one entry each.
  */
-export const lifecycle: LifecycleHandler[] = [recordWorkerLifecycle];
+export const lifecycle: LifecycleHandler[] = [recordWorkerLifecycle, contextLifecycle];
