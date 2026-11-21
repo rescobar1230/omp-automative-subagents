@@ -9,9 +9,11 @@ import type {
   ExtensionEventName,
   ExtensionEventResults,
   ExtensionEvents,
+  SubagentLifecycleEvent,
   ToolResult,
 } from "./host.ts";
-import { hooks, type HookHandler } from "./hooks/index.ts";
+import { SUBAGENT_LIFECYCLE_CHANNEL } from "./host.ts";
+import { hooks, lifecycle, type HookHandler } from "./hooks/index.ts";
 
 /** This session's identity; `sessionFile` is null for unpersisted sessions. */
 export type RuntimeIdentity = Omit<OwnerIdentity, "sessionFile"> & { sessionFile: string | null };
@@ -63,6 +65,19 @@ export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionA
 
 function register(pi: ExtensionAPI, coordinationDir: string): void {
   let runtime: Runtime | null = null;
+  // Bus handlers get no ctx; lifecycle handlers run with the receiving session's.
+  let sessionCtx: ExtensionContext | null = null;
+
+  pi.events.on(SUBAGENT_LIFECYCLE_CHANNEL, (data) => {
+    const ctx = sessionCtx;
+    const current = runtime;
+    if (!ctx || !current) return;
+    void (async () => {
+      for (const handler of lifecycle) await handler(data as SubagentLifecycleEvent, ctx, current);
+    })().catch((error: unknown) => {
+      console.error(`[omp-automative-subagents] lifecycle handler failed: ${String(error)}`);
+    });
+  });
 
   pi.on("session_start", async (event, ctx) => {
     runtime = {
@@ -74,6 +89,7 @@ function register(pi: ExtensionAPI, coordinationDir: string): void {
       coordinationDir,
       now: Date.now,
     };
+    sessionCtx = ctx;
     await runHooks("session_start", event, ctx, runtime);
   });
 

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import type { ImplementationState, OwnerLease } from "../../src/core/coordination.ts";
 import { classifyCaller, type CallerState } from "../../src/omp/caller.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 import type { Runtime } from "../../src/omp/extension.ts";
-import { hooks } from "../../src/omp/hooks/index.ts";
+import { hooks, lifecycle, type LifecycleHandler } from "../../src/omp/hooks/index.ts";
 
 function lease(session: FakeSession, overrides: Partial<OwnerLease> = {}): OwnerLease {
   return {
@@ -185,6 +186,23 @@ describe("fake host harness", () => {
     }
     // Both instances share the hooks table (only extension.ts is re-evaluated).
     assert.deepEqual(seen, [h.coordinationDir, h.coordinationDir]);
+  });
+
+  test("lifecycle events reach the parent's lifecycle handlers with its session ctx and runtime", async () => {
+    const seen: Array<{ id: string; agentId: string; dir: string }> = [];
+    const capture: LifecycleHandler = (event, ctx, runtime) => {
+      seen.push({ id: event.id, agentId: ctx.agent.id, dir: runtime.coordinationDir });
+    };
+    lifecycle.push(capture);
+    try {
+      const main = await h.addSession({ id: "lcM", kind: "main" });
+      const child = await h.addSession({ id: "lcM.C", kind: "sub", parent: main });
+      h.emitLifecycle(child, "started");
+      await setImmediate();
+    } finally {
+      lifecycle.splice(lifecycle.indexOf(capture), 1);
+    }
+    assert.deepEqual(seen, [{ id: "lcM.C", agentId: "lcM", dir: h.coordinationDir }]);
   });
 
   test("setContextUsage controls what ctx.getContextUsage returns", async () => {

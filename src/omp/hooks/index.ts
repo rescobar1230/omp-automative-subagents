@@ -1,4 +1,10 @@
-import type { ExtensionContext, ExtensionEventName, ExtensionEventResults, ExtensionEvents } from "../host.ts";
+import type {
+  ExtensionContext,
+  ExtensionEventName,
+  ExtensionEventResults,
+  ExtensionEvents,
+  SubagentLifecycleEvent,
+} from "../host.ts";
 import type { Runtime } from "../extension.ts";
 
 export type HookHandler<K extends ExtensionEventName> = (
@@ -21,3 +27,16 @@ export const hooks: HookTable = {
   tool_call: [],
   before_subagent_spawn: [],
 };
+
+export type LifecycleHandler = (
+  event: SubagentLifecycleEvent,
+  ctx: ExtensionContext,
+  runtime: Runtime,
+) => void | Promise<void>;
+
+/**
+ * `task:subagent:lifecycle` handlers, run in order with the receiving (parent)
+ * session's ctx (S2: only the direct parent receives a child's events).
+ * Slices append one entry each.
+ */
+export const lifecycle: LifecycleHandler[] = [];
