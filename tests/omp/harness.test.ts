@@ -190,6 +190,22 @@ describe("fake host harness", () => {
     assert.deepEqual(seen, [h.coordinationDir, h.coordinationDir]);
   });
 
+  test("runtime.sendMessage delivers into the hook's own session", async () => {
+    let send: Runtime["sendMessage"] | undefined;
+    const capture = (_event: unknown, _ctx: unknown, runtime: Runtime) => {
+      send ??= runtime.sendMessage;
+    };
+    hooks.session_start.push(capture);
+    let s: FakeSession;
+    try {
+      s = await h.addSession({ id: "sendS", kind: "main" });
+    } finally {
+      hooks.session_start.splice(hooks.session_start.indexOf(capture), 1);
+    }
+    send!({ customType: "t", content: "x" }, { deliverAs: "aside", triggerTurn: true });
+    assert.deepEqual(s.sent, [{ message: { customType: "t", content: "x" }, options: { deliverAs: "aside", triggerTurn: true } }]);
+  });
+
   test("lifecycle events reach the parent's lifecycle handlers with its session ctx and runtime", async () => {
     const seen: Array<{ id: string; agentId: string; dir: string }> = [];
     const capture: LifecycleHandler = (event, ctx, runtime) => {
