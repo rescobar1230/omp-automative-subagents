@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 
 import type {
   AgentInfo,
+  ContextUsage,
   CustomMessage,
   ExtensionAPI,
   ExtensionContext,
@@ -28,12 +29,12 @@ import type {
   ToolResult,
 } from "../../src/omp/host.ts";
 import { SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/omp/host.ts";
-import mainThreadExtension from "../../src/omp/extension.ts";
+import { createExtension } from "../../src/omp/extension.ts";
 
 const EXTENSION_URL = pathToFileURL(join(import.meta.dirname, "../../src/omp/extension.ts")).href;
 
 interface ExtensionModule {
-  default: ExtensionFactory;
+  createExtension: typeof createExtension;
 }
 
 /**
@@ -41,9 +42,9 @@ interface ExtensionModule {
  * dynamic import: the query string is what makes Node evaluate another module
  * instance with its own state, as an omp worker thread would (S3).
  */
-async function loadWorkerThreadExtension(): Promise<ExtensionFactory> {
+async function loadWorkerThreadFactory(): Promise<typeof createExtension> {
   const module: ExtensionModule = await import(`${EXTENSION_URL}?instance=2`);
-  return module.default;
+  return module.createExtension;
 }
 
 type AnyHandler = (event: unknown, ctx: ExtensionContext) => unknown;
@@ -82,6 +83,8 @@ export interface FakeSession {
   emit(channel: string, data: unknown): void;
   /** Fire due intervals registered through `ctx.setInterval`. */
   tick(): void;
+  /** Set what `ctx.getContextUsage()` returns from now on (undefined by default). */
+  setContextUsage(usage: ContextUsage | undefined): void;
 }
 
 export interface Harness {
@@ -96,9 +99,10 @@ export interface Harness {
 export async function createHarness(): Promise<Harness> {
   const root = mkdtempSync(join(tmpdir(), "omp-port-harness-"));
   const coordinationDir = join(root, "coordination");
+  const workerThreadFactory = await loadWorkerThreadFactory();
   const modules: Record<1 | 2, ExtensionFactory> = {
-    1: mainThreadExtension,
-    2: await loadWorkerThreadExtension(),
+    1: createExtension({ coordinationDir }),
+    2: workerThreadFactory({ coordinationDir }),
   };
   const lifecycleIndex = new Map<string, number>();
 
@@ -111,6 +115,7 @@ export async function createHarness(): Promise<Harness> {
     const tools = new Map<string, ToolDefinition>();
     const intervals: Array<() => void> = [];
     const sent: SentMessage[] = [];
+    let contextUsage: ContextUsage | undefined;
 
     const agent: AgentInfo = {
       kind: options.kind,
@@ -127,7 +132,7 @@ export async function createHarness(): Promise<Harness> {
         getSessionId: () => options.id,
         getSessionFile: () => sessionFile,
       },
-      getContextUsage: () => undefined,
+      getContextUsage: () => contextUsage,
       setInterval(fn) {
         intervals.push(fn);
         return intervals.length - 1;
@@ -195,6 +200,9 @@ export async function createHarness(): Promise<Harness> {
       emit: (channel, data) => pi.events.emit(channel, data),
       tick() {
         for (const fn of [...intervals]) fn();
+      },
+      setContextUsage(usage) {
+        contextUsage = usage;
       },
     };
     await fire("session_start", {});

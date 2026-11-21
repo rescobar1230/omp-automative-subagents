@@ -48,7 +48,20 @@ async function runHooks<K extends ExtensionEventName>(
   return undefined as ExtensionEventResults[K];
 }
 
+export interface ExtensionOptions {
+  /** Registry root; defaults to `defaultCoordinationDir()` (tests pass a temp dir). */
+  coordinationDir?: string;
+}
+
 export default function extension(pi: ExtensionAPI): void {
+  createExtension()(pi);
+}
+
+export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionAPI) => void {
+  return (pi) => register(pi, options.coordinationDir ?? defaultCoordinationDir());
+}
+
+function register(pi: ExtensionAPI, coordinationDir: string): void {
   let runtime: Runtime | null = null;
 
   pi.on("session_start", async (event, ctx) => {
@@ -58,7 +71,7 @@ export default function extension(pi: ExtensionAPI): void {
         sessionFile: ctx.sessionManager.getSessionFile() ?? null,
         runtimeId: randomUUID(),
       },
-      coordinationDir: defaultCoordinationDir(),
+      coordinationDir,
       now: Date.now,
     };
     await runHooks("session_start", event, ctx, runtime);

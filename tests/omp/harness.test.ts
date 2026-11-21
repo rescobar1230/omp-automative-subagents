@@ -4,6 +4,8 @@ import { after, before, describe, test } from "node:test";
 import type { ImplementationState, OwnerLease } from "../../src/core/coordination.ts";
 import { classifyCaller, type CallerState } from "../../src/omp/caller.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
+import type { Runtime } from "../../src/omp/extension.ts";
+import { hooks } from "../../src/omp/hooks/index.ts";
 
 function lease(session: FakeSession, overrides: Partial<OwnerLease> = {}): OwnerLease {
   return {
@@ -167,5 +169,28 @@ describe("fake host harness", () => {
     assert.notEqual(h.moduleFor(1), h.moduleFor(2));
     assert.equal(other.instance, 2);
     assert.ok(other.toolNames().includes("subagent_handover"));
+  });
+
+  test("both module instances build their runtime on the harness coordination dir", async () => {
+    const seen: string[] = [];
+    const capture = (_event: unknown, _ctx: unknown, runtime: Runtime) => {
+      seen.push(runtime.coordinationDir);
+    };
+    hooks.session_start.push(capture);
+    try {
+      const main = await h.addSession({ id: "dirM", kind: "main" });
+      await h.addSession({ id: "dirM.W", kind: "sub", parent: main, instance: 2 });
+    } finally {
+      hooks.session_start.splice(hooks.session_start.indexOf(capture), 1);
+    }
+    // Both instances share the hooks table (only extension.ts is re-evaluated).
+    assert.deepEqual(seen, [h.coordinationDir, h.coordinationDir]);
+  });
+
+  test("setContextUsage controls what ctx.getContextUsage returns", async () => {
+    const s = await h.addSession({ id: "usageS", kind: "sub", parent: await h.addSession({ id: "usageM", kind: "main" }) });
+    assert.equal(s.ctx.getContextUsage(), undefined);
+    s.setContextUsage({ tokens: 3947, contextWindow: 1_000_000, percent: 0.39 });
+    assert.deepEqual(s.ctx.getContextUsage(), { tokens: 3947, contextWindow: 1_000_000, percent: 0.39 });
   });
 });
