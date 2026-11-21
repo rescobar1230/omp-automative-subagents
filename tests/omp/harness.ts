@@ -7,7 +7,7 @@
  *
  * Drift from the real omp 19 host is not caught here; that is L1's job.
  */
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -108,7 +108,11 @@ export async function createHarness(): Promise<Harness> {
 
   async function addSession(options: SessionOptions): Promise<FakeSession> {
     const instance = options.instance ?? 1;
-    const sessionFile = join(root, `${options.id}.jsonl`);
+    // omp keeps a child's session file in its parent's artifacts dir (the
+    // parent's session file without `.jsonl`), observed in real sessions.
+    const sessionDir = options.parent ? options.parent.sessionFile.replace(/\.jsonl$/, "") : root;
+    mkdirSync(sessionDir, { recursive: true });
+    const sessionFile = join(sessionDir, `${options.id}.jsonl`);
     writeFileSync(sessionFile, "");
     const handlers = new Map<string, AnyHandler[]>();
     const busHandlers = new Map<string, Array<(data: unknown) => void>>();

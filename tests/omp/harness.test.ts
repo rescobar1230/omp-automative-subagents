@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 
 import type { ImplementationState, OwnerLease } from "../../src/core/coordination.ts";
 import { classifyCaller, type CallerState } from "../../src/omp/caller.ts";
@@ -210,5 +212,14 @@ describe("fake host harness", () => {
     assert.equal(s.ctx.getContextUsage(), undefined);
     s.setContextUsage({ tokens: 3947, contextWindow: 1_000_000, percent: 0.39 });
     assert.deepEqual(s.ctx.getContextUsage(), { tokens: 3947, contextWindow: 1_000_000, percent: 0.39 });
+  });
+
+  test("a child's session file lives in its parent's artifacts dir, as omp lays it out", async () => {
+    const main = await h.addSession({ id: "layM", kind: "main" });
+    const owner = await h.addSession({ id: "layM.O", kind: "sub", parent: main });
+    const worker = await h.addSession({ id: "layM.O.W", kind: "sub", parent: owner });
+    assert.equal(owner.sessionFile, join(main.sessionFile.replace(/\.jsonl$/, ""), "layM.O.jsonl"));
+    assert.equal(worker.sessionFile, join(owner.sessionFile.replace(/\.jsonl$/, ""), "layM.O.W.jsonl"));
+    assert.ok(existsSync(worker.sessionFile));
   });
 });
