@@ -30,6 +30,7 @@ export const hooks: HookTable = {
   turn_end: [contextTurnEnd],
   agent_end: [contextAgentEnd],
   tool_call: [fence],
+  tool_result: [],
   // markEstablishmentSpawn acts only in main sessions, gateWorkerSpawn only in the current owner.
   before_subagent_spawn: [markEstablishmentSpawn, gateWorkerSpawn],
 };

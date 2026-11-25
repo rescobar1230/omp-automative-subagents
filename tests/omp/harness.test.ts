@@ -145,6 +145,21 @@ describe("fake host harness", () => {
     assert.deepEqual(result, { block: true, reason: "fenced" });
   });
 
+  test("tool_result reaches the extension's tool_result hooks with the session runtime", async () => {
+    const seen: Array<{ id: string; dir: string }> = [];
+    const capture = (event: { toolCallId: string }, _ctx: unknown, runtime: Runtime) => {
+      seen.push({ id: event.toolCallId, dir: runtime.coordinationDir });
+    };
+    hooks.tool_result.push(capture);
+    try {
+      const s = await h.addSession({ id: "resultS", kind: "main" });
+      await s.fire("tool_result", { toolName: "write", toolCallId: "w1", input: {}, content: [], isError: false });
+    } finally {
+      hooks.tool_result.splice(hooks.tool_result.indexOf(capture), 1);
+    }
+    assert.deepEqual(seen, [{ id: "w1", dir: h.coordinationDir }]);
+  });
+
   test("an unknown subagent_handover action is an error naming it", async () => {
     const s = await h.addSession({ id: "toolS", kind: "main" });
     const result = await s.callTool("subagent_handover", { action: "frobnicate" });

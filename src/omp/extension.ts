@@ -32,6 +32,7 @@ const HOOK_EVENTS: readonly ExtensionEventName[] = [
   "turn_end",
   "agent_end",
   "tool_call",
+  "tool_result",
   "before_subagent_spawn",
 ];
 

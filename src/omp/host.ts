@@ -64,6 +64,18 @@ export interface ToolCallEvent {
   input: Record<string, unknown>;
 }
 
+/**
+ * omp `ToolResultEventBase` (pi-coding-agent 0.87 types.d.ts): fired after a
+ * tool runs. The port only observes it; it never rewrites the result.
+ */
+export interface ToolResultEvent {
+  toolName: string;
+  toolCallId: string;
+  input: Record<string, unknown>;
+  content: Array<{ type: string; text?: string }>;
+  isError: boolean;
+}
+
 export interface BlockResult {
   block: true;
   reason: string;
@@ -84,6 +96,7 @@ export interface ExtensionEvents {
   turn_end: TurnEndEvent;
   agent_end: AgentEndEvent;
   tool_call: ToolCallEvent;
+  tool_result: ToolResultEvent;
   before_subagent_spawn: BeforeSubagentSpawnEvent;
 }
 
@@ -94,6 +107,7 @@ export interface ExtensionEventResults {
   turn_end: void;
   agent_end: void;
   tool_call: BlockResult | void;
+  tool_result: void;
   before_subagent_spawn: BlockResult | void;
 }
 
