@@ -11,6 +11,7 @@ import { contextAgentEnd, contextLifecycle, contextSessionShutdown, contextSessi
 import { gateWorkerSpawn } from "./dispatch.ts";
 import { fence } from "./fence.ts";
 import { recordWorkerLifecycle } from "./lifecycle.ts";
+import { managedTriggerTurnEnd } from "./managed-trigger.ts";
 
 export type HookHandler<K extends ExtensionEventName> = (
   event: ExtensionEvents[K],
@@ -27,7 +28,7 @@ export type HookTable = { [K in ExtensionEventName]: HookHandler<K>[] };
 export const hooks: HookTable = {
   session_start: [completeEstablishment, contextSessionStart],
   session_shutdown: [contextSessionShutdown],
-  turn_end: [contextTurnEnd],
+  turn_end: [contextTurnEnd, managedTriggerTurnEnd],
   agent_end: [contextAgentEnd],
   tool_call: [fence],
   tool_result: [],
