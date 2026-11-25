@@ -45,7 +45,7 @@ import {
   continuationStatusText,
   verificationStatusText,
   type ContinuationView,
-} from "../../src/omp/actions/mandate.ts";
+} from "../../src/omp/actions/continuation.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 

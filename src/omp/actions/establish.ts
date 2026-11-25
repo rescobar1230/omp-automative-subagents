@@ -31,7 +31,7 @@ import {
 import { classifyCaller } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
 import type { BeforeSubagentSpawnEvent, ExtensionContext, SessionStartEvent, ToolResult } from "../host.ts";
-import { coordinationErrorResult } from "./status.ts";
+import { coordinationErrorResult } from "./continuation.ts";
 
 /** Durable reservation written next to the registry; the registry stays the authority. */
 interface Reservation {

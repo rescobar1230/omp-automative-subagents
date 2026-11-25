@@ -17,12 +17,8 @@ import {
   type VerificationTotals,
 } from "../../core/verification.ts";
 import type { ActionHandler } from "./index.ts";
-import {
-  assertSupervisorCaller,
-  coordinationErrorResult,
-  readAddressedImplementation,
-  verificationStatusText,
-} from "./mandate.ts";
+import { coordinationErrorResult, verificationStatusText } from "./continuation.ts";
+import { assertSupervisorCaller, readAddressedImplementation } from "./mandate.ts";
 
 /** Optional tool string; core validates bounds and content. */
 function optionalString(value: unknown, field: string): string | undefined {

@@ -3,12 +3,8 @@ import { projectStatus } from "../../core/projection.ts";
 import { classifyCaller } from "../caller.ts";
 import type { ExtensionContext } from "../host.ts";
 import type { ActionHandler } from "./index.ts";
-import {
-  buildContinuation,
-  continuationStatusText,
-  coordinationErrorResult,
-  readAddressedImplementation,
-} from "./mandate.ts";
+import { buildContinuation, continuationStatusText, coordinationErrorResult } from "./continuation.ts";
+import { readAddressedImplementation } from "./mandate.ts";
 
 /**
  * Reconciliation is scope-free: only the expected baseline revision/digest are
