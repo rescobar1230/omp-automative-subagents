@@ -18,6 +18,7 @@ export const ACTIONS = [
   "record",
   "status",
   "recover",
+  "restart",
   "stop",
 ] as const;
 
