@@ -299,3 +299,45 @@ describe("omp worker records", () => {
       expectError(() => read(root), "corrupt");
     }));
 });
+
+// ── omp owner exit evidence (K3): lifecycle source and reasons ──────────────
+
+describe("omp owner exit evidence", () => {
+  for (const status of ["completed", "failed", "aborted"] as const) {
+    it(`records a lifecycle ${status} exit and reads it back`, () =>
+      withRoot((root) => {
+        establishRegistry(root);
+        const owner = makeOwner(root, 1);
+        coordination.markOwnerExited({
+          coordinationDir: coordDir(root),
+          implementationId: IMPLEMENTATION,
+          generation: 1,
+          sessionFile: owner.sessionFile,
+          diagnostics: { source: "lifecycle", reason: `lifecycle-${status}`, exitCode: 0 },
+        });
+        const diagnostics = read(root)?.owner?.exitDiagnostics;
+        assert.equal(read(root)?.owner?.status, "exited");
+        assert.equal(diagnostics?.source, "lifecycle");
+        assert.deepEqual(diagnostics?.observedBy, ["lifecycle"]);
+        assert.equal(diagnostics?.reason, `lifecycle-${status}`);
+        // Lifecycle status carries no shell exit code; none is fabricated.
+        assert.equal(diagnostics?.exitCode, null);
+      }));
+  }
+
+  it("still reads a pi-era sentinel exit record", () =>
+    withRoot((root) => {
+      establishRegistry(root);
+      const owner = makeOwner(root, 1);
+      coordination.markOwnerExited({
+        coordinationDir: coordDir(root),
+        implementationId: IMPLEMENTATION,
+        generation: 1,
+        sessionFile: owner.sessionFile,
+        diagnostics: { source: "watcher", reason: "sentinel", exitCode: 3 },
+      });
+      const diagnostics = read(root)?.owner?.exitDiagnostics;
+      assert.equal(diagnostics?.reason, "sentinel");
+      assert.equal(diagnostics?.exitCode, 3);
+    }));
+});

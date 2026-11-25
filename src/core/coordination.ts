@@ -696,16 +696,26 @@ export interface AdoptionAck {
 
 /**
  * Who recorded an exit observation. `unknown` exists so an absent source is a
- * validated value rather than an untyped string.
+ * validated value rather than an untyped string. `lifecycle` is omp's
+ * `task:subagent:lifecycle` status (plan §4.5); `watcher` and
+ * `session-shutdown` are pi-era observers, still readable from old records but
+ * no longer produced by the omp adapter.
  */
-export const OWNER_EXIT_SOURCES = ["watcher", "session-shutdown", "unknown"] as const;
+export const OWNER_EXIT_SOURCES = ["watcher", "session-shutdown", "lifecycle", "unknown"] as const;
 export type OwnerExitSource = (typeof OWNER_EXIT_SOURCES)[number];
-/** Which observed evidence produced the exit record. A `done` sidecar is not an error. */
+/**
+ * Which observed evidence produced the exit record. A `done` sidecar is not an
+ * error. The `lifecycle-*` values are omp lifecycle statuses (K3); the others
+ * are pi tmux evidence, kept readable for old records but no longer produced.
+ */
 export const OWNER_EXIT_REASONS = [
   "sentinel",
   "exit-sidecar-error",
   "exit-sidecar-done",
   "watcher-error",
+  "lifecycle-completed",
+  "lifecycle-failed",
+  "lifecycle-aborted",
 ] as const;
 export type OwnerExitReason = (typeof OWNER_EXIT_REASONS)[number];
 /** Bounded list of observers that contributed to one exit record. */
