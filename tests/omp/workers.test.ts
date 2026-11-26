@@ -19,6 +19,7 @@ import {
   setMandateBaseline,
   type ImplementationState,
 } from "../../src/core/coordination.ts";
+import { projectStatus } from "../../src/core/projection.ts";
 import { SUBAGENT_LIFECYCLE_CHANNEL, type SubagentLifecycleEvent } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
@@ -154,6 +155,47 @@ describe("worker lifecycle in the owner session", () => {
       assert.equal(event?.payload.status, status);
     });
   }
+
+  test("a recorded result is claimed and finalized as delivered at once, with no re-injected message", async () => {
+    const worker = await h.addSession({ id: "Orch.Builder", kind: "sub", parent: owner, agentName: "mp-worker" });
+    h.emitLifecycle(worker, "started");
+    await setImmediate();
+    h.emitLifecycle(worker, "completed");
+    await setImmediate();
+
+    const state = registry(h);
+    const event = state.events.find((e) => e.id === "result:Orch.Builder:call-Orch.Builder");
+    assert.equal(event?.state, "delivered", "omp delivers the result natively; the ledger records it as delivered");
+    assert.equal(event?.claim, null);
+    assert.equal(event?.attempts, 1);
+    assert.equal(event?.lastDeliveredGeneration, 1);
+    assert.equal(typeof event?.deliveredAt, "number");
+    const projected = projectStatus(state).events;
+    assert.equal(projected.pending, 0, "status no longer counts the result as pending");
+    assert.equal(projected.claimed, 0);
+    assert.equal(projected.delivered, 1);
+    assert.deepEqual(owner.sent, [], "the adapter never re-injects the result with sendMessage");
+    assert.deepEqual(main.sent, []);
+  });
+
+  test("a result recorded while delivery is fenced stays pending", async () => {
+    const worker = await h.addSession({ id: "Orch.Builder", kind: "sub", parent: owner, agentName: "mp-worker" });
+    h.emitLifecycle(worker, "started");
+    await setImmediate();
+    beginHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      isSubagentProcess: false,
+      reason: "context",
+    });
+    h.emitLifecycle(worker, "completed");
+    await setImmediate();
+
+    const event = registry(h).events.find((e) => e.id === "result:Orch.Builder:call-Orch.Builder");
+    assert.equal(event?.state, "pending", "core withholds delivery during a prepared handover");
+    assert.deepEqual(owner.sent, []);
+  });
 
   test("a new run of a known worker replaces the run and a late result of the old run is refused", async () => {
     const worker = await h.addSession({ id: "Orch.Builder", kind: "sub", parent: owner, agentName: "mp-worker" });
