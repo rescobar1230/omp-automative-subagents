@@ -2,12 +2,18 @@
  * D3: the managed 127k trigger (plan §4.4, brief item 14), ported from `hand`
  * 3199–3828. Seam: the `tests/omp/harness.ts` fake host. The owner session
  * samples `setContextUsage` at `fire("turn_end")`, and captured `sent` shows
- * the self-steer. Registry preconditions are built through `src/core`, never
- * through sibling actions (§6.2 rule 4).
+ * the self-steer. The supervisor's poll runs on `tick()`; its notices and the
+ * commit it issues are observed through captured `sent` and the registry.
+ * Registry preconditions are built through `src/core`, never through sibling
+ * actions (§6.2 rule 4). D2's `commit` action and `subagent_adopt` tool are
+ * called only as downstream steps of an automatic commit.
  */
 import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 
+import { getSubagentActivityFile, writeSubagentActivityFile } from "../../src/core/activity.ts";
 import {
   CONTEXT_HANDOVER_TOKENS,
   CONTEXT_USAGE_FRESH_FOR_MS,
@@ -16,9 +22,13 @@ import {
 } from "../../src/core/context-policy.ts";
 import {
   adoptGeneration,
+  beginHandover,
   cancelHandover,
   commitHandover,
+  coordinationPaths,
   establishImplementation,
+  finishWorker,
+  markHandoverLaunchState,
   markOwnerExited,
   ownerFromInput,
   readImplementation,
@@ -29,12 +39,14 @@ import {
   type OwnerLease,
   type WorkerRecord,
 } from "../../src/core/coordination.ts";
-import type { ContextUsage } from "../../src/omp/host.ts";
+import { launchPath } from "../../src/omp/actions/commit.ts";
+import type { ContextUsage, ToolResult } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
 const IMPL = "impl-1";
 const WINDOW = 200_000;
 const REQUEST = "subagent_handover_request";
+const NOTICE = "subagent_handover";
 
 describe("automatic context-threshold decision (core)", () => {
   const NOW = 1_700_000_000_000;
@@ -80,7 +92,7 @@ describe("automatic context-threshold decision (core)", () => {
   });
 });
 
-describe("automatic context-threshold handover (owner turn_end)", () => {
+describe("automatic context-threshold handover", () => {
   let h: Harness;
   let supervisor: FakeSession;
   let owner: FakeSession;
@@ -110,7 +122,8 @@ describe("automatic context-threshold handover (owner turn_end)", () => {
       surface: session.agentId,
       sessionFile: session.sessionFile,
       sessionId: session.sessionId,
-      activityFile: null,
+      // The P2 path (invariant 7): the owner's own recorder writes it.
+      activityFile: getSubagentActivityFile(dirname(session.sessionFile), session.agentId),
       contextStateFile: null,
       task: "brief",
       loadout: null,
@@ -134,6 +147,40 @@ describe("automatic context-threshold handover (owner turn_end)", () => {
   }
 
   const requests = (session: FakeSession) => session.sent.filter((entry) => entry.message.customType === REQUEST);
+  const notices = (pattern: RegExp, session: FakeSession = supervisor) =>
+    session.sent.filter((entry) => entry.message.customType === NOTICE && pattern.test(String(entry.message.content)));
+
+  function acknowledge(state: ImplementationState): void {
+    recordReadyAck({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      generation: state.handover!.fromGeneration,
+      handoverId: state.handover!.id,
+      checkpoint: "# Checkpoint\n\n- stage: test",
+    });
+  }
+
+  /** Prepare automatically, acknowledge, and settle the owner (agent_end after the ack). */
+  async function readyAutomatic(tokens = 131_000): Promise<ImplementationState> {
+    await turnAt(owner, usage(tokens));
+    const prepared = current();
+    assert.equal(prepared.handover?.phase, "prepared");
+    acknowledge(prepared);
+    await owner.fire("agent_end", {});
+    return current();
+  }
+
+  /** Raw on-disk rewrite, simulating a tampered or partially restored registry. */
+  function tamper(mutate: (raw: ImplementationState) => void): void {
+    const path = coordinationPaths(h.coordinationDir, IMPL).statePath;
+    const raw = JSON.parse(readFileSync(path, "utf8")) as ImplementationState;
+    mutate(raw);
+    writeFileSync(path, JSON.stringify(raw, null, 2), "utf8");
+  }
+
+  function commitText(result: ToolResult): string {
+    return result.content.map((part) => part.text).join("\n");
+  }
 
   // hand 3283 (owner half; the supervisor warning moves to the supervisor poll)
   test("prepares an automatic handover at 127000 tokens and self-steers one checkpoint request", async () => {
@@ -337,6 +384,291 @@ describe("automatic context-threshold handover (owner turn_end)", () => {
     assert.equal(requests(owner).length, 1, "the first generation's request is not repeated");
     assert.equal(Object.keys(again.workers).length, 1, "no duplicate worker was created");
     assert.equal(again.workers[worker.workerId]?.status, "running", "the adopted worker is not restarted");
+  });
+
+  // ── Supervisor auto-commit poll (hand 3283 warning, 3411–3828) ──
+
+  const launchExists = () => {
+    try {
+      readFileSync(launchPath(h.coordinationDir, IMPL), "utf8");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  function tokenOf(details: unknown): string {
+    const taskCall = details && typeof details === "object" && "taskCall" in details ? details.taskCall : undefined;
+    const task = taskCall && typeof taskCall === "object" && "task" in taskCall ? String(taskCall.task) : "";
+    const token = /subagent_adopt \{"token":"([^"]+)"\}/.exec(task)?.[1];
+    assert.ok(token, "the committed notice carries the exact task call with the launch token");
+    return token;
+  }
+
+  // hand 3283 (supervisor half)
+  test("the supervisor explains the automatic preparation exactly once, across ticks and a reload", async () => {
+    supervisor.tick();
+    assert.equal(notices(/./).length, 0, "nothing to explain before a trigger");
+    await turnAt(owner, usage(127_000));
+    supervisor.tick();
+    const warnings = notices(/automatic managed handover started/i);
+    assert.equal(warnings.length, 1, "the threshold crossing is explained exactly once");
+    assert.match(String(warnings[0]?.message.content), /127,000/);
+    assert.match(String(warnings[0]?.message.content), /checkpoint/i);
+    assert.deepEqual(warnings[0]?.options, { deliverAs: "steer", triggerTurn: true });
+    assert.equal(owner.sent.filter((entry) => entry.message.customType === NOTICE).length, 0, "notices stay in the supervisor");
+
+    supervisor.tick();
+    await supervisor.fire("session_start", {});
+    supervisor.tick();
+    assert.equal(notices(/automatic managed handover started/i).length, 1);
+    assert.equal(current().handover?.phase, "prepared", "the supervisor never prepares by itself");
+    assert.equal(launchExists(), false, "preparation must not launch a replacement");
+  });
+
+  // hand 3411
+  test("commits automatically only after the ack and quiescence, then the fresh owner adopts", async () => {
+    const workerSession = await h.addSession({ id: "Orch.Keeper", kind: "sub", parent: owner, agentName: "mp-worker" });
+    const worker = workerRecord(workerSession);
+    registerWorker({ coordinationDir: h.coordinationDir, implementationId: IMPL, generation: 1, worker });
+
+    await turnAt(owner, usage(131_000));
+    const prepared = current();
+    const handoverId = String(prepared.handover?.id);
+
+    // No acknowledgement yet: never commit, even though the reading stays high.
+    supervisor.tick();
+    assert.equal(current().handover?.phase, "prepared");
+    assert.equal(launchExists(), false, "a replacement must never launch before the checkpoint ack");
+    assert.equal(notices(/waiting for quiescence/i).length, 0, "no quiescence wait is reported before the ack");
+
+    // Acknowledged, but the owner has not settled since the ack.
+    acknowledge(prepared);
+    supervisor.tick();
+    assert.equal(current().handover?.phase, "prepared", "ack alone is not enough");
+    assert.ok(notices(/waiting for quiescence/i).length >= 1, "the supervisor is told why the commit waits");
+
+    // Settled, but a worker still runs (§4.1 A: commit requires zero running workers).
+    await owner.fire("agent_end", {});
+    supervisor.tick();
+    assert.equal(current().handover?.phase, "prepared");
+    assert.ok(notices(/running worker/i).length >= 1);
+    assert.equal(launchExists(), false);
+
+    // A foreign main session on the same coordination dir never commits.
+    const foreign = await h.addSession({ id: "OtherMain", kind: "main" });
+    finishWorker({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      generation: 1,
+      workerId: worker.workerId,
+      expectedRunId: worker.runId,
+      resultEventId: null,
+    });
+    foreign.tick();
+    assert.equal(current().handover?.phase, "prepared");
+    assert.equal(foreign.sent.length, 0);
+
+    // Quiescent: the supervisor commits by itself through D2's commit.
+    supervisor.tick();
+    const committed = current();
+    assert.equal(committed.handover?.id, handoverId);
+    assert.equal(committed.handover?.phase, "committed");
+    assert.equal(committed.owner?.generation, 2);
+    assert.equal(committed.owner?.status, "pending_adoption");
+    assert.equal(committed.owner?.agent, "mp-orchestrator", "the fresh owner is the same agent definition");
+    assert.equal(committed.contextHandover?.handoverId, handoverId, "the durable intent remains as evidence");
+    const committedNotices = notices(/committed after the checkpoint acknowledgement/i);
+    assert.equal(committedNotices.length, 1);
+    const token = tokenOf(committedNotices[0]?.message.details);
+    const launch = readFileSync(launchPath(h.coordinationDir, IMPL), "utf8");
+
+    // Repeated ticks never commit or mint again.
+    supervisor.tick();
+    supervisor.tick();
+    assert.equal(notices(/committed after the checkpoint acknowledgement/i).length, 1);
+    assert.equal(readFileSync(launchPath(h.coordinationDir, IMPL), "utf8"), launch, "the launch is never re-minted");
+
+    // The supervisor issues the task call; the fresh owner adopts with the token.
+    assert.equal(await supervisor.fire("before_subagent_spawn", { agent: "mp-orchestrator" }), undefined);
+    const fresh = await h.addSession({ id: "Fresh", kind: "sub", parent: supervisor, agentName: "mp-orchestrator" });
+    const adopted = await fresh.callTool("subagent_adopt", { token });
+    assert.ok(!adopted.isError, commitText(adopted));
+    const after = current();
+    assert.equal(after.handover?.phase, "adopted");
+    assert.equal(after.owner?.status, "active");
+    assert.equal(after.owner?.generation, 2);
+    assert.equal(after.owner?.sessionFile, fresh.sessionFile);
+
+    supervisor.tick();
+    supervisor.tick();
+    assert.equal(notices(/complete/i).length, 1, "the supervisor reports completion once");
+  });
+
+  // hand 3519 (first half)
+  test("never resends an uncertain automatic launch and never retries a failed commit", async () => {
+    await readyAutomatic(127_500);
+    supervisor.tick();
+    const committed = current();
+    assert.equal(committed.handover?.phase, "committed");
+    const launch = readFileSync(launchPath(h.coordinationDir, IMPL), "utf8");
+
+    // The launch crosses the send boundary, and its outcome becomes unknown.
+    assert.equal(await supervisor.fire("before_subagent_spawn", { agent: "mp-orchestrator" }), undefined);
+    markHandoverLaunchState({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      handoverId: String(committed.handover?.id),
+      generation: 2,
+      state: "uncertain",
+      error: "launch send outcome unknown",
+    });
+    supervisor.tick();
+    supervisor.tick();
+    const state = current();
+    assert.equal(state.owner?.launchState, "uncertain");
+    assert.equal(state.owner?.generation, 2, "the old generation is not resurrected");
+    assert.equal(state.owner?.status, "pending_adoption");
+    assert.equal(readFileSync(launchPath(h.coordinationDir, IMPL), "utf8"), launch, "nothing is re-minted");
+    assert.equal(notices(/committed after the checkpoint acknowledgement/i).length, 1);
+    const second = await supervisor.fire("before_subagent_spawn", { agent: "mp-orchestrator" });
+    assert.ok(second && second.block, "a second launch is blocked");
+  });
+
+  // hand 3519 (first half: the commit boundary itself fails)
+  test("reports a failed automatic commit once and never retries it automatically", async () => {
+    await readyAutomatic();
+    // A commit-time refusal after quiescence: no agent definition to relaunch (§4.3).
+    tamper((raw) => {
+      raw.handover!.fromOwner.agent = null;
+    });
+    supervisor.tick();
+    supervisor.tick();
+    const state = current();
+    assert.equal(state.handover?.phase, "prepared", "nothing was committed");
+    assert.equal(state.owner?.generation, 1);
+    assert.equal(launchExists(), false);
+    const failed = notices(/could not be committed/i);
+    assert.equal(failed.length, 1, "the failure is reported once");
+    assert.match(String(failed[0]?.message.content), /not retried automatically/);
+    assert.match(String(failed[0]?.message.content), /recorded no agent definition/);
+
+    // Even once the cause is repaired, this session does not retry by itself.
+    tamper((raw) => {
+      raw.handover!.fromOwner.agent = "mp-orchestrator";
+    });
+    supervisor.tick();
+    assert.equal(current().handover?.phase, "prepared", "a failed automatic commit is never retried automatically");
+    assert.equal(launchExists(), false);
+  });
+
+  test("a durable stop fences the automatic commit", async () => {
+    await readyAutomatic();
+    requestStop({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: supervisor.sessionId,
+      supervisorSessionFile: supervisor.sessionFile,
+      isSubagentProcess: false,
+      reason: "operator stop",
+    });
+    supervisor.tick();
+    assert.equal(current().handover?.phase, "prepared");
+    assert.equal(launchExists(), false);
+    assert.equal(notices(/could not be committed|committed after/i).length, 0, "no commit is even attempted");
+  });
+
+  // hand 3581 (supervisor half)
+  test("never auto-commits a manual handover; the explicit commit still works", async () => {
+    await turnAt(owner, usage(130_000));
+    const automatic = current();
+    cancelHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: supervisor.sessionId,
+      isSubagentProcess: false,
+      handoverId: String(automatic.handover?.id),
+    });
+
+    const manual = beginHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: supervisor.sessionId,
+      isSubagentProcess: false,
+    });
+    assert.equal(manual.handover?.phase, "prepared");
+    assert.equal(manual.contextHandover?.handoverId, automatic.handover?.id, "the old intent names the cancelled handover");
+    acknowledge(manual);
+    await owner.fire("agent_end", {});
+    supervisor.tick();
+    supervisor.tick();
+    assert.equal(current().handover?.phase, "prepared", "manual handovers keep the explicit commit step");
+    assert.equal(launchExists(), false);
+
+    const committed = await supervisor.callTool("subagent_handover", { action: "commit", implementation: IMPL });
+    assert.equal(committed.details?.status, "committed", commitText(committed));
+  });
+
+  // hand 3626
+  test("continues an already-triggered automatic handover after a supervisor reload", async () => {
+    await turnAt(owner, usage(129_000));
+    const prepared = current();
+    supervisor.tick();
+
+    // Reload: a fresh session_start in the same session restores from the registry.
+    await supervisor.fire("session_start", {});
+    supervisor.tick();
+    const afterReload = current();
+    assert.equal(afterReload.handover?.id, prepared.handover?.id, "reload must not prepare a second handover");
+    assert.equal(afterReload.contextHandover?.triggeredAt, prepared.contextHandover?.triggeredAt);
+    assert.equal(requests(owner).length, 1, "the checkpoint request is not repeated after a reload");
+
+    acknowledge(afterReload);
+    await owner.fire("agent_end", {});
+    supervisor.tick();
+    const committed = current();
+    assert.equal(committed.handover?.phase, "committed");
+    assert.equal(committed.owner?.generation, 2);
+    assert.equal(notices(/committed after the checkpoint acknowledgement/i).length, 1, "exactly one commit");
+  });
+
+  // hand 3765
+  test("does not auto-commit when the durable intent no longer matches the current owner", async () => {
+    await readyAutomatic(129_000);
+    // Journal and intent still describe generation 1's owner, but the live lease
+    // points at a different, itself quiescent session.
+    const otherSession = join(dirname(owner.sessionFile), "OtherOwner.jsonl");
+    const otherActivity = getSubagentActivityFile(dirname(owner.sessionFile), "OtherOwner");
+    writeSubagentActivityFile(otherActivity, {
+      version: 1,
+      runningChildId: "OtherOwner",
+      createdAt: 1,
+      updatedAt: Date.now() + 30,
+      sequence: 3,
+      latestEvent: "agent_end",
+      phase: "waiting",
+      agentActive: false,
+      turnActive: false,
+      providerActive: false,
+      toolActive: false,
+    });
+    tamper((raw) => {
+      raw.owner!.sessionFile = otherSession;
+      raw.owner!.runtimeId = "OtherOwner";
+      raw.owner!.activityFile = otherActivity;
+      delete raw.owner!.ownerIdentity;
+    });
+    assert.equal(current().handover?.phase, "prepared", "the divergent registry is readable");
+
+    supervisor.tick();
+    supervisor.tick();
+    assert.equal(current().handover?.phase, "prepared", "a mismatched intent must never auto-commit");
+    assert.equal(launchExists(), false);
+    assert.equal(notices(/does not match the current owner/i).length, 1, "the mismatch is surfaced once");
+
+    // Manual commit semantics are preserved: the supervisor still decides.
+    const committed = await supervisor.callTool("subagent_handover", { action: "commit", implementation: IMPL });
+    assert.equal(committed.details?.status, "committed", commitText(committed));
   });
 });
 
