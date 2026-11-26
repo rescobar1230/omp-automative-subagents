@@ -18,14 +18,17 @@ import {
   adoptGeneration,
   beginHandover,
   canDispatch,
+  claimEventsForDelivery,
   commitHandover,
   coordinationPaths,
   ensureEvent,
   establishImplementation,
   markOwnerExited,
+  markQuestionAnswerUncertain,
   mutateImplementation,
   ownerFromInput,
   readImplementation,
+  reconcileClaimedEventsOnRestart,
   recordReadyAck,
   registerWorker,
   requestStop,
@@ -574,5 +577,315 @@ describe("cancel", () => {
     assert.equal(details(cancelled).status, "cancelled", text(cancelled));
     assert.equal(unresolved(), 360, "handover writes never drop unresolved evidence");
     assert.equal(registry(h).events.filter((event) => event.id.startsWith("answered-")).length, 50);
+  });
+});
+
+describe("recover", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let owner: FakeSession;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    owner = await h.addSession({ id: "Orch", kind: "sub", parent: main, agentName: "mp-orchestrator" });
+    establish(h, main, owner);
+  });
+  afterEach(() => h.dispose());
+
+  async function replaceOwner(reason: string) {
+    return handover(main, "recover", { mode: "replace-owner", confirm: true, reason });
+  }
+
+  // hand 1647: an exited owner is recovered only by explicit new-generation replacement.
+  test("recovers an exited owner only by explicit new-generation replacement and never resurrects it", async () => {
+    const worker = await h.addSession({ id: "Orch.W1", kind: "sub", parent: owner, agentName: "mp-worker" });
+    const record = registerRunningWorker(h, worker);
+    const exited = coreExit(h, registry(h).owner!);
+    assert.equal(canDispatch(exited, 1, "bash").allowed, false);
+    assert.equal(details(await handover(main, "prepare")).code, "not-ready", "a dead owner cannot be prepared");
+
+    const unconfirmed = await handover(main, "recover", { mode: "replace-owner" });
+    assert.equal(details(unconfirmed).code, "forbidden");
+    assert.equal(registry(h).handover, null, "an unconfirmed replacement records nothing");
+
+    const replaced = await replaceOwner("explicit crash recovery");
+    assert.ok(!replaced.isError, text(replaced));
+    assert.equal(details(replaced).status, "recovery-prepared");
+    const state = registry(h);
+    assert.equal(state.handover?.origin, "owner-recovery");
+    assert.equal(state.handover?.phase, "prepared");
+    assert.equal(state.handover?.fromOwner.status, "exited", "exited provenance is preserved");
+    assert.equal(state.handover?.readyAck, null, "recovery never fabricates an acknowledgement");
+    assert.ok(state.handover!.toGeneration > exited.generationHighWater, "a strictly higher generation is reserved");
+    assert.equal(details(replaced).generation, state.handover!.toGeneration);
+    assert.equal(state.owner?.status, "paused");
+    assert.ok(state.workers[record.workerId], "workers survive");
+    assert.match(text(replaced), /action=commit/, "the fresh owner is launched through commit");
+    assert.equal(main.sent.length, 0, "recover sends nothing itself");
+
+    // Core still allows read-only work while the recovery journal is prepared and unacknowledged.
+    const fence = await owner.fire("tool_call", { toolName: "bash", toolCallId: "tc-x", input: {} });
+    assert.equal(fence?.block, true, "the exited generation is never resurrected");
+  });
+
+  test("replace-owner refuses a live owner and a pending handover", async () => {
+    const live = await replaceOwner("not dead");
+    assert.equal(details(live).code, "not-ready");
+    assert.match(text(live), /confirmed exited owner \(current: active\)/);
+    corePrepare(h, main);
+    coreExit(h, registry(h).owner!);
+    const pending = await replaceOwner("prepared journal still pending");
+    assert.equal(details(pending).code, "conflict");
+    assert.equal(registry(h).handover?.origin, "manual");
+  });
+
+  // hand 893 + 1712 (replace-owner half): monotonic generations; foreign replacement refused.
+  test("replaces an exited adopted owner with a strictly higher generation and refuses a foreign supervisor", async () => {
+    const worker = await h.addSession({ id: "Orch.W1", kind: "sub", parent: owner, agentName: "mp-worker" });
+    const record = registerRunningWorker(h, worker);
+    corePrepare(h, main);
+    coreAck(h);
+    const fresh = await h.addSession({ id: "Orch2", kind: "sub", parent: main, agentName: "mp-orchestrator" });
+    coreCommit(h, main, fresh);
+    const adopted = coreAdopt(h, fresh);
+    assert.equal(adopted.owner?.generation, 2);
+    const adoptedJournal = adopted.handover!.id;
+    const savedWorker = structuredClone(adopted.workers[record.workerId]);
+    pendingResult(h, adopted.workers[record.workerId], "result:adopted-exit:pending", 2);
+    const exited = coreExit(h, adopted.owner!);
+    assert.equal(exited.handover?.phase, "adopted", "the adopted journal remains durable history");
+
+    const reportResult = await handover(main, "recover");
+    assert.equal(details(reportResult).status, "report");
+    assert.match(details(reportResult).recommendation, /replace-owner/);
+
+    const foreign = await h.addSession({ id: "foreign", kind: "main" });
+    const before = readFileSync(statePath(h), "utf8");
+    const foreignReplace = await handover(foreign, "recover", { mode: "replace-owner", confirm: true });
+    assert.equal(details(foreignReplace).code, "forbidden");
+    assert.equal(readFileSync(statePath(h), "utf8"), before, "foreign replace must not mutate bytes");
+    assert.equal(details(await handover(fresh, "recover", { mode: "replace-owner", confirm: true })).code, "forbidden");
+    const abandonAdopted = await handover(main, "recover", { mode: "abandon", confirm: true });
+    assert.equal(details(abandonAdopted).code, "conflict", "an adopted journal is never abandoned");
+    assert.equal(readFileSync(statePath(h), "utf8"), before);
+
+    const replaced = await replaceOwner("explicit recovery after the adopted owner exited");
+    assert.ok(!replaced.isError, text(replaced));
+    const after = registry(h);
+    assert.ok(after.handover!.toGeneration > exited.generationHighWater);
+    assert.ok(after.handover!.toGeneration > 2);
+    assert.deepEqual(after.workers[record.workerId], savedWorker, "worker evidence is preserved exactly");
+    assert.equal(after.events.find((event) => event.id === "result:adopted-exit:pending")?.state, "pending");
+    assert.equal(after.handoverHistory.find((entry) => entry.id === adoptedJournal)?.phase, "adopted");
+
+    // The old generations stay fenced.
+    assert.equal((await fresh.fire("tool_call", { toolName: "bash", toolCallId: "tc-2", input: {} }))?.block, true);
+    assert.equal((await owner.fire("tool_call", { toolName: "bash", toolCallId: "tc-1", input: {} }))?.block, true);
+  });
+
+  // hand 1859: cancelling an uncommitted recovery restores the exited lease, never active.
+  test("cancels an uncommitted recovery without resurrecting the exited owner, and still allows recovery", async () => {
+    const worker = await h.addSession({ id: "Orch.W1", kind: "sub", parent: owner, agentName: "mp-worker" });
+    const record = registerRunningWorker(h, worker);
+    pendingResult(h, record, "result:recovery-cancel:pending");
+    coreExit(h, registry(h).owner!);
+    assert.ok(!(await replaceOwner("recovery that is never committed")).isError);
+    assert.equal(canDispatch(registry(h), 1, "bash").allowed, false);
+    const pendingReport = await handover(main, "recover");
+    assert.match(details(pendingReport).recommendation, /mode=cancel/);
+    assert.match(details(pendingReport).recommendation, /replace-owner/);
+    const retry = await replaceOwner("second attempt while recovery is pending");
+    assert.equal(details(retry).code, "not-ready");
+    assert.match(text(retry), /Cancel it first/);
+
+    const cancelled = await handover(main, "cancel");
+    assert.equal(details(cancelled).status, "cancelled");
+    const afterCancel = registry(h);
+    assert.equal(afterCancel.owner?.status, "exited", "cancelling a recovery restores the exited lease, not active");
+    assert.equal(afterCancel.owner?.generation, 1);
+    assert.equal(canDispatch(afterCancel, 1, "bash").allowed, false);
+    assert.equal(afterCancel.events.find((event) => event.id === "result:recovery-cancel:pending")?.state, "pending");
+    assert.equal(details(cancelled).instruction, null, "no resume message is issued for the dead owner");
+
+    const recovered = await replaceOwner("retry explicit recovery after cancellation");
+    assert.ok(!recovered.isError, text(recovered));
+    assert.ok(registry(h).handover!.toGeneration > afterCancel.generationHighWater);
+
+    // Same safety through the recover-cancel alias.
+    const alias = await handover(main, "recover", { mode: "cancel" });
+    assert.equal(details(alias).status, "cancelled");
+    assert.equal(registry(h).owner?.status, "exited");
+    assert.equal(details(alias).instruction, null, "recover-cancel must not resume a dead owner either");
+    assert.match(text(alias), /was not resumed/);
+    assert.ok(registry(h).workers[record.workerId]);
+  });
+
+  // hand 2117.
+  test("recover mode=cancel gives the restored live owner the same resume instruction as action=cancel", async () => {
+    corePrepare(h, main);
+    const cancelled = await handover(main, "recover", { mode: "cancel" });
+    assert.equal(details(cancelled).status, "cancelled");
+    assert.equal(registry(h).owner?.status, "active");
+    const instruction = details(cancelled).instruction as Instruction;
+    assert.equal(instruction.path, "agent://Orch");
+    assert.match(instruction.content, /CANCELLED/);
+  });
+
+  // hand 2613 (abandon half).
+  test("abandon needs confirm and never resurrects a committed old owner", async () => {
+    corePrepare(h, main);
+    coreAck(h);
+    const fresh = await h.addSession({ id: "Orch2", kind: "sub", parent: main, agentName: "mp-orchestrator" });
+    coreCommit(h, main, fresh);
+    assert.equal(details(await handover(main, "recover", { mode: "abandon" })).code, "forbidden");
+    const abandoned = await handover(main, "recover", { mode: "abandon", confirm: true, reason: "operator test abandon" });
+    assert.equal(details(abandoned).status, "abandoned", text(abandoned));
+    const state = registry(h);
+    assert.equal(state.handover?.phase, "failed");
+    assert.equal(state.owner, null, "no old generation is resurrected");
+    assert.ok(existsSync(state.handover!.checkpointPath!), "the checkpoint is preserved");
+    assert.equal((await owner.fire("tool_call", { toolName: "bash", toolCallId: "tc-1", input: {} }))?.block, true);
+  });
+
+  test("recover refuses unknown and launch-retry modes and non-supervisor callers", async () => {
+    const retry = await handover(main, "recover", { mode: "retry-commit" });
+    assert.equal(details(retry).code, "invalid");
+    assert.match(text(retry), /never resent/);
+    assert.equal(details(await handover(owner, "recover")).code, "forbidden");
+  });
+
+  // hand 2195 + 2791: uncertain evidence is reported, never resolved or replayed.
+  test("the recovery report surfaces uncertain answers and claims and never sends or resolves them", async () => {
+    const worker = await h.addSession({ id: "Orch.W1", kind: "sub", parent: owner, agentName: "mp-worker" });
+    const record = registerRunningWorker(h, worker);
+    ensureEvent({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      expectedGeneration: 1,
+      event: {
+        id: "q-uncertain",
+        kind: "question",
+        workerId: record.workerId,
+        name: record.name,
+        runId: record.runId,
+        ownerGeneration: 1,
+        payload: { question: "Answer with uncertain send boundary" },
+      },
+    });
+    // Mark the question delivered-and-open, then the answer's send boundary uncertain.
+    mutateImplementation(h.coordinationDir, IMPL, (current) => {
+      const event = current!.events.find((entry) => entry.id === "q-uncertain")!;
+      event.state = "delivered";
+      event.response = { state: "open", answeredAt: null, answeredByGeneration: null };
+      return { result: current };
+    });
+    markQuestionAnswerUncertain({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      generation: 1,
+      workerId: record.workerId,
+      reason: "answer send boundary uncertain",
+    });
+    pendingResult(h, record, "result:w1:r1");
+    claimEventsForDelivery({ coordinationDir: h.coordinationDir, implementationId: IMPL, generation: 1 });
+    // A same-generation restart turns the in-flight claim uncertain.
+    reconcileClaimedEventsOnRestart({ coordinationDir: h.coordinationDir, implementationId: IMPL, generation: 1 });
+    const before = readFileSync(statePath(h), "utf8");
+
+    await main.fire("session_start", {});
+    const reportResult = await handover(main, "recover");
+    assert.equal(details(reportResult).status, "report");
+    assert.match(text(reportResult), /2 uncertain/);
+    assert.equal(readFileSync(statePath(h), "utf8"), before, "recovery inspection never resolves or replays");
+    assert.equal(main.sent.length, 0, "recovery inspection sends nothing");
+    assert.equal(owner.sent.length, 0);
+  });
+});
+
+describe("persistence recovery", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let owner: FakeSession;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    owner = await h.addSession({ id: "Orch", kind: "sub", parent: main, agentName: "mp-orchestrator" });
+    establish(h, main, owner);
+  });
+  afterEach(() => h.dispose());
+
+  // hand 2655.
+  test("fails closed on stale locks and corruption, and recovers only by explicit confirmation", async () => {
+    const workers = ["a", "b", "c"].map((name) => `Orch.${name}`);
+    for (const id of workers) {
+      registerRunningWorker(h, await h.addSession({ id, kind: "sub", parent: owner, agentName: "mp-worker" }));
+    }
+    assert.deepEqual(Object.keys(registry(h).workers).sort(), workers);
+    const paths = coordinationPaths(h.coordinationDir, IMPL);
+    const foreign = await h.addSession({ id: "foreign", kind: "main" });
+
+    // A stale lock (dead pid, old timestamp) fails closed; an explicit clear works.
+    writeFileSync(paths.lockPath, JSON.stringify({ token: "dead", pid: 999999, at: Date.now() - 3_600_000 }), "utf8");
+    assert.equal(details(await handover(main, "status")).code, "stale-lock");
+    const lockBytes = readFileSync(paths.lockPath, "utf8");
+    const foreignClear = await handover(foreign, "recover", { mode: "clear-stale-lock", confirm: true });
+    assert.equal(details(foreignClear).code, "forbidden");
+    assert.equal(readFileSync(paths.lockPath, "utf8"), lockBytes, "a foreign clear must not mutate the lock");
+    assert.equal(details(await handover(owner, "recover", { mode: "clear-stale-lock", confirm: true })).code, "forbidden");
+    assert.equal(details(await handover(main, "recover", { mode: "clear-stale-lock" })).code, "forbidden");
+    const cleared = await handover(main, "recover", { mode: "clear-stale-lock", confirm: true });
+    assert.equal(details(cleared).status, "lock-cleared", text(cleared));
+    assert.equal(details(await handover(main, "status")).status, "ok");
+
+    // Corrupt state fails closed; a foreign restore touches nothing.
+    assert.ok(existsSync(paths.backupPath), "mutations keep a durable backup");
+    writeFileSync(paths.statePath, "{ definitely not json", "utf8");
+    const corruptBytes = readFileSync(paths.statePath, "utf8");
+    const backupBytes = readFileSync(paths.backupPath, "utf8");
+    assert.equal(details(await handover(main, "status")).code, "corrupt");
+    const foreignRestore = await handover(foreign, "recover", { mode: "restore-backup", confirm: true });
+    assert.equal(details(foreignRestore).code, "forbidden");
+    assert.equal(readFileSync(paths.statePath, "utf8"), corruptBytes);
+    assert.equal(readFileSync(paths.backupPath, "utf8"), backupBytes);
+
+    // With corrupt state, authority comes from the validated backup before the lock is cleared.
+    writeFileSync(paths.lockPath, JSON.stringify({ token: "dead-2", pid: 999999, at: Date.now() - 3_600_000 }), "utf8");
+    const clearWhileCorrupt = await handover(main, "recover", { mode: "clear-stale-lock", confirm: true });
+    assert.equal(details(clearWhileCorrupt).status, "lock-cleared", text(clearWhileCorrupt));
+    assert.equal(existsSync(paths.lockPath), false);
+
+    // Unparseable current state is unproven execution authority: restore refuses without mutating.
+    const refused = await handover(main, "recover", { mode: "restore-backup", confirm: true });
+    assert.equal(details(refused).code, "corrupt");
+    assert.match(text(refused), /could not be validated/);
+    assert.match(text(refused), /archive|move|rename/);
+    assert.equal(readFileSync(paths.statePath, "utf8"), corruptBytes);
+    assert.equal(readFileSync(paths.backupPath, "utf8"), backupBytes);
+    assert.equal(details(await handover(main, "recover", { mode: "restore-backup" })).code, "forbidden");
+
+    // Only a deliberate operator archive of the damaged registry lets restore proceed.
+    renameSync(paths.statePath, join(paths.implementationDir, "state.json.unreadable"));
+    const restored = await handover(main, "recover", { mode: "restore-backup", confirm: true });
+    assert.equal(details(restored).status, "restored", text(restored));
+    const after = registry(h);
+    assert.equal(after.owner?.generation, 1);
+    assert.deepEqual(Object.keys(after.workers).sort(), ["Orch.a", "Orch.b"], "the backup is one version behind");
+  });
+
+  // hand 3025 (registry half): a malformed owner record is corrupt; restore-backup recovers it.
+  test("a malformed authoritative owner record reads as corrupt and restore-backup recovers it", async () => {
+    registerRunningWorker(h, await h.addSession({ id: "Orch.a", kind: "sub", parent: owner, agentName: "mp-worker" }));
+    const validBytes = readFileSync(statePath(h), "utf8");
+    const malformed = JSON.parse(validBytes);
+    malformed.owner.loadout = {};
+    writeFileSync(statePath(h), JSON.stringify(malformed), "utf8");
+    const status = await handover(main, "status");
+    assert.equal(details(status).code, "corrupt");
+    assert.equal(readFileSync(statePath(h), "utf8"), JSON.stringify(malformed), "a corrupt read must not mutate");
+    const restored = await handover(main, "recover", { mode: "restore-backup", confirm: true });
+    assert.equal(details(restored).status, "restored", text(restored));
+    assert.equal(registry(h).owner?.loadout, null);
   });
 });

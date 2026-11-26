@@ -6,6 +6,7 @@ import { mandate } from "./mandate.ts";
 import { prepare } from "./prepare.ts";
 import { reconcile } from "./reconcile.ts";
 import { record } from "./record.ts";
+import { recover } from "./recover.ts";
 import { status } from "./status.ts";
 import { stop } from "./stop.ts";
 import { subagentReady } from "../tools/ready.ts";
@@ -44,6 +45,7 @@ export const actions: Partial<Record<Action, ActionHandler>> = {
   prepare,
   reconcile,
   record,
+  recover,
   status,
   stop,
 };
