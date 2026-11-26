@@ -8,6 +8,7 @@
  * journal is the authority; a reload restores from it and never re-prepares.
  */
 import { CoordinationError, beginHandover, isExecutionFenced, type HandoverRecord } from "../../core/coordination.ts";
+import { ownerAgentTarget } from "../caller.ts";
 import { coordinationErrorResult } from "./continuation.ts";
 import type { ActionHandler } from "./index.ts";
 import { assertSupervisorCaller, readAddressedImplementation } from "./mandate.ts";
@@ -59,7 +60,7 @@ export const prepare: ActionHandler = async (params, ctx, runtime) => {
     const owner = prepared.owner!;
     const instruction: CheckpointInstruction = {
       tool: "write",
-      path: `agent://${owner.ownerIdentity?.agentId ?? owner.runtimeId}`,
+      path: ownerAgentTarget(owner),
       content: checkpointRequest(handover),
     };
     return {

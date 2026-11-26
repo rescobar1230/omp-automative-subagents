@@ -11,6 +11,7 @@
  */
 import { CoordinationError, restartExecution, type ImplementationState } from "../../core/coordination.ts";
 import { projectStatus } from "../../core/projection.ts";
+import { ownerAgentTarget } from "../caller.ts";
 import { markResultsDelivered } from "../delivery.ts";
 import { buildContinuation, continuationStatusText, coordinationErrorResult } from "./continuation.ts";
 import type { ActionHandler } from "./index.ts";
@@ -76,7 +77,7 @@ export const restart: ActionHandler = async (params, ctx, runtime) => {
       owner?.status === "active"
         ? {
             tool: "write",
-            path: `agent://${owner.ownerIdentity?.agentId ?? owner.runtimeId}`,
+            path: ownerAgentTarget(owner),
             content: resumeMessage(restarted.state),
           }
         : null;

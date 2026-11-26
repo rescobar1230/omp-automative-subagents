@@ -23,12 +23,11 @@
  * replays.
  */
 import { recordStopShutdown, recordWorkerShutdown } from "../../core/coordination.ts";
-import { errorMessage } from "../results.ts";
+import { ownerAgentTarget } from "../caller.ts";
 import type { ToolResultEvent } from "../host.ts";
 import { findCallerImplementation, supervisedImplementations } from "../registry.ts";
+import { errorMessage } from "../results.ts";
 import type { HookHandler } from "./index.ts";
-
-const AGENT_TARGET = /^agent:\/\/([^/?#]+)$/;
 
 export interface RelayClaim {
   implementationId: string;
@@ -64,14 +63,13 @@ const stopSends = new Map<string, StopSend>();
  * yet, is the stop delivery. `sending` is persisted before the write runs.
  */
 export const recordStopSending: HookHandler<"tool_call"> = (event, ctx, runtime) => {
-  if (ctx.agent.kind !== "main" || event.toolName !== "write" || typeof event.input.path !== "string") return;
-  const target = AGENT_TARGET.exec(event.input.path)?.[1];
-  if (!target) return;
+  const path = event.input.path;
+  if (ctx.agent.kind !== "main" || event.toolName !== "write" || typeof path !== "string" || !path.startsWith("agent://")) return;
   try {
     for (const state of supervisedImplementations(ctx, runtime.coordinationDir, "stop delivery")) {
       const owner = state.owner;
       if (!owner || !state.execution.stop || state.execution.shutdown) continue;
-      if ((owner.ownerIdentity?.agentId ?? owner.runtimeId) !== target) continue;
+      if (ownerAgentTarget(owner) !== path) continue;
       recordStopShutdown({
         coordinationDir: runtime.coordinationDir,
         implementationId: state.implementationId,

@@ -14,6 +14,7 @@ import {
   type ImplementationState,
 } from "../../core/coordination.ts";
 import { projectStatus } from "../../core/projection.ts";
+import { ownerAgentTarget } from "../caller.ts";
 import { markResultsDelivered } from "../delivery.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
 import { coordinationErrorResult } from "./continuation.ts";
@@ -67,7 +68,7 @@ export function performCancel(
   const instruction: ResumeInstruction | null = resumable
     ? {
         tool: "write",
-        path: `agent://${owner.ownerIdentity?.agentId ?? owner.runtimeId}`,
+        path: ownerAgentTarget(owner),
         content:
           `HANDOVER ${handoverId} CANCELLED before transfer. The previous ownership lease is restored; ` +
           `resume normal coordination. No fresh owner was started.`,

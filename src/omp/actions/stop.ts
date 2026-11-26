@@ -7,7 +7,7 @@ import {
   type ShutdownEvidenceInput,
 } from "../../core/coordination.ts";
 import { projectStatus } from "../../core/projection.ts";
-import { classifyCaller } from "../caller.ts";
+import { classifyCaller, ownerAgentTarget } from "../caller.ts";
 import type { ToolResult } from "../host.ts";
 import type { ActionHandler } from "./index.ts";
 
@@ -86,7 +86,7 @@ export const stop: ActionHandler = async (params, ctx, runtime) => {
       stopped.created && owner
         ? {
             tool: "write",
-            path: `agent://${owner.ownerIdentity?.agentId ?? owner.runtimeId}`,
+            path: ownerAgentTarget(owner),
             content: stopMessage(stopped.state, workerPaths),
           }
         : null;
