@@ -2,7 +2,7 @@ import { markHandoverLaunchState } from "../../core/coordination.ts";
 import { markEstablishmentSpawn } from "../actions/establish.ts";
 import type { Runtime } from "../extension.ts";
 import type { BeforeSubagentSpawnEvent, BlockResult, ExtensionContext } from "../host.ts";
-import { supervisedImplementations } from "../registry.ts";
+import { findCommittedLaunch } from "../registry.ts";
 import { block, errorMessage } from "../results.ts";
 import type { HookHandler } from "./index.ts";
 
@@ -36,33 +36,28 @@ function gateFreshOwnerLaunch(
 ): BlockResult | "claimed" | null {
   // An unreadable registry is skipped: it is not provably this supervisor's
   // launch, and it cannot be adopted either, so the spawn is not the one to gate.
-  for (const state of supervisedImplementations(ctx, runtime.coordinationDir, "launch gate")) {
-    const implementationId = state.implementationId;
-    const handover = state.handover;
-    const toOwner = handover?.toOwner;
-    if (handover?.phase !== "committed" || !toOwner || toOwner.agent !== event.agent) continue;
-    const launch = toOwner.launchState;
-    if (launch !== "pending") {
-      return block(
-        `The fresh owner launch of implementation "${implementationId}" (handover ${handover.id}, generation ` +
-          `${toOwner.generation}) is already ${launch}; a second "${event.agent}" launch is refused. ` +
-          "A launch whose outcome is unknown is never resent: wait for subagent_adopt, or reconcile with recover.",
-      );
-    }
-    try {
-      markHandoverLaunchState({
-        coordinationDir: runtime.coordinationDir,
-        implementationId,
-        handoverId: handover.id,
-        generation: toOwner.generation,
-        state: "sending",
-      });
-    } catch (error) {
-      return block(
-        `Fresh owner launch of implementation "${implementationId}" refused: ${errorMessage(error)}`,
-      );
-    }
-    return "claimed";
+  const found = findCommittedLaunch(ctx, runtime.coordinationDir, event.agent, "launch gate");
+  if (!found) return null;
+  const { handover, toOwner } = found;
+  const implementationId = found.state.implementationId;
+  const launch = toOwner.launchState;
+  if (launch !== "pending") {
+    return block(
+      `The fresh owner launch of implementation "${implementationId}" (handover ${handover.id}, generation ` +
+        `${toOwner.generation}) is already ${launch}; a second "${event.agent}" launch is refused. ` +
+        "A launch whose outcome is unknown is never resent: wait for subagent_adopt, or reconcile with recover.",
+    );
   }
-  return null;
+  try {
+    markHandoverLaunchState({
+      coordinationDir: runtime.coordinationDir,
+      implementationId,
+      handoverId: handover.id,
+      generation: toOwner.generation,
+      state: "sending",
+    });
+  } catch (error) {
+    return block(`Fresh owner launch of implementation "${implementationId}" refused: ${errorMessage(error)}`);
+  }
+  return "claimed";
 }

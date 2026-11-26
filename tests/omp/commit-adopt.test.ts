@@ -34,6 +34,7 @@ import {
   recordReadyAck,
   registerWorker,
   requestStop,
+  reserveManagedEstablishment,
   type ImplementationState,
   type WorkerRecord,
 } from "../../src/core/coordination.ts";
@@ -477,18 +478,37 @@ describe("fresh-owner launch gate (before_subagent_spawn, hand 2971, 4143)", () 
 describe("spawn claim exclusivity between a fresh-owner launch and an establishment (two implementations)", () => {
   const OTHER = "impl-2";
 
+  /**
+   * An open reservation for `agent`, built through core (§6.2 rule 4: no other
+   * slice's action builds state): `reserveManagedEstablishment` plus the
+   * reservation record `establish` writes next to the registry.
+   */
+  function reserveOther(agent = AGENT, implementation = OTHER): void {
+    const { generation } = reserveManagedEstablishment({
+      coordinationDir: h.coordinationDir,
+      implementationId: implementation,
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+    });
+    const reservation = { implementationId: implementation, generation, agent, task: "own impl-2", reservedAt: Date.now(), spawnObservedAt: null };
+    writeFileSync(reservationPathOf(implementation), `${JSON.stringify(reservation, null, 2)}\n`, "utf8");
+  }
+
+  /** The `establish` action itself, called only where its refusal is the behaviour under test. */
   function establishOther(agent = AGENT, implementation = OTHER): Promise<ToolResult> {
     return main.callTool("subagent_handover", { action: "establish", implementation, agent, task: "own impl-2" });
   }
 
+  function reservationPathOf(implementation: string): string {
+    return join(coordinationPaths(h.coordinationDir, implementation).implementationDir, "establishment.json");
+  }
+
   function reservationOf(implementation = OTHER): { spawnObservedAt: number | null } {
-    const path = join(coordinationPaths(h.coordinationDir, implementation).implementationDir, "establishment.json");
-    return JSON.parse(readFileSync(path, "utf8"));
+    return JSON.parse(readFileSync(reservationPathOf(implementation), "utf8"));
   }
 
   test("a spawn claimed by a pending fresh-owner launch never marks an establishment reservation", async () => {
-    const reserved = await establishOther();
-    assert.equal(reserved.details?.status, "reserved", text(reserved));
+    reserveOther();
     // The overlap the actions now refuse, built through core: impl-1's launch
     // is committed while impl-2's reservation for the same agent is open.
     const prepared = readyToCommit();
@@ -547,8 +567,7 @@ describe("spawn claim exclusivity between a fresh-owner launch and an establishm
   });
 
   test("commit is refused while an open reservation for that agent exists", async () => {
-    const reserved = await establishOther();
-    assert.equal(reserved.details?.status, "reserved", text(reserved));
+    reserveOther();
     readyToCommit();
     const refused = await commit();
     assert.equal(refused.details?.code, "conflict", text(refused));
@@ -566,7 +585,7 @@ describe("spawn claim exclusivity between a fresh-owner launch and an establishm
 });
 
 describe("subagent_adopt (hand 433, 740, 1019, 1112, 1573, 1712, 2137, 2285)", () => {
-  test("adopts the launched session, binds its identity, burns the token, and delivers pending evidence (hand 433)", async () => {
+  test("adopts the launched session, binds its identity, burns the token, and marks the fenced result delivered (hand 433)", async () => {
     const prepared = readyToCommit();
     // Evidence recorded during the fenced window waits for the new owner.
     ensureEvent({
@@ -604,8 +623,13 @@ describe("subagent_adopt (hand 433, 740, 1019, 1112, 1573, 1712, 2137, 2285)", (
     assert.equal(state.runtimeError, null);
     assert.equal(typeof launchRecord().usedAt, "number", "the token is burned");
 
-    const delivered = claimEventsForDelivery({ coordinationDir: h.coordinationDir, implementationId: IMPL, generation: 2 });
-    assert.deepEqual(delivered.map((entry) => entry.event.id), ["result:Orch.W:run-1"]);
+    // omp delivered the result natively; adoption lifts the fence, so the
+    // ledger records it as delivered to the adopted generation.
+    const event = state.events.find((entry) => entry.id === "result:Orch.W:run-1");
+    assert.equal(event?.state, "delivered");
+    assert.equal(event?.lastDeliveredGeneration, 2);
+    assert.deepEqual(fresh.sent, [], "the drain re-injects nothing");
+    assert.deepEqual(claimEventsForDelivery({ coordinationDir: h.coordinationDir, implementationId: IMPL, generation: 2 }), []);
 
     const replay = await adopt(fresh, token);
     assert.equal(replay.details?.code, "forbidden");

@@ -720,7 +720,7 @@ describe("combined scenario 6: late worker result after stop, then reload", () =
     const after = read(w);
     assert.equal(after.execution.state, "stopped", "the reload never reopens the stop");
     assert.equal(resultEvents().length, 1, "the reload does not duplicate the terminal evidence");
-    assert.equal(resultEvents()[0]?.state, "pending");
+    assert.equal(resultEvents()[0]?.state, "pending", "the result stays pending while the stop fences delivery");
     const manifest = readManifest(w);
     assert.equal(manifest.kind, "final", "the final manifest is not regressed to incomplete");
     assert.deepEqual(manifest.unresolvedWorkerIds, []);
@@ -731,6 +731,20 @@ describe("combined scenario 6: late worker result after stop, then reload", () =
     const repeat = await handover(w.supervisor, "stop", { reason: "repeat after reload" });
     assert.equal(details(repeat).status, "stop-preserved");
     assert.equal(details(repeat).instruction, null, "the original send stays one-shot");
+
+    // A restart lifts the fence: the result omp already delivered natively is
+    // marked delivered, so status stops counting it as pending.
+    const renewed = await recordMandate(w.supervisor, mandatePacket());
+    const restarted = await handover(w.supervisor, "restart", {
+      expected_mandate_revision: renewed.baseline.revision,
+      expected_mandate_digest: renewed.baseline.digest,
+      reason: "renewed after the late result",
+    });
+    assert.equal(details(restarted).status, "restarted", text(restarted));
+    assert.equal(resultEvents()[0]?.state, "delivered", "the restart drains the fenced result");
+    assert.equal(resultEvents()[0]?.lastDeliveredGeneration, 1);
+    assert.equal(details(await statusOf(w.supervisor)).events.pending, 0, "status no longer counts it as pending");
+    assert.equal(w.owner.sent.length, ownerSentBefore, "the drain re-injects nothing into the owner");
   });
 });
 

@@ -532,6 +532,35 @@ describe("cancel", () => {
     assert.match(text(cancelled), /stop/i);
   });
 
+  test("cancel marks a result recorded during the fenced preparation delivered, and stopped results stay pending", async () => {
+    const worker = await h.addSession({ id: "Orch.W1", kind: "sub", parent: owner, agentName: "mp-worker" });
+    const record = registerRunningWorker(h, worker);
+    corePrepare(h, main);
+    // The result omp delivered natively while the handover fenced the ledger.
+    pendingResult(h, record, "result:w1:r1");
+    assert.equal(registry(h).events[0]?.state, "pending");
+
+    const cancelled = await handover(main, "cancel");
+    assert.equal(details(cancelled).status, "cancelled", text(cancelled));
+    const event = registry(h).events.find((entry) => entry.id === "result:w1:r1");
+    assert.equal(event?.state, "delivered", "the restored owner may deliver again, so the result is drained");
+    assert.equal(event?.lastDeliveredGeneration, 1);
+    assert.equal(owner.sent.length, 0, "the drain re-injects nothing");
+
+    // Under a durable stop the restored lease still may not deliver.
+    corePrepare(h, main);
+    pendingResult(h, record, "result:w1:r2");
+    requestStop({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+      isSubagentProcess: false,
+    });
+    assert.equal(details(await handover(main, "cancel")).status, "cancelled");
+    assert.equal(registry(h).events.find((entry) => entry.id === "result:w1:r2")?.state, "pending");
+  });
+
   // hand 2872: handover writes never drop unresolved event evidence.
   test("prepare and cancel never prune unresolved event evidence past 256 entries", async () => {
     const now = Date.now();
@@ -588,7 +617,13 @@ describe("cancel", () => {
     assert.equal(details(prepared).status, "prepared", text(prepared));
     const cancelled = await handover(main, "cancel");
     assert.equal(details(cancelled).status, "cancelled", text(cancelled));
-    assert.equal(unresolved(), 360, "handover writes never drop unresolved evidence");
+    // The cancel restores a lease that may deliver, so the 120 pending results
+    // are drained to delivered (delivery.ts); none is dropped.
+    assert.equal(unresolved(), 240, "uncertain results and open questions survive the handover writes");
+    const drained = registry(h).events.filter((event) => event.id.startsWith("pending-"));
+    assert.equal(drained.length, 120, "every drained result is retained");
+    assert.ok(drained.every((event) => event.state === "delivered"));
+    assert.equal(registry(h).events.filter((event) => event.state === "uncertain").length, 120, "uncertain is never drained");
     assert.equal(registry(h).events.filter((event) => event.id.startsWith("answered-")).length, 50);
   });
 });

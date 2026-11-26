@@ -15,7 +15,7 @@
  * as in pi.
  */
 import type { ImplementationState } from "../../core/coordination.ts";
-import { SUBAGENT_HANDOVER_NOTICE } from "./managed-trigger.ts";
+import { SUBAGENT_HANDOVER_NOTICE } from "../results.ts";
 import type { SupervisorCheck } from "./supervisor-poll.ts";
 
 /** Last notified signature per `${sessionKey}:${implementationId}`. */

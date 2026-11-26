@@ -197,7 +197,7 @@ describe("worker lifecycle in the owner session", () => {
     assert.deepEqual(owner.sent, []);
   });
 
-  test("a new run of a known worker replaces the run and a late result of the old run is refused", async () => {
+  test("a new run of a known worker gets a distinct run id and a late result of the old run is refused", async () => {
     const worker = await h.addSession({ id: "Orch.Builder", kind: "sub", parent: owner, agentName: "mp-worker" });
     h.emitLifecycle(worker, "started");
     await setImmediate();
@@ -213,20 +213,20 @@ describe("worker lifecycle in the owner session", () => {
       agentSource: "project",
       status: "started",
       sessionFile: worker.sessionFile,
-      index: 2,
+      index: 0,
     };
     owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, secondRun);
     await setImmediate();
 
     let record = registry(h).workers["Orch.Builder"];
-    assert.equal(record?.runId, "call-second-run");
+    assert.equal(record?.runId, "call-second-run#r1", "the adapter mints the new run's id from its call id and revival count");
     assert.equal(record?.status, "running");
     assert.equal(record?.finishedAt, null);
     assert.equal(record?.lastResultEventId, null);
 
     const errors = captureErrors();
     try {
-      owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, { ...secondRun, parentToolCallId: "call-Orch.Builder", status: "completed", index: 3 });
+      owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, { ...secondRun, parentToolCallId: "call-Orch.Builder", status: "completed" });
       await setImmediate();
     } finally {
       errors.restore();
@@ -237,14 +237,107 @@ describe("worker lifecycle in the owner session", () => {
     assert.equal(errors.lines.length, 1);
     assert.match(errors.lines[0] ?? "", /run/);
 
-    owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, { ...secondRun, status: "completed", index: 4 });
+    owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, { ...secondRun, status: "completed" });
     await setImmediate();
     record = registry(h).workers["Orch.Builder"];
     assert.equal(record?.status, "finished");
-    assert.equal(record?.lastResultEventId, "result:Orch.Builder:call-second-run");
+    assert.equal(record?.lastResultEventId, "result:Orch.Builder:call-second-run#r1");
   });
 
-  test("a revival started with no parentToolCallId re-opens the known worker's recorded run and its terminal event finishes it", async () => {
+  test("each warm revival with the original parentToolCallId is a new run with its own run id and result event", async () => {
+    const worker = await h.addSession({ id: "Orch.Builder", kind: "sub", parent: owner, agentName: "mp-worker" });
+    h.emitLifecycle(worker, "started");
+    await setImmediate();
+    h.emitLifecycle(worker, "completed");
+    await setImmediate();
+
+    // Real omp (lifecycle probe, run C): `write agent://` revives a parked
+    // agent, and every revival repeats the original parentToolCallId and index.
+    const warm: SubagentLifecycleEvent = {
+      id: worker.agentId,
+      agent: worker.agentName,
+      parentToolCallId: "call-Orch.Builder",
+      detached: false,
+      agentSource: "project",
+      status: "started",
+      sessionFile: worker.sessionFile,
+      index: 0,
+    };
+    const errors = captureErrors();
+    try {
+      for (const n of [1, 2]) {
+        owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, warm);
+        await setImmediate();
+        let record = registry(h).workers["Orch.Builder"];
+        assert.equal(record?.status, "running", `revival ${n} re-opens the worker`);
+        assert.equal(record?.runId, `call-Orch.Builder#r${n}`, `revival ${n} is a distinct run`);
+        assert.equal(record?.lastResultEventId, null);
+
+        // A repeated started while the run is running changes nothing.
+        const before = registry(h).revision;
+        owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, warm);
+        await setImmediate();
+        assert.equal(registry(h).revision, before, "a repeated started is a no-op");
+
+        owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, { ...warm, status: "completed" });
+        await setImmediate();
+        record = registry(h).workers["Orch.Builder"];
+        assert.equal(record?.status, "finished", `revival ${n}'s terminal event finishes its run`);
+        assert.equal(record?.lastResultEventId, `result:Orch.Builder:call-Orch.Builder#r${n}`);
+      }
+    } finally {
+      errors.restore();
+    }
+    assert.deepEqual(errors.lines, []);
+    const state = registry(h);
+    assert.deepEqual(Object.keys(state.workers), ["Orch.Builder"], "no second worker is registered");
+    assert.deepEqual(
+      state.events.map((event) => [event.id, event.runId, event.payload.status]),
+      [
+        ["result:Orch.Builder:call-Orch.Builder", "call-Orch.Builder", "completed"],
+        ["result:Orch.Builder:call-Orch.Builder#r1", "call-Orch.Builder#r1", "completed"],
+        ["result:Orch.Builder:call-Orch.Builder#r2", "call-Orch.Builder#r2", "completed"],
+      ],
+      "each run's terminal status has its own result event",
+    );
+  });
+
+  test("the stop relay to a revived run is claimable", async () => {
+    const worker = await h.addSession({ id: "Orch.Builder", kind: "sub", parent: owner, agentName: "mp-worker" });
+    h.emitLifecycle(worker, "started");
+    await setImmediate();
+    h.emitLifecycle(worker, "completed");
+    await setImmediate();
+    requestStop({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+      isSubagentProcess: false,
+      reason: "operator stop",
+    });
+    // A warm revival crosses the stop: the revived run is unresolved again.
+    owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, {
+      id: worker.agentId,
+      agent: worker.agentName,
+      parentToolCallId: "call-Orch.Builder",
+      detached: false,
+      agentSource: "project",
+      status: "started",
+      sessionFile: worker.sessionFile,
+      index: 0,
+    } satisfies SubagentLifecycleEvent);
+    await setImmediate();
+    assert.equal(registry(h).workers["Orch.Builder"]?.runId, "call-Orch.Builder#r1");
+
+    const input = { path: `agent://${worker.agentId}`, content: "STOP REQUESTED" };
+    const decision = await owner.fire("tool_call", { toolName: "write", toolCallId: "relay-revived", input });
+    assert.equal(decision, undefined, "the revived run's shutdown send is claimed, not refused as already terminal");
+    const disposition = registry(h).shutdown?.workers.find((entry) => entry.runId === "call-Orch.Builder#r1");
+    assert.equal(disposition?.delivery?.state, "sending");
+  });
+
+  test("a cold revival started with no parentToolCallId is a new run of the known worker, and its terminal event finishes it", async () => {
     const worker = await h.addSession({ id: "Orch.Builder", kind: "sub", parent: owner, agentName: "mp-worker" });
     h.emitLifecycle(worker, "started");
     await setImmediate();
@@ -263,7 +356,7 @@ describe("worker lifecycle in the owner session", () => {
       agentSource: "project",
       status: "started",
       sessionFile: worker.sessionFile,
-      index: 2,
+      index: 0,
     };
     const errors = captureErrors();
     try {
@@ -272,19 +365,27 @@ describe("worker lifecycle in the owner session", () => {
       let state = registry(h);
       assert.deepEqual(Object.keys(state.workers), ["Orch.Builder"], "no second worker is registered");
       let record = state.workers["Orch.Builder"];
-      assert.equal(record?.status, "running", "the revival re-opens the run");
-      assert.equal(record?.runId, "call-Orch.Builder", "the recorded run id is kept");
+      assert.equal(record?.status, "running", "the revival re-opens the worker");
+      assert.equal(record?.runId, "call-Orch.Builder#r1", "the revived run's id is minted from the recorded base");
       assert.equal(record?.finishedAt, null);
       assert.equal(record?.lastResultEventId, null);
 
-      owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, { ...revival, status: "completed", index: 3 });
+      owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, { ...revival, status: "completed" });
       await setImmediate();
       state = registry(h);
       record = state.workers["Orch.Builder"];
-      assert.equal(record?.status, "finished", "the undefined-call terminal event finishes the re-opened run");
-      assert.equal(record?.runId, "call-Orch.Builder");
-      assert.equal(record?.lastResultEventId, "result:Orch.Builder:call-Orch.Builder");
+      assert.equal(record?.status, "finished", "the undefined-call terminal event finishes the revived run");
+      assert.equal(record?.runId, "call-Orch.Builder#r1");
+      assert.equal(record?.lastResultEventId, "result:Orch.Builder:call-Orch.Builder#r1");
       assert.deepEqual(Object.keys(state.workers), ["Orch.Builder"]);
+      assert.deepEqual(
+        state.events.map((event) => [event.id, event.payload.status]),
+        [
+          ["result:Orch.Builder:call-Orch.Builder", "aborted"],
+          ["result:Orch.Builder:call-Orch.Builder#r1", "completed"],
+        ],
+        "the revived run's terminal status gets its own result event",
+      );
     } finally {
       errors.restore();
     }

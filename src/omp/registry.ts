@@ -1,7 +1,12 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 
-import { readImplementation, type ImplementationState, type OwnerLease } from "../core/coordination.ts";
+import {
+  readImplementation,
+  type HandoverRecord,
+  type ImplementationState,
+  type OwnerLease,
+} from "../core/coordination.ts";
 import { classifyCaller, holdsLease, type CallerClass } from "./caller.ts";
 import type { ExtensionContext } from "./host.ts";
 import { errorMessage } from "./results.ts";
@@ -84,4 +89,31 @@ export function* supervisedImplementations(
     }
     if (state && classifyCaller(ctx, state) === "supervisor") yield state;
   }
+}
+
+export interface CommittedLaunch {
+  state: ImplementationState;
+  handover: HandoverRecord;
+  toOwner: OwnerLease;
+}
+
+/**
+ * The committed, not yet adopted fresh-owner launch of `agent` in a registry
+ * this session supervises, first in sorted id order. The launch gate claims or
+ * blocks a spawn of that agent with it, and `establish` refuses that agent
+ * while it exists (decisions.md, 2026-11-26 triage, item 4). Per-registry
+ * errors follow `supervisedImplementations`.
+ */
+export function findCommittedLaunch(
+  ctx: ExtensionContext,
+  coordinationDir: string,
+  agent: string,
+  purpose: string,
+): CommittedLaunch | null {
+  for (const state of supervisedImplementations(ctx, coordinationDir, purpose)) {
+    const handover = state.handover;
+    const toOwner = handover?.toOwner;
+    if (handover?.phase === "committed" && toOwner?.agent === agent) return { state, handover, toOwner };
+  }
+  return null;
 }

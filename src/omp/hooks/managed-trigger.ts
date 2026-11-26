@@ -32,13 +32,11 @@ import {
 import { commitPreparedHandover } from "../actions/commit.ts";
 import { ownerQuiescence } from "../quiescence.ts";
 import { findCallerImplementation } from "../registry.ts";
-import { errorMessage } from "../results.ts";
+import { errorMessage, SUBAGENT_HANDOVER_NOTICE } from "../results.ts";
 import type { HookHandler } from "./index.ts";
 import type { SupervisorCheck } from "./supervisor-poll.ts";
 
 export const SUBAGENT_HANDOVER_REQUEST = "subagent_handover_request";
-/** Supervisor notices use pi's `subagent_handover` message type. */
-export const SUBAGENT_HANDOVER_NOTICE = "subagent_handover";
 
 export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runtime) => {
   const sessionFile = ctx.sessionManager.getSessionFile();
@@ -47,7 +45,7 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
   try {
     found = findCallerImplementation(ctx, runtime.coordinationDir);
   } catch (error) {
-    console.error(`[omp-automative-subagents] managed trigger: registry unreadable: ${String(error)}`);
+    console.error(`[omp-automative-subagents] managed trigger: registry unreadable: ${errorMessage(error)}`);
     return;
   }
   if (!found || found.caller !== "current-owner") return;
@@ -89,7 +87,7 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
     });
   } catch (error) {
     // The owner is unchanged; the supervisor can still prepare manually.
-    console.error(`[omp-automative-subagents] automatic managed handover did not start: ${String(error)}`);
+    console.error(`[omp-automative-subagents] automatic managed handover did not start: ${errorMessage(error)}`);
     return;
   }
 
@@ -124,7 +122,7 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
   } catch (error) {
     // The handover stays prepared and fenced; the request is never resent
     // blindly. `subagent_handover status` shows it; cancel/recover is explicit.
-    console.error(`[omp-automative-subagents] checkpoint request for ${handover.id} not delivered: ${String(error)}`);
+    console.error(`[omp-automative-subagents] checkpoint request for ${handover.id} not delivered: ${errorMessage(error)}`);
   }
 };
 

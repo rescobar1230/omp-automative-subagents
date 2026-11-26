@@ -6,12 +6,16 @@
  * scans the registries this session supervises once (`supervisedImplementations`)
  * and runs every check on each of them, in order:
  * 1. runtime-error notices (`runtime-error.ts`);
- * 2. the automatic managed-handover commit (`managed-trigger.ts`).
+ * 2. the automatic managed-handover commit (`managed-trigger.ts`);
+ * 3. the result drain (`delivery.ts`): a registry whose owner may deliver gets
+ *    its pending results marked delivered, whichever session lifted the fence.
  *
- * Cadence: both checks share `SUPERVISOR_POLL_MS` (3 s, the former runtime-error
- * cadence; the commit check was 5 s). Both are cheap reads of the same scan, so
+ * Cadence: every check shares `SUPERVISOR_POLL_MS` (3 s, the former runtime-error
+ * cadence; the commit check was 5 s). All are cheap reads of the same scan, so
  * one cadence halves the registry I/O of two separate pollers, and a commit
- * reacts at most 3 s after quiescence instead of 5 s.
+ * reacts at most 3 s after quiescence instead of 5 s. A check sees the tick's
+ * scan, so a state another check changed in the same tick is seen next tick;
+ * core re-checks the delivery fence under the lock in any case.
  *
  * Reload rule: a repeated `session_start` in the same session (same
  * `sessionKey`) clears the previous timer through the ctx that created it and
@@ -25,6 +29,7 @@
  * Owner, worker and unmanaged sessions never poll.
  */
 import type { ImplementationState } from "../../core/coordination.ts";
+import { markResultsDelivered } from "../delivery.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, TimerHandle } from "../host.ts";
 import { supervisedImplementations } from "../registry.ts";
@@ -48,6 +53,7 @@ export type SupervisorCheck = (state: ImplementationState, poll: SupervisorPoll)
 const CHECKS: ReadonlyArray<[name: string, check: SupervisorCheck]> = [
   ["runtime-error notice", checkRuntimeError],
   ["automatic handover", advanceAutomaticHandover],
+  ["result delivery", markResultsDelivered],
 ];
 
 /**

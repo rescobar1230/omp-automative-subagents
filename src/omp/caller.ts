@@ -34,3 +34,12 @@ export function holdsLease(ctx: ExtensionContext, lease: OwnerLease): boolean {
   if (ctx.sessionManager.getSessionFile() !== lease.sessionFile) return false;
   return !lease.ownerIdentity || lease.ownerIdentity.agentId === ctx.agent.id;
 }
+
+/**
+ * The `agent://<id>` address of an owner lease (invariant 2): its observed omp
+ * agent id, or the recorded runtime id for a lease without identity evidence.
+ * Every supervisor instruction to the owner, and the stop delivery match, use it.
+ */
+export function ownerAgentTarget(owner: OwnerLease): string {
+  return `agent://${owner.ownerIdentity?.agentId ?? owner.runtimeId}`;
+}
