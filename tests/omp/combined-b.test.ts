@@ -18,22 +18,30 @@
  * when an agent parks and stays revivable (supervisor probe 2026-11-26).
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
 import { getSubagentActivityFile, writeSubagentActivityFile } from "../../src/core/activity.ts";
 import {
   canDispatch,
+  ensureEvent,
   establishImplementation,
+  isExecutionFenced,
+  markQuestionAnswerUncertain,
   ownerFromInput,
+  questionEventId,
   readImplementation,
   type ImplementationState,
   type ShutdownManifest,
 } from "../../src/core/coordination.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 const IMPL = "impl-1";
 const OWNER_AGENT = "mp-orchestrator";
@@ -287,5 +295,241 @@ describe("combined scenario 9: pre-transfer cancel, then reload", () => {
       undefined,
       "the restored owner is not fenced",
     );
+  });
+});
+
+/** The `subagent_adopt` token embedded in a commit's returned task call. */
+function launchToken(committed: ToolResult): string {
+  const taskCall = committed.details?.taskCall as { task?: string } | undefined;
+  const token = /subagent_adopt \{"token":"([^"]+)"\}/.exec(taskCall?.task ?? "")?.[1];
+  assert.ok(token, `the commit embeds a launch token: ${text(committed)}`);
+  return token;
+}
+
+/**
+ * pi `transferredFixture` for omp: the live worker finishes first (commit
+ * requires zero running workers, plan §4.1 A), then prepare, the owner's ready
+ * ack, settled telemetry, commit, the supervisor's one launch spawn, and the
+ * fresh owner's `subagent_adopt`. Generation 2 is the adopted owner.
+ */
+async function transferredFixture(): Promise<
+  Fixture & { worker: FakeSession; runId: string; prepared: ImplementationState; fresh: FakeSession }
+> {
+  const f = await ownerWithLiveWorker();
+  await lifecycle(f.h, f.worker, "completed");
+  const prepared = await prepareHandover(f);
+  await acknowledgeReady(f.owner, prepared);
+  writeSettledActivity(f.owner);
+  const committed = await handover(f.supervisor, "commit");
+  assert.equal(committed.details?.status, "committed", text(committed));
+  assert.equal(await f.supervisor.fire("before_subagent_spawn", { agent: OWNER_AGENT }), undefined);
+  const fresh = await f.h.addSession({ id: "Fresh", kind: "sub", parent: f.supervisor, agentName: OWNER_AGENT });
+  const adopted = await fresh.callTool("subagent_adopt", { token: launchToken(committed) });
+  assert.equal(adopted.details?.status, "adopted", text(adopted));
+  const after = state(f.h);
+  assert.equal(after.handover?.phase, "adopted");
+  assert.equal(after.owner?.generation, 2);
+  assert.equal(after.owner?.sessionFile, fresh.sessionFile);
+  return { ...f, prepared, fresh };
+}
+
+/** Run `script` in an independent node process with the TypeScript loader. */
+function runChild(script: string, args: string[], label: string): Promise<Record<string, unknown>> {
+  // Local bound: a hung child fails this test instead of the suite.
+  const CHILD_TIMEOUT_MS = 30_000;
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, ["--import", "tsx", script, ...args], {
+      cwd: REPO_ROOT,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      rejectPromise(new Error(`${label} exceeded ${CHILD_TIMEOUT_MS} ms: ${stderr}`));
+    }, CHILD_TIMEOUT_MS);
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      rejectPromise(error);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        rejectPromise(new Error(`${label} exited ${code}: ${stderr}`));
+        return;
+      }
+      try {
+        resolvePromise(JSON.parse(stdout));
+      } catch {
+        rejectPromise(new Error(`${label} produced unreadable output: ${stdout} ${stderr}`));
+      }
+    });
+  });
+}
+
+describe("combined scenario 10: racing stops around worker dispatch", () => {
+  it("keeps one durable stop, an exact worker inventory, and one disposition per worker while stops race a dispatch", async () => {
+    // An adopted implementation: the race below must not disturb the
+    // retirement of the previous owner either.
+    const f = await transferredFixture();
+    const retired = state(f.h);
+    const previousOwnersBefore = retired.previousOwners;
+    const ownerSessionBefore = retired.owner?.sessionFile;
+    const fixtureWorkers = Object.keys(retired.workers).sort();
+    assert.equal(fixtureWorkers.length, 1, "the fixture owns exactly one worker");
+
+    // The true concurrent stop-versus-dispatch race is covered at the registry
+    // level by tests/core/continuation.test.ts. This combined scenario keeps
+    // the lifecycle question: a durable dispatch is recorded first, then two
+    // independent stop processes race around it.
+    const script = join(f.h.root, "stop-dispatch-race.mjs");
+    writeFileSync(
+      script,
+      [
+        'import { pathToFileURL } from "node:url";',
+        "const [coordinationPath, coordinationDir, role, label, supervisorSessionId] = process.argv.slice(2);",
+        "const coordination = await import(pathToFileURL(coordinationPath).href);",
+        "try {",
+        "  if (role === 'stop') {",
+        "    const result = coordination.requestStop({",
+        "      coordinationDir,",
+        `      implementationId: '${IMPL}',`,
+        "      supervisorSessionId,",
+        "      supervisorSessionFile: null,",
+        "      isSubagentProcess: false,",
+        "      reason: 'race-' + label,",
+        "    });",
+        "    process.stdout.write(JSON.stringify({ role, label, created: result.created, at: result.state.execution.stop.requestedAt }));",
+        "  } else {",
+        "    coordination.registerWorker({",
+        "      coordinationDir,",
+        `      implementationId: '${IMPL}',`,
+        "      generation: 2,",
+        "      worker: {",
+        "        workerId: 'Fresh.RaceA', runId: 'r-race-' + label, runtimeId: 'Fresh.RaceA', name: 'RaceA',",
+        "        agent: 'mp-worker', task: 'race', surface: null, sessionFile: coordinationDir + '/Fresh.RaceA.jsonl',",
+        "        sessionId: null, activityFile: null, contextStateFile: null, loadout: null, status: 'running',",
+        "        ownerGeneration: 2, spawnedByWorkerId: null, interactive: null, cli: null, sentinelFile: null,",
+        "        entryCountAtRunStart: null, startedAt: Date.now(), finishedAt: null, lastResultEventId: null,",
+        "      },",
+        "    });",
+        "    process.stdout.write(JSON.stringify({ role, label, ok: true }));",
+        "  }",
+        "} catch (error) {",
+        "  process.stdout.write(JSON.stringify({ role, label, ok: false, code: error.code }));",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const coordinationPath = join(REPO_ROOT, "src/core/coordination.ts");
+    const run = (role: string, label: string) =>
+      runChild(script, [coordinationPath, f.h.coordinationDir, role, label, f.supervisor.sessionId], `${role} ${label}`);
+    const sentBefore = f.supervisor.sent.length + f.fresh.sent.length + f.owner.sent.length;
+
+    // 1. The pre-fence registration wins the lock on its own.
+    const registered = await run("worker", "a");
+    assert.equal(registered.ok, true, `the pre-fence registration must be durable: ${JSON.stringify(registered)}`);
+    const current = state(f.h);
+    assert.deepEqual(Object.keys(current.workers).sort(), [...fixtureWorkers, "Fresh.RaceA"].sort());
+    assert.equal(current.workers["Fresh.RaceA"]?.runId, "r-race-a");
+
+    // 2. Two independent stops race for the same durable fence.
+    const stops = await Promise.all([run("stop", "s1"), run("stop", "s2")]);
+    assert.equal(stops.filter((entry) => entry.created).length, 1, "exactly one racing stop created the durable stop intent");
+    const creator = stops.find((entry) => entry.created)!;
+    for (const stop of stops) {
+      assert.ok(!stop.code, `stop ${String(stop.label)} failed: ${String(stop.code)}`);
+      assert.equal(stop.at, creator.at, "every racing stop reports the same original timestamp");
+    }
+    // A duplicate dispatch of the same workerId after the fence is refused.
+    const duplicate = await run("worker", "dup");
+    assert.equal(duplicate.ok, false, "the duplicate workerId registration is refused while fenced");
+    assert.equal(typeof duplicate.code, "string", `structured refusal expected: ${JSON.stringify(duplicate)}`);
+    // The adapter path is fenced too: the adopted owner's spawn is refused.
+    const spawnAfterStop = await f.fresh.fire("before_subagent_spawn", { agent: "mp-worker" });
+    assert.equal(spawnAfterStop?.block, true, "the owner's dispatch after the race is refused");
+
+    f.supervisor.tick();
+    const after = state(f.h);
+
+    // 3. Exact inventory and accounting: every workerId once, one disposition
+    // each, the original run never replaced by the duplicate attempt.
+    assert.deepEqual(Object.keys(after.workers).sort(), [...fixtureWorkers, "Fresh.RaceA"].sort(), "exact worker set");
+    assert.equal(after.workers["Fresh.RaceA"]?.runId, "r-race-a", "the duplicate attempt never replaced the run");
+    for (const workerId of Object.keys(after.workers)) {
+      assert.equal(
+        after.shutdown?.workers.filter((record) => record.workerId === workerId).length,
+        1,
+        `exactly one disposition for ${workerId}`,
+      );
+    }
+    assert.equal(after.shutdown?.workers.length, Object.keys(after.workers).length, "no disposition for an unregistered worker");
+    assert.equal(after.execution.state, "stop_requested", "the registered run keeps the stop unresolved");
+    assert.equal(isExecutionFenced(after), true, "the durable fence holds after the race");
+    assert.deepEqual(after.previousOwners, previousOwnersBefore, "the race disturbs no retirement record");
+    assert.equal(after.owner?.sessionFile, ownerSessionBefore, "ownership is unchanged by the race");
+    const retiredCall = await f.owner.fire("tool_call", { toolName: "bash", toolCallId: "tc-retired", input: {} });
+    assert.equal(retiredCall?.block, true, "the retired owner stays fenced");
+    assert.equal(
+      f.supervisor.sent.length + f.fresh.sent.length + f.owner.sent.length,
+      sentBefore,
+      "the race sends no owner or worker message",
+    );
+  });
+});
+
+describe("combined scenario 11: stop-stale checkpoint after adoption", () => {
+  it("rejects a stop-stale checkpoint after adoption and continues nothing", async () => {
+    // The generation-tied checkpoint acknowledgement predates the stop below,
+    // which is what makes it stale as authorization.
+    const f = await transferredFixture();
+    const stopped = await handover(f.supervisor, "stop", { reason: "stop after the checkpoint was written" });
+    assert.ok(!stopped.details?.error, text(stopped));
+    assert.equal((stopped.details?.execution as { state: string }).state, "stopped");
+    const before = state(f.h);
+    assert.equal(before.handover?.phase, "adopted");
+
+    await reloadSupervisor(f);
+    f.supervisor.tick();
+    const status = await statusOf(f.supervisor);
+    const details = status.details as {
+      execution: { state: string };
+      phase: string;
+      continuation: {
+        checkpoint: { state: string; stopRelation: string; stale: boolean };
+        approval: { dispatchAuthorized: boolean; requiresFreshAuthorization: boolean };
+      };
+    };
+    const continuation = details.continuation;
+
+    // The checkpoint is preserved evidence, not authority.
+    assert.equal(details.execution.state, "stopped");
+    assert.equal(details.phase, "adopted");
+    assert.equal(continuation.checkpoint.state, "present");
+    assert.equal(continuation.checkpoint.stopRelation, "stop-newer");
+    assert.equal(continuation.checkpoint.stale, true, "the stop-stale checkpoint is rejected as authorization");
+    assert.equal(continuation.approval.dispatchAuthorized, false);
+    assert.equal(continuation.approval.requiresFreshAuthorization, true);
+    assert.match(text(status), /STALE\/CONFLICTING/);
+    assert.match(text(status), /stop intent/i);
+    assert.equal(readManifest(f.h).kind, "final");
+    const after = state(f.h);
+    assert.equal(after.execution.state, "stopped");
+    assert.deepEqual(after.workers, before.workers, "no worker is resumed from the stale checkpoint");
+    assert.equal(f.supervisor.sent.length, 0, "nothing is continued or relaunched");
+    assert.equal(f.fresh.sent.length, 0, "nothing is resumed");
+    const freshSpawn = await f.fresh.fire("before_subagent_spawn", { agent: "mp-worker" });
+    assert.equal(freshSpawn?.block, true, "the adopted owner cannot dispatch from the stale checkpoint");
+    // Pane retirement becomes: the previous owner is retired and fenced.
+    assert.equal(after.previousOwners.at(-1)?.sessionFile, f.owner.sessionFile);
+    const retiredCall = await f.owner.fire("tool_call", { toolName: "bash", toolCallId: "tc-retired", input: {} });
+    assert.equal(retiredCall?.block, true, "the retired owner stays fenced");
   });
 });
