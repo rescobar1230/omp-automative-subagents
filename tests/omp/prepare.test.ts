@@ -20,6 +20,7 @@ import {
   canDispatch,
   claimEventsForDelivery,
   claimWorkerShutdownSend,
+  clearRuntimeError,
   commitHandover,
   coordinationPaths,
   ensureEvent,
@@ -31,6 +32,7 @@ import {
   readImplementation,
   reconcileClaimedEventsOnRestart,
   recordReadyAck,
+  recordRuntimeError,
   registerWorker,
   requestStop,
   type ImplementationState,
@@ -983,5 +985,147 @@ describe("relay delivery outcome", () => {
     noteRelayClaim("tc-again", { implementationId: IMPL, workerId: record.workerId, runId: record.runId });
     await relayResult("tc-again", true, "should not overwrite");
     assert.equal(delivery()?.state, "delivered");
+  });
+});
+
+// hand 1300 + 1412: runtime-error notices are deduplicated per distinct fault and rearm after a clear.
+describe("runtime-error notices", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let owner: FakeSession;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    owner = await h.addSession({ id: "Orch", kind: "sub", parent: main, agentName: "mp-orchestrator" });
+    establish(h, main, owner);
+  });
+  afterEach(() => h.dispose());
+
+  function recordFault(phase: string, message: string, generation = 1, lease: FakeSession = owner) {
+    recordRuntimeError({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      generation,
+      sessionFile: lease.sessionFile,
+      runtimeId: lease.agentId,
+      phase,
+      message,
+    });
+  }
+
+  function clearFault(generation = 1, lease: FakeSession = owner) {
+    clearRuntimeError({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      generation,
+      sessionFile: lease.sessionFile,
+      runtimeId: lease.agentId,
+    });
+  }
+
+  function notices(session: FakeSession, generation = 1) {
+    return session.sent.filter(
+      (entry) =>
+        entry.message.customType === "subagent_handover" &&
+        /Managed runtime error/.test(entry.message.content) &&
+        new RegExp(`generation ${generation}`).test(entry.message.content),
+    );
+  }
+
+  test("notifies once per distinct fault and rearms after the error clears", () => {
+    recordFault("attach", "repeatable fault");
+    main.tick();
+    assert.equal(notices(main).length, 1, "the first fault is reported");
+    const [first] = notices(main);
+    assert.match(first!.message.content, /attach/);
+    assert.match(first!.message.content, /repeatable fault/);
+    assert.deepEqual(first!.options, { deliverAs: "steer", triggerTurn: true });
+    main.tick();
+    assert.equal(notices(main).length, 1, "an unchanged persisted fault is not repeated");
+    recordFault("attach", "repeatable fault");
+    main.tick();
+    assert.equal(notices(main).length, 1, "an identical rewrite (retry) stays deduplicated");
+
+    clearFault();
+    main.tick();
+    assert.equal(notices(main).length, 1, "observing absence does not itself notify");
+    recordFault("attach", "repeatable fault");
+    main.tick();
+    assert.equal(notices(main).length, 2, "the same fault recurring after a clear is a new notice");
+    main.tick();
+    assert.equal(notices(main).length, 2);
+
+    recordFault("adoption", "persistent adoption fault");
+    main.tick();
+    assert.equal(notices(main).length, 3, "a changed phase is a new notice");
+    recordFault("adoption", "changed adoption fault detail");
+    main.tick();
+    assert.equal(notices(main).length, 4, "a changed message is a new notice");
+    main.tick();
+    assert.equal(notices(main).length, 4);
+  });
+
+  test("a fault of a later generation is a distinct notice", async () => {
+    recordFault("attach", "same text");
+    main.tick();
+    corePrepare(h, main);
+    coreAck(h);
+    const fresh = await h.addSession({ id: "Orch2", kind: "sub", parent: main, agentName: "mp-orchestrator" });
+    coreCommit(h, main, fresh);
+    recordFault("attach", "same text", 2, fresh);
+    main.tick();
+    assert.equal(notices(main, 1).length, 1);
+    assert.equal(notices(main, 2).length, 1, "the new generation's fault is reported once");
+  });
+
+  test("only the supervisor session is notified, with one poller across repeated session_start", async () => {
+    await main.fire("session_start", {});
+    await main.fire("session_start", {});
+    recordFault("attach", "fault");
+    main.tick();
+    assert.equal(notices(main).length, 1, "a repeated session_start does not add a second poller");
+    owner.tick();
+    assert.equal(owner.sent.length, 0, "the owner session never notifies");
+    const foreign = await h.addSession({ id: "foreign", kind: "main" });
+    foreign.tick();
+    assert.equal(foreign.sent.length, 0, "a foreign main session never notifies");
+  });
+
+  test("a registry established after session_start is picked up by the running poller", async () => {
+    const later = await h.addSession({ id: "Orch-later", kind: "sub", parent: main, agentName: "mp-orchestrator" });
+    establishImplementation({
+      coordinationDir: h.coordinationDir,
+      implementationId: "impl-2",
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+      owner: ownerFromInput(
+        {
+          generation: 1,
+          name: later.agentName,
+          agent: "mp-orchestrator",
+          runtimeId: later.agentId,
+          surface: later.agentId,
+          sessionFile: later.sessionFile,
+          sessionId: later.sessionId,
+          activityFile: null,
+          contextStateFile: null,
+          task: "brief",
+          loadout: null,
+        },
+        Date.now(),
+      ),
+    });
+    recordRuntimeError({
+      coordinationDir: h.coordinationDir,
+      implementationId: "impl-2",
+      generation: 1,
+      sessionFile: later.sessionFile,
+      runtimeId: later.agentId,
+      phase: "attach",
+      message: "second implementation fault",
+    });
+    main.tick();
+    assert.equal(main.sent.filter((entry) => /impl-2/.test(entry.message.content)).length, 1);
   });
 });
