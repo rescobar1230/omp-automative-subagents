@@ -8,7 +8,13 @@
  * 1. runtime-error notices (`runtime-error.ts`);
  * 2. the automatic managed-handover commit (`managed-trigger.ts`);
  * 3. the result drain (`delivery.ts`): a registry whose owner may deliver gets
- *    its pending results marked delivered, whichever session lifted the fence.
+ *    its pending results marked delivered, whichever session lifted the fence;
+ * 4. the shutdown manifest refresh: while execution is fenced, core
+ *    `reconcileShutdown` re-derives worker dispositions and rewrites the
+ *    derived `shutdown-manifest.json` when later registry mutations left it
+ *    stale. It never sends anything and persists the registry only when the
+ *    accounting itself changed (pi supervisor tick, `index.ts` ~4252; L1 run 1
+ *    step 5).
  *
  * Cadence: every check shares `SUPERVISOR_POLL_MS` (3 s, the former runtime-error
  * cadence; the commit check was 5 s). All are cheap reads of the same scan, so
@@ -28,7 +34,7 @@
  * logged and ends only that tick or that check; the timer keeps running.
  * Owner, worker and unmanaged sessions never poll.
  */
-import type { ImplementationState } from "../../core/coordination.ts";
+import { isExecutionFenced, reconcileShutdown, type ImplementationState } from "../../core/coordination.ts";
 import { markResultsDelivered } from "../delivery.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, TimerHandle } from "../host.ts";
@@ -54,7 +60,21 @@ const CHECKS: ReadonlyArray<[name: string, check: SupervisorCheck]> = [
   ["runtime-error notice", checkRuntimeError],
   ["automatic handover", advanceAutomaticHandover],
   ["result delivery", markResultsDelivered],
+  ["shutdown manifest refresh", refreshShutdownManifest],
 ];
+
+function refreshShutdownManifest(state: ImplementationState): void {
+  if (!isExecutionFenced(state)) return;
+  const { projectionError } = reconcileShutdown({
+    coordinationDir: state.coordinationDir,
+    implementationId: state.implementationId,
+  });
+  if (projectionError) {
+    console.error(
+      `[omp-automative-subagents] shutdown manifest for ${state.implementationId} not written: ${projectionError}`,
+    );
+  }
+}
 
 /**
  * A stable per-session key: the session file (unique per session; the main
