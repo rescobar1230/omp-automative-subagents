@@ -209,10 +209,11 @@ describe("worker lifecycle in the owner session", () => {
     const grandchild = await h.addSession({ id: "Orch.Builder.Helper", kind: "sub", parent: worker });
     const before = registry(h).revision;
 
+    // The owner's terminal status is exit evidence in the supervisor (D5), so
+    // only its `started` is emitted here: worker inventory is never touched.
     h.emitLifecycle(owner, "started");
     h.emitLifecycle(grandchild, "started");
     await setImmediate();
-    h.emitLifecycle(owner, "completed");
     h.emitLifecycle(grandchild, "completed");
     await setImmediate();
 
