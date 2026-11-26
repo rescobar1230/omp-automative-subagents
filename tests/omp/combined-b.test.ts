@@ -533,3 +533,143 @@ describe("combined scenario 11: stop-stale checkpoint after adoption", () => {
     assert.equal(retiredCall?.block, true, "the retired owner stays fenced");
   });
 });
+
+describe("combined scenario 12: uncertain fresh-owner launch, stop, reload", () => {
+  it("reports a crossed commit launch as unresolved and never relaunches or duplicates the owner", async () => {
+    // omp commits only with zero running workers (plan §4.1 A), so the worker
+    // finishes first; pi kept it live and the stop stayed `stop_requested`.
+    const f = await ownerWithLiveWorker();
+    await lifecycle(f.h, f.worker, "completed");
+    const prepared = await prepareHandover(f);
+    await acknowledgeReady(f.owner, prepared);
+    writeSettledActivity(f.owner);
+    const committed = await handover(f.supervisor, "commit");
+    assert.equal(committed.details?.status, "committed", text(committed));
+
+    // The model issues the returned task call: the supervisor's spawn crosses
+    // the launch boundary once. No adoption follows, so the outcome is unknown
+    // (omp's equivalent of pi's throw-after-send).
+    assert.equal(await f.supervisor.fire("before_subagent_spawn", { agent: OWNER_AGENT }), undefined);
+    const crossed = state(f.h);
+    assert.equal(crossed.owner?.launchState, "sending", "the crossed launch is recorded as in flight");
+    const resend = await f.supervisor.fire("before_subagent_spawn", { agent: OWNER_AGENT });
+    assert.equal(resend?.block, true, "a second launch is refused");
+    assert.match(resend!.reason, /never resent/);
+    const recommit = await handover(f.supervisor, "commit");
+    assert.equal(recommit.details?.code, "not-ready", "a committed handover is not re-committed");
+    assert.equal(recommit.details?.taskCall, undefined, "no second task call is issued");
+
+    // The stop lands on top of the unresolved launch.
+    const stopped = await handover(f.supervisor, "stop", { reason: "stop over an uncertain launch" });
+    assert.ok(!stopped.details?.error, text(stopped));
+    const before = state(f.h);
+    const workerIdsBefore = Object.keys(before.workers).sort();
+
+    // Reload, ticks, and a recovery inspection: nothing is relaunched, no
+    // second owner or worker appears, and the unresolved launch is reported.
+    await reloadSupervisor(f);
+    f.supervisor.tick();
+    f.supervisor.tick();
+    const afterReload = await f.supervisor.fire("before_subagent_spawn", { agent: OWNER_AGENT });
+    assert.equal(afterReload?.block, true, "the reloaded supervisor never relaunches");
+    const report = await handover(f.supervisor, "recover");
+    assert.equal(report.details?.status, "report", text(report));
+    assert.match(text(report), /fresh-owner launch is never resent/);
+
+    const after = state(f.h);
+    assert.equal(after.owner?.launchState, "sending", "the unknown outcome survives the reload");
+    assert.equal(after.owner?.sessionFile, before.owner?.sessionFile, "no second owner replaced the pending one");
+    assert.equal(after.owner?.generation, before.owner?.generation, "no duplicate owner generation");
+    assert.equal(after.handover?.phase, "committed");
+    assert.deepEqual(Object.keys(after.workers).sort(), workerIdsBefore, "no duplicate worker was assigned");
+    assert.equal(after.execution.state, "stopped", "the reload never resumes the stopped work");
+    assert.equal(after.workers[f.worker.agentId]?.runId, f.runId, "the worker run is unchanged");
+    assert.equal(f.supervisor.sent.length, 0, "no notice or resume after the reload");
+    assert.equal(f.owner.sent.length, 0);
+  });
+
+  it(
+    "recovery names the unresolved launch state",
+    {
+      todo:
+        "finding F2: recover/status text never renders owner.launchState, so a crossed (sending) launch is not " +
+        "reported as unresolved; pi asserted /uncertain/ on the recover report (src/omp/actions/recover.ts, status.ts)",
+    },
+    async () => {
+      const f = await managedOwner();
+      const prepared = await prepareHandover(f);
+      await acknowledgeReady(f.owner, prepared);
+      writeSettledActivity(f.owner);
+      assert.equal((await handover(f.supervisor, "commit")).details?.status, "committed");
+      await f.supervisor.fire("before_subagent_spawn", { agent: OWNER_AGENT });
+      const report = await handover(f.supervisor, "recover");
+      assert.match(text(report), /launch[^\n]*(sending|uncertain)/i, "recovery reports the unresolved launch");
+    },
+  );
+});
+
+describe("combined scenario 13: uncertain question answer, stop, reload", () => {
+  it("keeps an uncertain answer unresolved across a stop and reload without re-delivering it", async () => {
+    // omp has no ask_question/subagent_message (plan §3), so the question and
+    // its uncertain answer are recorded through core, as the owner's runtime
+    // would have recorded them.
+    const f = await ownerWithLiveWorker();
+    const questionId = questionEventId(f.worker.agentId, "combined-answer-question");
+    ensureEvent({
+      coordinationDir: f.h.coordinationDir,
+      implementationId: IMPL,
+      expectedGeneration: 1,
+      event: {
+        id: questionId,
+        kind: "question",
+        workerId: f.worker.agentId,
+        name: "Builder",
+        runId: f.runId,
+        ownerGeneration: 1,
+        payload: { question: "May the combined scenario continue?" },
+      },
+    });
+    assert.equal(state(f.h).events.find((event) => event.id === questionId)?.response?.state, "open");
+    markQuestionAnswerUncertain({
+      coordinationDir: f.h.coordinationDir,
+      implementationId: IMPL,
+      generation: 1,
+      workerId: f.worker.agentId,
+      runId: f.runId,
+      reason: "answer send crossed the boundary; possible delivery",
+    });
+    const uncertainAnswer = state(f.h).events.find((event) => event.id === questionId);
+    assert.equal(uncertainAnswer?.state, "uncertain", "the answer is recorded as uncertain");
+    assert.match(String(uncertainAnswer?.lastError), /possible delivery/);
+
+    const stopped = await handover(f.supervisor, "stop", { reason: "stop with an uncertain answer" });
+    assert.ok(!stopped.details?.error, text(stopped));
+    assert.equal((stopped.details?.execution as { state: string }).state, "stop_requested");
+
+    await reloadSupervisor(f);
+    await f.owner.fire("session_start", {});
+    f.supervisor.tick();
+    f.owner.tick();
+    f.supervisor.tick();
+
+    const after = state(f.h);
+    const preserved = after.events.find((event) => event.id === questionId);
+    assert.equal(preserved?.state, "uncertain", "the reload never resolves or replays the answer");
+    assert.equal(after.execution.state, "stop_requested", "the unresolved worker keeps the stop open");
+    assert.equal(f.owner.sent.length, 0, "the reload re-presents nothing to the owner");
+    assert.equal(f.supervisor.sent.length, 0, "the reload re-delivers nothing");
+    const status = await statusOf(f.supervisor);
+    assert.match(text(status), /1 uncertain/, "status reports the unresolved answer");
+    const manifest = readManifest(f.h);
+    assert.equal(manifest.kind, "incomplete", "the unresolved worker keeps the accounting incomplete");
+    assert.deepEqual(
+      manifest.unresolvedWorkerIds.map((entry) => entry.workerId),
+      [f.worker.agentId],
+    );
+    // The stopped owner may relay the stop to its worker exactly once.
+    const relay = { toolName: "write", input: { path: `agent://${f.worker.agentId}`, content: "stop" } };
+    assert.equal(await f.owner.fire("tool_call", { ...relay, toolCallId: "tc-relay-1" }), undefined);
+    const second = await f.owner.fire("tool_call", { ...relay, toolCallId: "tc-relay-2" });
+    assert.equal(second?.block, true, "one stop relay per worker run");
+  });
+});
