@@ -19,6 +19,7 @@ import { readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 import { getSubagentActivityFile } from "../../core/activity.ts";
+import { isCompleteSubagentLoadout, type SubagentLoadout } from "../../core/session.ts";
 import {
   CoordinationError,
   coordinationPaths,
@@ -42,6 +43,13 @@ interface Reservation {
   reservedAt: number;
   /** Set by the supervisor's `before_subagent_spawn` for the named agent. */
   spawnObservedAt: number | null;
+  /**
+   * The observed spawn's first model pattern (`provider/model[:level]`), the
+   * loadout evidence the spawn carries (decisions.md, 2026-11-26 triage,
+   * item 3). Null when the spawn named none; absent in reservations written
+   * before it was recorded, which read as null.
+   */
+  spawnPattern?: string | null;
 }
 
 function reservationPath(coordinationDir: string, implementationId: string): string {
@@ -70,7 +78,8 @@ function readReservation(coordinationDir: string, implementationId: string): Res
     typeof parsed.agent !== "string" ||
     typeof parsed.task !== "string" ||
     typeof parsed.reservedAt !== "number" ||
-    !(parsed.spawnObservedAt === null || typeof parsed.spawnObservedAt === "number")
+    !(parsed.spawnObservedAt === null || typeof parsed.spawnObservedAt === "number") ||
+    !(parsed.spawnPattern === undefined || parsed.spawnPattern === null || typeof parsed.spawnPattern === "string")
   ) {
     throw new CoordinationError("corrupt", `Establishment reservation for "${implementationId}" is malformed.`);
   }
@@ -103,6 +112,54 @@ function* openReservations(
       console.error(`[omp-automative-subagents] skipped registry ${implementationId}: ${String(error)}`);
     }
   }
+}
+
+/**
+ * This supervisor's open (ownerless) reservation for `agent`, if any. `commit`
+ * refuses while one exists, so a spawn of that agent is never claimed by both
+ * a reservation and a fresh-owner launch (decisions.md, 2026-11-26 triage,
+ * item 4).
+ */
+export function findOpenReservation(
+  ctx: ExtensionContext,
+  coordinationDir: string,
+  agent: string,
+): { implementationId: string; generation: number } | null {
+  for (const { state, reservation } of openReservations(coordinationDir)) {
+    if (reservation.agent !== agent || classifyCaller(ctx, state) !== "supervisor") continue;
+    return { implementationId: state.implementationId, generation: reservation.generation };
+  }
+  return null;
+}
+
+/**
+ * A committed, not yet adopted fresh-owner launch of `agent` in an
+ * implementation this session supervises. While its launch is `pending` its
+ * next spawn belongs to the launch; once `sending`/`sent`/`uncertain`, the
+ * launch gate blocks every further spawn of that agent. Either way a new
+ * reservation could never observe its own spawn, so `establish` for the same
+ * agent is refused until the handover is adopted or cancelled.
+ */
+function findCommittedLaunch(
+  ctx: ExtensionContext,
+  coordinationDir: string,
+  agent: string,
+): { implementationId: string; handoverId: string; launchState: string } | null {
+  for (const implementationId of listImplementationIds(coordinationDir)) {
+    let state: ImplementationState | null;
+    try {
+      state = readImplementation(coordinationDir, implementationId);
+    } catch (error) {
+      console.error(`[omp-automative-subagents] skipped registry ${implementationId}: ${String(error)}`);
+      continue;
+    }
+    const handover = state?.handover;
+    const toOwner = handover?.toOwner;
+    if (!state || handover?.phase !== "committed" || toOwner?.agent !== agent) continue;
+    if (classifyCaller(ctx, state) !== "supervisor") continue;
+    return { implementationId, handoverId: handover.id, launchState: toOwner.launchState };
+  }
+  return null;
 }
 
 function requiredText(params: Record<string, unknown>, key: string): string {
@@ -151,6 +208,16 @@ export async function establish(
         { hint: "Use subagent_handover to replace a live owner." },
       );
     }
+    const launch = findCommittedLaunch(ctx, runtime.coordinationDir, agent);
+    if (launch) {
+      throw new CoordinationError(
+        "conflict",
+        `A committed fresh-owner launch of agent "${agent}" is ${launch.launchState} in implementation ` +
+          `"${launch.implementationId}" (handover ${launch.handoverId}); a "${agent}" spawn belongs to that launch, ` +
+          "so no establishment is reserved.",
+        { hint: "Let the fresh owner adopt (or cancel the handover), then establish again." },
+      );
+    }
     const { generation } = reserveManagedEstablishment({
       coordinationDir: runtime.coordinationDir,
       implementationId,
@@ -193,7 +260,11 @@ export function markEstablishmentSpawn(
   for (const { state, reservation } of openReservations(runtime.coordinationDir)) {
     if (classifyCaller(ctx, state) !== "supervisor") continue;
     if (reservation.agent !== event.agent || reservation.spawnObservedAt !== null) continue;
-    writeReservation(runtime.coordinationDir, { ...reservation, spawnObservedAt: runtime.now() });
+    writeReservation(runtime.coordinationDir, {
+      ...reservation,
+      spawnObservedAt: runtime.now(),
+      spawnPattern: event.patterns?.[0]?.trim() || null,
+    });
     return;
   }
 }
@@ -224,7 +295,7 @@ export function completeEstablishment(
         activityFile: getSubagentActivityFile(dirname(sessionFile), agentId),
         contextStateFile: null,
         task: reservation.task,
-        loadout: null,
+        loadout: spawnLoadout(reservation, ctx),
         ownerIdentity: { agentId, sessionFile, runtimeId: runtime.identity.runtimeId },
       },
       runtime.now(),
@@ -247,4 +318,32 @@ export function completeEstablishment(
       );
     }
   }
+}
+
+/**
+ * The owner's loadout evidence (plan §4.3; decisions.md, 2026-11-26 triage,
+ * item 3): the agent, and model and thinking split from the observed spawn's
+ * first pattern (`provider/model:level`). Neither the spawn nor the lifecycle
+ * payload carries the tool list, system prompt or spawn allowlist, so those
+ * stay null; omp never auto-exits a task child. A suffix that is not a valid
+ * thinking level is part of the model id.
+ */
+function spawnLoadout(reservation: Reservation, ctx: ExtensionContext): SubagentLoadout {
+  const pattern = reservation.spawnPattern ?? null;
+  const base: SubagentLoadout = {
+    agent: reservation.agent,
+    toolAllowlist: null,
+    model: pattern,
+    thinking: null,
+    systemPromptMode: null,
+    identity: null,
+    spawnable: null,
+    autoExit: false,
+    cwd: ctx.cwd?.trim() ? ctx.cwd : null,
+    agentDir: null,
+  };
+  const split = pattern?.lastIndexOf(":") ?? -1;
+  if (!pattern || split <= 0) return base;
+  const levelled = { ...base, model: pattern.slice(0, split), thinking: pattern.slice(split + 1) };
+  return isCompleteSubagentLoadout(levelled) ? levelled : base;
 }

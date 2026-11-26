@@ -19,6 +19,7 @@ import {
   setMandateBaseline,
   type ImplementationState,
 } from "../../src/core/coordination.ts";
+import { projectStatus } from "../../src/core/projection.ts";
 import { SUBAGENT_LIFECYCLE_CHANNEL, type SubagentLifecycleEvent } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
@@ -155,6 +156,47 @@ describe("worker lifecycle in the owner session", () => {
     });
   }
 
+  test("a recorded result is claimed and finalized as delivered at once, with no re-injected message", async () => {
+    const worker = await h.addSession({ id: "Orch.Builder", kind: "sub", parent: owner, agentName: "mp-worker" });
+    h.emitLifecycle(worker, "started");
+    await setImmediate();
+    h.emitLifecycle(worker, "completed");
+    await setImmediate();
+
+    const state = registry(h);
+    const event = state.events.find((e) => e.id === "result:Orch.Builder:call-Orch.Builder");
+    assert.equal(event?.state, "delivered", "omp delivers the result natively; the ledger records it as delivered");
+    assert.equal(event?.claim, null);
+    assert.equal(event?.attempts, 1);
+    assert.equal(event?.lastDeliveredGeneration, 1);
+    assert.equal(typeof event?.deliveredAt, "number");
+    const projected = projectStatus(state).events;
+    assert.equal(projected.pending, 0, "status no longer counts the result as pending");
+    assert.equal(projected.claimed, 0);
+    assert.equal(projected.delivered, 1);
+    assert.deepEqual(owner.sent, [], "the adapter never re-injects the result with sendMessage");
+    assert.deepEqual(main.sent, []);
+  });
+
+  test("a result recorded while delivery is fenced stays pending", async () => {
+    const worker = await h.addSession({ id: "Orch.Builder", kind: "sub", parent: owner, agentName: "mp-worker" });
+    h.emitLifecycle(worker, "started");
+    await setImmediate();
+    beginHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      isSubagentProcess: false,
+      reason: "context",
+    });
+    h.emitLifecycle(worker, "completed");
+    await setImmediate();
+
+    const event = registry(h).events.find((e) => e.id === "result:Orch.Builder:call-Orch.Builder");
+    assert.equal(event?.state, "pending", "core withholds delivery during a prepared handover");
+    assert.deepEqual(owner.sent, []);
+  });
+
   test("a new run of a known worker replaces the run and a late result of the old run is refused", async () => {
     const worker = await h.addSession({ id: "Orch.Builder", kind: "sub", parent: owner, agentName: "mp-worker" });
     h.emitLifecycle(worker, "started");
@@ -200,6 +242,84 @@ describe("worker lifecycle in the owner session", () => {
     record = registry(h).workers["Orch.Builder"];
     assert.equal(record?.status, "finished");
     assert.equal(record?.lastResultEventId, "result:Orch.Builder:call-second-run");
+  });
+
+  test("a revival started with no parentToolCallId re-opens the known worker's recorded run and its terminal event finishes it", async () => {
+    const worker = await h.addSession({ id: "Orch.Builder", kind: "sub", parent: owner, agentName: "mp-worker" });
+    h.emitLifecycle(worker, "started");
+    await setImmediate();
+    h.emitLifecycle(worker, "aborted");
+    await setImmediate();
+    assert.equal(registry(h).workers["Orch.Builder"]?.status, "finished");
+
+    // Real omp (lifecycle probe, run B): a killed agent revived by
+    // `write agent://` re-emits started, and later its terminal status, with
+    // parentToolCallId undefined.
+    const revival: SubagentLifecycleEvent = {
+      id: worker.agentId,
+      agent: worker.agentName,
+      parentToolCallId: undefined,
+      detached: false,
+      agentSource: "project",
+      status: "started",
+      sessionFile: worker.sessionFile,
+      index: 2,
+    };
+    const errors = captureErrors();
+    try {
+      owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, revival);
+      await setImmediate();
+      let state = registry(h);
+      assert.deepEqual(Object.keys(state.workers), ["Orch.Builder"], "no second worker is registered");
+      let record = state.workers["Orch.Builder"];
+      assert.equal(record?.status, "running", "the revival re-opens the run");
+      assert.equal(record?.runId, "call-Orch.Builder", "the recorded run id is kept");
+      assert.equal(record?.finishedAt, null);
+      assert.equal(record?.lastResultEventId, null);
+
+      owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, { ...revival, status: "completed", index: 3 });
+      await setImmediate();
+      state = registry(h);
+      record = state.workers["Orch.Builder"];
+      assert.equal(record?.status, "finished", "the undefined-call terminal event finishes the re-opened run");
+      assert.equal(record?.runId, "call-Orch.Builder");
+      assert.equal(record?.lastResultEventId, "result:Orch.Builder:call-Orch.Builder");
+      assert.deepEqual(Object.keys(state.workers), ["Orch.Builder"]);
+    } finally {
+      errors.restore();
+    }
+    assert.deepEqual(errors.lines, []);
+  });
+
+  test("a started with no parentToolCallId for a running worker changes nothing, and for an unknown child registers nothing", async () => {
+    const worker = await h.addSession({ id: "Orch.Builder", kind: "sub", parent: owner, agentName: "mp-worker" });
+    h.emitLifecycle(worker, "started");
+    await setImmediate();
+    const before = registry(h).revision;
+    const stranger = await h.addSession({ id: "Orch.Unknown", kind: "sub", parent: owner, agentName: "mp-worker" });
+    const base = {
+      agent: "mp-worker",
+      parentToolCallId: undefined,
+      detached: false,
+      agentSource: "project",
+      index: 5,
+    };
+    const errors = captureErrors();
+    try {
+      assert.doesNotThrow(() => {
+        owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, { ...base, id: worker.agentId, status: "started", sessionFile: worker.sessionFile });
+        owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, { ...base, id: stranger.agentId, status: "started", sessionFile: stranger.sessionFile });
+        owner.emit(SUBAGENT_LIFECYCLE_CHANNEL, { ...base, id: stranger.agentId, status: "aborted", sessionFile: stranger.sessionFile });
+      });
+      await setImmediate();
+    } finally {
+      errors.restore();
+    }
+    const state = registry(h);
+    assert.equal(state.revision, before, "no registry write");
+    assert.deepEqual(Object.keys(state.workers), ["Orch.Builder"], "an unknown child with no run id is never registered");
+    assert.equal(state.workers["Orch.Builder"]?.runId, "call-Orch.Builder");
+    assert.equal(state.events.length, 0);
   });
 
   test("the supervisor ignores the owner's lifecycle and a worker ignores its own children's", async () => {

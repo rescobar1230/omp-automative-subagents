@@ -127,10 +127,20 @@ export interface SubagentLifecycleEvent {
   /** Dotted child id; the parent id is the prefix. */
   id: string;
   agent: string;
-  parentToolCallId: string;
+  /**
+   * The parent's `task` tool call that spawned this run. A revived run (after
+   * `write agent://`) may repeat the original call id or carry none at all,
+   * and so may its terminal event (lifecycle probe, 2026-11-26).
+   */
+  parentToolCallId?: string;
   detached: boolean;
   agentSource: string;
-  /** Observed: started, completed. UNCERTAIN: failed, aborted (plan §4.5). */
+  /**
+   * Observed: started, completed, aborted. UNCERTAIN: failed (never observed).
+   * `completed` ends one run, not the agent: a parked agent revives on
+   * `write agent://` with a new `started` for the same id. Only `failed` and
+   * `aborted` are owner exit evidence (decisions.md, 2026-11-26 triage).
+   */
   status: "started" | "completed" | "failed" | "aborted";
   /** The child's session JSONL path. */
   sessionFile: string;

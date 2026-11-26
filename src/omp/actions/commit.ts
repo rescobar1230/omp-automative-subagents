@@ -29,6 +29,7 @@ import type { ExtensionContext, ToolResult } from "../host.ts";
 import { ownerQuiescence } from "../quiescence.ts";
 import { coordinationErrorResult } from "./continuation.ts";
 import type { ActionHandler } from "./index.ts";
+import { findOpenReservation } from "./establish.ts";
 import { assertSupervisorCaller, readAddressedImplementation } from "./mandate.ts";
 
 /** Durable launch record written next to the registry; the registry stays the authority. */
@@ -150,6 +151,18 @@ export function commitPreparedHandover(state: ImplementationState, ctx: Extensio
       if (!quiescence.quiescent) {
         throw new CoordinationError("not-ready", `Handover ${handover.id} cannot commit yet: ${quiescence.reason}.`);
       }
+    }
+    // One supervisor spawn serves one managed purpose: while a reservation for
+    // this agent is open, its next spawn belongs to that establishment.
+    const reservation = findOpenReservation(ctx, runtime.coordinationDir, old.agent);
+    if (reservation) {
+      throw new CoordinationError(
+        "conflict",
+        `Handover ${handover.id} cannot commit: implementation "${reservation.implementationId}" has an open ` +
+          `establishment reservation (generation ${reservation.generation}) for agent "${old.agent}", and the next ` +
+          `"${old.agent}" spawn belongs to it. Nothing was committed and no launch is issued.`,
+        { hint: "Issue that establishment's task call first so its owner starts, then commit again." },
+      );
     }
     const coordinationDir = runtime.coordinationDir;
     const placeholder = placeholderRuntimeId(handover.id);

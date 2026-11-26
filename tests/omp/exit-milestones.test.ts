@@ -1,12 +1,14 @@
 /**
  * D5 (#27): owner exit diagnostics from the supervisor's lifecycle events
- * (plan §4.5, brief item 13) and milestone/acceptance reporting through
- * `status`. Ports pi `test/phase3-handover.test.mjs` 9359–10170 and 5534–6386.
+ * (plan §4.5, brief item 13) and milestone/acceptance reporting. Ports pi
+ * `test/phase3-handover.test.mjs` 9359–10170 and 5534–6386.
  *
  * Seam (user-confirmed, waves 2–4): the `tests/omp/harness.ts` fake host,
- * `emitLifecycle` to the direct parent, `fire`, `callTool`, and `instance: 2`
- * as a reloaded module. Preconditions come through `src/core`; reporting is
- * asserted through the `status` action and core reads.
+ * `emitLifecycle` to the direct parent, `fire`, and `instance: 2` as a
+ * reloaded module. Preconditions come through `src/core`; reporting is
+ * asserted through core reads (`projectStatus`, `buildContinuation`,
+ * `continuationStatusText`, the verification ledger), never through other
+ * slices' `status` / `record` actions.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -37,20 +39,22 @@ import {
   type ImplementationState,
   type OwnerLease,
 } from "../../src/core/coordination.ts";
-import type { ImplementationStatus, MilestonesProjection } from "../../src/core/projection.ts";
+import { projectStatus, type ImplementationStatus, type MilestonesProjection } from "../../src/core/projection.ts";
 import {
   appendVerificationRecord,
   captureCandidate,
   persistCandidateSnapshot,
+  VerificationInputError,
   type ReviewKind,
   type ReviewResult,
   type VerificationClassification,
   type VerificationKind,
   type VerificationRecord,
+  type VerificationRecordInput,
   type VerificationResult,
 } from "../../src/core/verification.ts";
-import type { ContinuationView } from "../../src/omp/actions/continuation.ts";
-import { SUBAGENT_LIFECYCLE_CHANNEL, type SubagentLifecycleEvent, type ToolResult } from "../../src/omp/host.ts";
+import { buildContinuation, continuationStatusText, type ContinuationView } from "../../src/omp/actions/continuation.ts";
+import { SUBAGENT_LIFECYCLE_CHANNEL, type SubagentLifecycleEvent } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
 const IMPL = "impl-1";
@@ -138,22 +142,18 @@ async function lifecycle(h: Harness, child: FakeSession, status: "started" | "co
   await setImmediate();
 }
 
-function handover(session: FakeSession, action: string, params: Record<string, unknown> = {}): Promise<ToolResult> {
-  return session.callTool("subagent_handover", { action, implementation: IMPL, ...params });
-}
+type Report = ImplementationStatus & { continuation: ContinuationView };
 
-function text(result: ToolResult): string {
-  return result.content[0]?.text ?? "";
-}
-
-type StatusDetails = ImplementationStatus & { status: "ok"; continuation: ContinuationView };
-
-async function status(session: FakeSession, params: Record<string, unknown> = {}) {
-  const result = await handover(session, "status", params);
-  assert.equal(result.details?.status, "ok", text(result));
-  // Asserted ok above; `details` is the untyped host field status fills with StatusDetails.
-  const details = result.details as unknown as StatusDetails;
-  return { details, text: text(result) };
+/**
+ * The facts the supervisor's `status` would report, read through core: the
+ * status projection, the continuation view (ledger plus milestones), and the
+ * continuation text. `status` itself belongs to another slice and is not
+ * called here (decisions.md, 2026-11-26 triage, item 5).
+ */
+function report(h: Harness, params: { worktree?: string } = {}): { details: Report; text: string } {
+  const state = read(h);
+  const continuation = buildContinuation(state, params.worktree ?? null);
+  return { details: { ...projectStatus(state), continuation }, text: continuationStatusText(continuation) };
 }
 
 function ownerDispatch(state: ImplementationState) {
@@ -166,7 +166,7 @@ function ownerDispatch(state: ImplementationState) {
 // ── Owner exit diagnostics (pi #10, hand 9359–10170) ────────────────────────
 
 describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", () => {
-  for (const exitStatus of ["completed", "failed", "aborted"] as const) {
+  for (const exitStatus of ["failed", "aborted"] as const) {
     test(`records the owner's lifecycle ${exitStatus} as lifecycle-${exitStatus} with no fabricated exit code`, async () => {
       const f = await liveOwner();
       await lifecycle(f.h, f.owner, exitStatus);
@@ -184,6 +184,22 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
     });
   }
 
+  test("never treats lifecycle completed as exit evidence: it ends one run and the owner parks, revivable", async () => {
+    const f = await liveOwner();
+    const before = read(f.h).revision;
+    await lifecycle(f.h, f.owner, "started");
+    await lifecycle(f.h, f.owner, "completed");
+    // A revival by `write agent://` re-emits started and completes again.
+    await lifecycle(f.h, f.owner, "started");
+    await lifecycle(f.h, f.owner, "completed");
+
+    const state = read(f.h);
+    assert.equal(state.owner?.status, "active", "a parked owner is still alive");
+    assert.equal(state.owner?.exitDiagnostics, undefined);
+    assert.equal(state.revision, before, "no registry write");
+    assert.equal(ownerDispatch(state).allowed, true, "the parked owner keeps its authority");
+  });
+
   test("reports the exit, reason and activity tool in status and keeps them across a supervisor reload and replacement", async () => {
     const f = await liveOwner();
     writeOwnerActivity(f.owner, "bash");
@@ -193,23 +209,19 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
 
     const exited = read(f.h);
     assert.equal(exited.owner?.status, "exited");
-    const first = await status(f.supervisor);
+    const first = report(f.h);
     const diagnostics = first.details.owner?.exitDiagnostics;
-    assert.ok(diagnostics, "status projects the recorded exit diagnostics");
+    assert.ok(diagnostics, "the status projection carries the recorded exit diagnostics");
     assert.equal(diagnostics.source, "lifecycle");
     assert.equal(diagnostics.reason, "lifecycle-failed");
     assert.equal(diagnostics.lifecycleState, "active");
-    assert.equal(diagnostics.exitCode, null);
+    assert.equal(diagnostics.exitCode, null, "the exit code is unknown, never fabricated");
     assert.equal(diagnostics.expected, false, "running execution with no prepared handover is unexpected");
     assert.equal(diagnostics.lastTool, "bash", "the owner's telemetry supplies the last tool");
     assert.equal(diagnostics.lastRunId, f.owner.agentId);
     assert.equal(diagnostics.message, null, "the owner's own output is never copied in as exit evidence");
     assert.ok(Number.isFinite(diagnostics.observedAt));
-    assert.match(first.text, /Owner exit: source lifecycle/);
-    assert.match(first.text, /reason lifecycle-failed/);
-    assert.match(first.text, /exit code unknown/);
-    assert.match(first.text, /expected no/);
-    assert.match(first.text, /last tool bash/);
+    assert.deepEqual(first.details.continuation.ownership?.exitDiagnostics, diagnostics, "the continuation view agrees");
 
     // Reporting only: the exited lease authorizes nothing.
     assert.equal(ownerDispatch(exited).allowed, false);
@@ -217,9 +229,9 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
 
     // A reloaded supervisor module reads the same durable diagnostics.
     const reloaded = await f.h.addSession({ id: "main", kind: "main", instance: 2 });
-    const after = await status(reloaded);
+    assert.equal(reloaded.instance, 2);
+    const after = report(f.h);
     assert.deepEqual(after.details.owner?.exitDiagnostics, diagnostics);
-    assert.match(after.text, /Owner exit: source lifecycle/);
 
     // The diagnostics survive the owner moving to bounded history.
     const replacement = beginOwnerReplacement({
@@ -275,22 +287,10 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
     const exited = read(f.h);
     assert.equal(exited.owner?.status, "exited");
     assert.equal(exited.owner?.exitDiagnostics, undefined, "an evidence-free exit records no invented cause");
-    const report = await status(f.supervisor);
-    assert.equal(report.details.owner?.exitDiagnostics, null);
-    for (const field of [
-      "source unknown",
-      "observed unknown",
-      "lifecycle unknown",
-      "exit code unknown",
-      "reason unknown",
-      "expected unknown",
-      "signal unknown",
-      "last tool unknown",
-      "last run unknown",
-      "message unknown",
-    ]) {
-      assert.ok(report.text.includes(field), `status shows "${field}":\n${report.text}`);
-    }
+    const unknown = report(f.h);
+    assert.equal(unknown.details.owner?.status, "exited");
+    assert.equal(unknown.details.owner?.exitDiagnostics, null, "every exit field projects as unknown, not a default cause");
+    assert.equal(unknown.details.continuation.ownership?.exitDiagnostics, null);
     assert.equal(ownerDispatch(exited).allowed, false);
     assert.equal(exited.owner?.generation, 1);
   });
@@ -313,15 +313,14 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
         targetSessionFile: f.owner.sessionFile,
       });
     }
-    await lifecycle(f.h, f.owner, "completed");
+    await lifecycle(f.h, f.owner, "aborted");
 
     const exited = read(f.h);
     assert.equal(exited.owner?.status, "exited");
     assert.equal(exited.owner?.exitDiagnostics?.source, "lifecycle");
-    assert.equal(exited.owner?.exitDiagnostics?.reason, "lifecycle-completed");
+    assert.equal(exited.owner?.exitDiagnostics?.reason, "lifecycle-aborted");
     assert.equal(exited.owner?.exitDiagnostics?.expected, true);
-    const report = await status(f.supervisor);
-    assert.match(report.text, /expected yes/);
+    assert.equal(report(f.h).details.owner?.exitDiagnostics?.expected, true);
     // Explaining the exit never authorizes anything.
     assert.equal(ownerDispatch(exited).allowed, false);
     assert.equal(exited.owner?.generation, 1);
@@ -339,7 +338,7 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
     });
     await lifecycle(stopped.h, stopped.owner, "aborted");
     assert.equal(read(stopped.h).owner?.exitDiagnostics?.expected, null);
-    assert.match((await status(stopped.supervisor)).text, /expected unknown/);
+    assert.equal(report(stopped.h).details.owner?.exitDiagnostics?.expected, null, "the expectation stays unknown");
 
     const prepared = await liveOwner();
     beginHandover({
@@ -368,8 +367,7 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
     tamper((registry) => {
       registry.owner.exitDiagnostics = "not-an-object";
     });
-    const corrupt = await handover(f.supervisor, "status");
-    assert.equal(corrupt.details?.code, "corrupt", text(corrupt));
+    assert.throws(() => readImplementation(f.h.coordinationDir, IMPL), { code: "corrupt" });
 
     // An oversized field is corruption too: bounds are enforced on read.
     tamper((registry) => {
@@ -387,8 +385,7 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
         message: "x".repeat(20_000),
       };
     });
-    const oversized = await handover(f.supervisor, "status");
-    assert.equal(oversized.details?.code, "corrupt", text(oversized));
+    assert.throws(() => readImplementation(f.h.coordinationDir, IMPL), { code: "corrupt" });
   });
 
   test("stamps the observation time from the injected clock instead of the previous durable write", async () => {
@@ -420,14 +417,13 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
     };
     writeFileSync(statePath, JSON.stringify(registry, null, 2), "utf8");
 
-    const historical = await status(f.supervisor);
+    const historical = report(f.h);
     assert.equal(historical.details.owner?.status, "exited");
     assert.equal(historical.details.owner?.exitDiagnostics, null, "no invented cause");
-    assert.match(historical.text, /Owner exit: source unknown/);
-    assert.match(historical.text, /expected unknown/);
+    assert.equal(historical.details.continuation.ownership?.exitDiagnostics, null);
 
     // A later lifecycle observation of the dead lease is not evidence about that exit.
-    await lifecycle(f.h, f.owner, "completed");
+    await lifecycle(f.h, f.owner, "aborted");
     assert.equal(read(f.h).owner?.exitDiagnostics, undefined, "an already-exited owner gains no retroactive diagnostics");
   });
 
@@ -439,7 +435,7 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
     assert.equal(first.lastTool, null, "no telemetry was readable at the first observation");
 
     writeOwnerActivity(f.owner, "edit");
-    await lifecycle(f.h, f.owner, "completed");
+    await lifecycle(f.h, f.owner, "aborted");
     const merged = read(f.h).owner?.exitDiagnostics;
     assert.ok(merged);
     assert.equal(merged.reason, "lifecycle-failed", "a later observer never overwrites the recorded reason");
@@ -454,7 +450,7 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
   test("ignores terminal events of other children, foreign supervisors, and non-supervisor receivers", async () => {
     const f = await liveOwner();
     const sibling = await f.h.addSession({ id: "Side", kind: "sub", parent: f.supervisor, agentName: OWNER_AGENT });
-    await lifecycle(f.h, sibling, "completed");
+    await lifecycle(f.h, sibling, "aborted");
 
     const worker = await f.h.addSession({ id: "Orch.W", kind: "sub", parent: f.owner, agentName: "mp-worker" });
     await lifecycle(f.h, worker, "started");
@@ -472,7 +468,7 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
       parentToolCallId: `call-${f.owner.agentId}`,
       detached: false,
       agentSource: "project",
-      status: "completed",
+      status: "aborted",
       sessionFile: f.owner.sessionFile,
       index: 0,
     };
@@ -498,8 +494,8 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
       supervisorSessionFile: supervisor.sessionFile,
       owner: lease(owner, 1),
     });
-    await lifecycle(h, owner, "completed");
-    assert.equal(read(h).owner?.exitDiagnostics?.reason, "lifecycle-completed");
+    await lifecycle(h, owner, "aborted");
+    assert.equal(read(h).owner?.exitDiagnostics?.reason, "lifecycle-aborted");
   });
 
   test("a retired owner's late terminal event never marks its successor exited", async () => {
@@ -526,7 +522,7 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
     });
     const before = read(f.h).revision;
 
-    await lifecycle(f.h, f.owner, "completed");
+    await lifecycle(f.h, f.owner, "aborted");
     const state = read(f.h);
     assert.equal(state.owner?.generation, 2);
     assert.equal(state.owner?.status, "pending_adoption");
@@ -562,8 +558,7 @@ interface Candidate {
 async function pinCandidate(f: Fixture, existing: string | null = null): Promise<Candidate> {
   const worktree = existing ?? initCandidateWorktree(f.h.root);
   if (!existing) writeFileSync(join(worktree, "src.txt"), "two-dirty\n");
-  const pinned = await status(f.supervisor, { worktree });
-  const identity = pinned.details.continuation.verification.currentCandidate?.identity;
+  const identity = report(f.h, { worktree }).details.continuation.verification.currentCandidate?.identity;
   assert.match(identity ?? "", /^sha256:[0-9a-f]{64}$/);
   return { worktree, identity: identity! };
 }
@@ -671,15 +666,14 @@ async function reconciledOwner(integrated: string[] = ["candidate-integrated-1"]
   return f;
 }
 
-async function milestones(f: Fixture | FakeSession, params: Record<string, unknown> = {}) {
-  const session = "supervisor" in f ? f.supervisor : f;
-  const report = await status(session, params);
-  const view: MilestonesProjection = report.details.continuation.milestones;
-  assert.ok(view, "status details include the derived milestones view");
-  return { milestones: view, verification: report.details.continuation.verification, text: report.text, details: report.details };
+function milestones(f: Fixture, params: { worktree?: string } = {}) {
+  const { details, text } = report(f.h, params);
+  const view: MilestonesProjection = details.continuation.milestones;
+  assert.ok(view, "the continuation view includes the derived milestones");
+  return { milestones: view, verification: details.continuation.verification, text, details };
 }
 
-describe("milestone and acceptance reporting through status (#8)", () => {
+describe("milestone and acceptance reporting through the continuation view (#8)", () => {
   test("derives milestones from evidence and never infers acceptance from green checks and both reviews", async () => {
     const f = await reconciledOwner();
     const candidate = await pinCandidate(f);
@@ -688,7 +682,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     const standards = recordReview(f, candidate, "standards", "pass");
     const spec = recordReview(f, candidate, "spec", "pass");
 
-    const { milestones: m, verification, text: out } = await milestones(f);
+    const { milestones: m, verification, text: out } = milestones(f);
     assert.equal(verification.candidateBinding, "current");
     assert.equal(verification.checks.passing, true);
     assert.equal(verification.acceptance.status, "missing");
@@ -738,7 +732,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     recordReview(f, candidate, "spec", "pass");
     const acceptance = recordAcceptance(f, candidate);
 
-    const first = await milestones(f);
+    const first = milestones(f);
     assert.equal(first.milestones.integrated.established, false, "acceptance never requires integration");
     assert.equal(first.milestones.reviewed.established, true);
     assert.equal(first.milestones.accepted.established, true);
@@ -749,7 +743,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     assert.equal(first.verification.acceptance.established, false, "the milestone, not the ledger projection, decides");
 
     writeFileSync(join(worktree, "src.txt"), "three-after-acceptance\n");
-    const stale = await milestones(f);
+    const stale = milestones(f);
     assert.equal(stale.milestones.candidate.established, true);
     assert.notEqual(stale.milestones.candidate.candidateIdentity, identity);
     assert.equal(stale.milestones.checks.established, false);
@@ -776,7 +770,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     recordReview(f, repaired, "standards", "pass");
     recordReview(f, repaired, "spec", "pass");
     recordAcceptance(f, repaired);
-    const after = await milestones(f);
+    const after = milestones(f);
     assert.equal(after.milestones.accepted.established, true);
     assert.match(after.text, /accepted: established/);
     const history = after.verification.records.filter((record) => record.kind === "acceptance");
@@ -791,7 +785,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     recordCheck(f, candidate);
     recordReview(f, candidate, "standards", "pass");
 
-    const partial = await milestones(f);
+    const partial = milestones(f);
     assert.equal(partial.verification.reviews.standards.passing, true);
     assert.equal(partial.verification.reviews.spec.status, "missing");
     assert.equal(partial.milestones.reviewed.standards.established, true);
@@ -802,7 +796,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     assert.match(partial.text, /spec no/);
 
     recordReview(f, candidate, "spec", "pass");
-    assert.equal((await milestones(f)).milestones.reviewed.established, true);
+    assert.equal((milestones(f)).milestones.reviewed.established, true);
   });
 
   test("reports a passing Spec review without Standards as not reviewed", async () => {
@@ -811,7 +805,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     recordCheck(f, candidate);
     recordReview(f, candidate, "spec", "pass");
 
-    const { milestones: m, text: out } = await milestones(f);
+    const { milestones: m, text: out } = milestones(f);
     assert.equal(m.reviewed.spec.established, true);
     assert.equal(m.reviewed.standards.established, false);
     assert.equal(m.reviewed.established, false, "one review never satisfies the other");
@@ -830,7 +824,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     recordAcceptance(f, candidate);
     const defect = recordReview(f, candidate, "spec", "defect");
 
-    const { milestones: m, text: out } = await milestones(f);
+    const { milestones: m, text: out } = milestones(f);
     assert.equal(m.checks.established, true, "the suite really is green");
     assert.equal(m.outcomes.blocked.reported, true);
     assert.equal(m.outcomes.blocked.records.length, 1);
@@ -860,7 +854,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     recordReview(f, candidate, "spec", "pass");
     recordAcceptance(f, candidate);
 
-    const { milestones: m, verification, text: out } = await milestones(f);
+    const { milestones: m, verification, text: out } = milestones(f);
     assert.equal(verification.checks.status, "applicable");
     assert.equal(verification.checks.passing, null, "a fixture failure is neither a pass nor behavioural red");
     assert.equal(verification.blockingEvidence.length, 0);
@@ -895,7 +889,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     await lifecycle(f.h, workerSession, "completed");
     assert.equal(read(f.h).workers["Orch.done"]?.status, "finished");
 
-    const { milestones: m, verification, text: out, details } = await milestones(f);
+    const { milestones: m, verification, text: out, details } = milestones(f);
     assert.equal(m.authorized.established, true);
     assert.equal(m.integrated.established, true);
     assert.deepEqual(m.integrated.refs, ["docs/README.md-only-change"]);
@@ -910,63 +904,69 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     assert.equal(details.continuation.workers.count, 1);
 
     // An owner exit is reported, never a milestone.
-    await lifecycle(f.h, f.owner, "completed");
-    const afterExit = await milestones(f);
+    await lifecycle(f.h, f.owner, "aborted");
+    const afterExit = milestones(f);
     assert.equal(afterExit.details.owner?.status, "exited");
     assert.equal(afterExit.milestones.reviewed.established, false);
-    assert.equal(afterExit.milestones.accepted.established, false, "owner completion is not acceptance");
+    assert.equal(afterExit.milestones.accepted.established, false, "an owner exit is not acceptance");
   });
 
-  test("validates acceptance records through record: pinned identity, no check/review fields, supervisor-only", async () => {
+  test("validates acceptance records in the core ledger: no check/review fields, always passed, bound to the exact candidate", async () => {
     const f = await reconciledOwner();
     const candidate = await pinCandidate(f);
-    const acceptance = {
+    const capture = captureCandidate({ worktree: candidate.worktree });
+    assert.equal(capture.snapshot.identity, candidate.identity, "the pinned identity is the captured candidate");
+    const snapshot = persistCandidateSnapshot({ capture, coordinationDir: f.h.coordinationDir, implementationId: IMPL });
+    const acceptance: VerificationRecordInput = {
       kind: "acceptance",
-      contract_ref: CONTRACT,
-      contract_revision: "t2",
-      behavioral_claim: "the supervisor accepts this exact candidate",
-      evidence_ref: "reports/acceptance-1.md",
-      candidate_identity: candidate.identity,
-      worktree: candidate.worktree,
+      contract: { ref: CONTRACT, revision: "t2" },
+      candidate: capture.snapshot,
+      snapshot,
+      checkCommand: null,
+      classification: "supervisor-acceptance",
+      result: "passed",
+      behavioralClaim: "the supervisor accepts this exact candidate",
+      evidenceRef: "reports/acceptance-1.md",
+      reviewKind: null,
+      reviewResult: null,
+      totals: null,
     };
-    const { candidate_identity: _pin, ...unpinned } = acceptance;
-    const missingPin = await handover(f.supervisor, "record", unpinned);
-    assert.equal(missingPin.details?.code, "invalid");
-    assert.match(String(missingPin.details?.error), /candidate_identity is required/i);
+    const meta = { now: Date.now, sessionId: f.supervisor.sessionId };
     for (const extra of [
-      { review_kind: "spec", review_result: "pass" },
-      { check_command: "npm test" },
+      { reviewKind: "spec", reviewResult: "pass" },
+      { checkCommand: "npm test" },
       { classification: "behavioral-pass" },
       { result: "failed" },
-      { result: "passed" },
-    ]) {
-      const rejected = await handover(f.supervisor, "record", { ...acceptance, ...extra });
-      assert.equal(rejected.details?.code, "invalid", JSON.stringify(extra));
+    ] as const) {
+      assert.throws(
+        () => appendVerificationRecord(null, { ...acceptance, ...extra }, meta),
+        VerificationInputError,
+        JSON.stringify(extra),
+      );
     }
+    assert.throws(
+      () => appendVerificationRecord(null, { ...acceptance, kind: "check", checkCommand: "npm test" }, meta),
+      VerificationInputError,
+      "supervisor-acceptance is only valid for kind=acceptance",
+    );
     assert.equal(read(f.h).verification?.records.length ?? 0, 0, "rejected acceptance records write nothing");
 
+    // A post-pin edit is a different candidate: the pinned identity no longer matches.
     writeFileSync(join(candidate.worktree, "post-pin.txt"), "edit after pin\n");
-    const mismatched = await handover(f.supervisor, "record", acceptance);
-    assert.equal(mismatched.details?.code, "conflict");
-    assert.match(String(mismatched.details?.error), /changed since it was pinned/i);
-    assert.equal(read(f.h).verification?.records.length ?? 0, 0);
+    assert.notEqual(captureCandidate({ worktree: candidate.worktree }).snapshot.identity, candidate.identity);
     rmSync(join(candidate.worktree, "post-pin.txt"));
 
-    const ownerAttempt = await handover(f.owner, "record", acceptance);
-    assert.equal(ownerAttempt.details?.code, "forbidden", "acceptance is supervisor-only");
-
-    const accepted = await handover(f.supervisor, "record", acceptance);
-    assert.equal(accepted.details?.status, "recorded", text(accepted));
-    // Asserted recorded above; `record` is the details field A3's action fills.
-    const { record } = accepted.details as unknown as { record: VerificationRecord };
+    const record = recordAcceptance(f, candidate);
     assert.equal(record.kind, "acceptance");
     assert.equal(record.classification, "supervisor-acceptance");
     assert.equal(record.result, "passed");
     assert.equal(record.reviewKind, null);
     assert.equal(record.checkCommand, null);
     assert.equal(record.candidate.identity, candidate.identity);
-    assert.match(text(accepted), /records the supervisor's acceptance claim/);
-    assert.doesNotMatch(text(accepted), /does not establish acceptance/);
+    assert.equal(record.recordedBySessionId, f.supervisor.sessionId);
+    const { verification } = milestones(f);
+    assert.equal(verification.acceptance.status, "applicable");
+    assert.equal(verification.acceptance.established, false, "the ledger records the claim; it never establishes acceptance");
   });
 
   test("round-trips an acceptance record through a reloaded supervisor module", async () => {
@@ -982,7 +982,8 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     assert.equal(persisted.verification?.records.length, 4);
 
     const reloaded = await f.h.addSession({ id: "main", kind: "main", instance: 2 });
-    const { milestones: m, verification } = await milestones(reloaded);
+    assert.equal(reloaded.instance, 2, "a reloaded supervisor module reads the same durable ledger");
+    const { milestones: m, verification } = milestones(f);
     assert.equal(verification.acceptance.status, "applicable");
     assert.equal(verification.acceptance.latestApplicableId, acceptance.id);
     assert.equal(verification.checks.latestApplicableId, check.id);
@@ -995,7 +996,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     const candidate = await pinCandidate(f);
     const acceptance = recordAcceptance(f, candidate);
 
-    const { milestones: m, verification, text: out } = await milestones(f);
+    const { milestones: m, verification, text: out } = milestones(f);
     assert.equal(verification.acceptance.status, "applicable");
     assert.equal(verification.acceptance.latestApplicableId, acceptance.id);
     assert.equal(m.candidate.established, true);
@@ -1026,14 +1027,14 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     const blobs = readdirSync(blobDir);
     assert.ok(blobs.length > 0);
     rmSync(join(blobDir, blobs[0]));
-    const broken = await milestones(f);
+    const broken = milestones(f);
     assert.equal(broken.verification.checks.status, "unverified");
     assert.equal(broken.milestones.outcomes.superseded.reported, false);
     assert.equal(broken.milestones.accepted.established, false);
 
     const worktreeB = initCandidateWorktree(f.h.root, "second-worktree");
     writeFileSync(join(worktreeB, "src.txt"), "worktree-b-content\n");
-    const { milestones: m, verification, text: out } = await milestones(f, { worktree: worktreeB });
+    const { milestones: m, verification, text: out } = milestones(f, { worktree: worktreeB });
     assert.notEqual(verification.currentCandidate?.identity, candidateA.identity);
     assert.equal(m.candidate.established, true);
     assert.equal(m.checks.established, false);
@@ -1066,7 +1067,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
 
     const settled = await reconciledOwner();
     assert.equal(stopRequest(settled, "no workers left").execution.state, "stopped");
-    const done = await milestones(settled);
+    const done = milestones(settled);
     assert.equal(done.milestones.outcomes.stopped.executionState, "stopped");
     assert.equal(done.milestones.outcomes.stopped.reported, true);
     assert.equal(done.milestones.inProgress.established, false);
@@ -1104,7 +1105,7 @@ describe("milestone and acceptance reporting through status (#8)", () => {
       },
     });
     assert.equal(stopRequest(live, "live worker still running").execution.state, "stop_requested");
-    const requested = await milestones(live);
+    const requested = milestones(live);
     assert.equal(requested.milestones.outcomes.stopped.executionState, "stop_requested");
     assert.equal(requested.milestones.outcomes.stopped.reported, false, "a requested stop is not a completed stop");
     assert.match(requested.text, /stopped: no — execution stop_requested/);

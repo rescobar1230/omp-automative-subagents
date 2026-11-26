@@ -1,4 +1,6 @@
 import {
+  claimEventsForDelivery,
+  finalizeEventDelivery,
   ensureEvent,
   finishWorker,
   registerWorker,
@@ -21,10 +23,14 @@ export const recordWorkerLifecycle: LifecycleHandler = (event, ctx, runtime) => 
     const coordinationDir = runtime.coordinationDir;
     const implementationId = found.state.implementationId;
     const generation = found.state.owner.generation;
-    const runId = event.parentToolCallId;
+    const known = found.state.workers[event.id];
+    // A revived run (after `write agent://`) may carry no parent tool call;
+    // it then continues the worker's recorded run (lifecycle probe, run B).
+    // An unknown child without a call id has no run to record.
+    const runId = event.parentToolCallId ?? known?.runId;
+    if (!runId) return;
     // The worker's own name is the last segment of its dotted omp id (S2).
     const name = event.id.slice(event.id.lastIndexOf(".") + 1);
-    const known = found.state.workers[event.id];
     if (event.status === "started") {
       if (known) {
         // A new run of a known worker: update the run in place. Unlike
@@ -106,7 +112,38 @@ export const recordWorkerLifecycle: LifecycleHandler = (event, ctx, runtime) => 
       expectedRunId: runId,
       resultEventId: result.id,
     });
+    markResultsDelivered(coordinationDir, implementationId, generation);
   } catch (error) {
     console.error(`[omp-automative-subagents] worker lifecycle ${event.status} for ${event.id} not recorded: ${String(error)}`);
   }
 };
+
+/**
+ * omp delivers a worker's result to its parent itself (task result or async
+ * completion notice), so the adapter never re-injects it with `sendMessage`
+ * (decisions.md, 2026-11-26 triage, item 2). Each pending result is claimed
+ * and finalized as delivered right after it is recorded, so `status` stops
+ * counting it as pending and core pruning applies. Core claims nothing while
+ * delivery is fenced (stop, handover, inactive owner); those results stay
+ * pending until a later claim. omp creates no other event kinds; one found in
+ * a claim is released back to pending, since native delivery never carried it.
+ */
+function markResultsDelivered(coordinationDir: string, implementationId: string, generation: number): void {
+  for (;;) {
+    const claimed = claimEventsForDelivery({ coordinationDir, implementationId, generation, limit: 32 });
+    let delivered = 0;
+    for (const { event, token } of claimed) {
+      const isResult = event.kind === "result";
+      finalizeEventDelivery({
+        coordinationDir,
+        implementationId,
+        eventId: event.id,
+        token,
+        delivered: isResult,
+        ...(isResult ? {} : { error: `omp delivers no ${event.kind} events natively` }),
+      });
+      if (isResult) delivered += 1;
+    }
+    if (delivered === 0) return;
+  }
+}
