@@ -102,7 +102,8 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
           `Automatic managed handover: your estimated current context reached ${tokens} tokens ` +
           `(threshold ${threshold}). Stop dispatching, resuming, integrating, or mutating implementation work. ` +
           `Write a concise durable checkpoint (stage, decisions, evidence paths, remaining work, live workers) ` +
-          `to ${handover.checkpointPath}, then acknowledge readiness by calling:\n` +
+          `as the checkpoint argument of subagent_ready; the tool persists it at ${handover.checkpointPath} ` +
+          `(file writes are fenced now). Acknowledge readiness by calling:\n` +
           `subagent_ready({ handover_id: "${handover.id}", generation: ${handover.fromGeneration}, checkpoint: "…", summary: "…", pending_work: "…" })\n\n` +
           `After acknowledging, end your turn and wait. Do not poll. The supervisor commits a fresh-context ` +
           `generation ${handover.toGeneration} only after your acknowledgement, observed quiescence, and zero running workers.`,

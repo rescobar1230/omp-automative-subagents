@@ -45,8 +45,23 @@ The full lifecycle ran end to end against real omp, establish → dispatch → s
 | 2, 10 | Owner's read-only `git` through `bash` refused before reconcile | By design (invariant 5): `bash` is not a read-only tool. Documented in `HANDOVER.md` §1. |
 | 4, 7 | The supervisor's final status turn hit a claude-code 429 after the worker had finished | Final accounting read directly from the registry: execution `stopped`, the worker relay `delivered`, worker `terminal` via `result_event`, manifest `current`. |
 
+## Automatic 127,000-token handover (supplementary run, 2026-11-26)
+
+A fresh supervisor session ran in a disposable project. The extension was loaded through the installed `extensions:` entry in `~/.omp/agent/config.yml` (no `-e`), together with a context-usage probe. The owner was a real `mp-orchestrator`. It loaded fixed ballast files (about 22.7k tokens each) until the trigger fired.
+
+| Time (UTC) | Event |
+| --- | --- |
+| 19:54:38–50 | owner `turn_end` readings: 43,053 → 65,856 → 88,631 → 111,322 → **134,116** tokens |
+| 19:54:50 | at the first reading ≥ 127,000, the owner's `turn_end` hook prepared the handover with the durable context intent and steered the owner (`HANDOVER PREPARE`) |
+| 19:55:15 | owner `subagent_ready`: checkpoint acknowledged; the owner stopped loading ballast (fenced at the sixth file) |
+| 19:55:23 | owner turn ended; lifecycle `completed` (not exit evidence) |
+| ≤ 19:55:55 | supervisor poller committed **without any `commit` call**, after the ack, settled telemetry and zero workers, and delivered the "committed" notice carrying the launch `task` call |
+| 19:55:55–56:03 | supervisor issued that `task` call; the fresh owner adopted with `subagent_adopt` (generation 2, starting at 14,048 tokens) and reconciled |
+| later | the retired generation-1 owner's `bash` was refused: "This orchestrator generation (1) is no longer the owner …" |
+
+Drift: one wording issue. The automatic checkpoint request said "write … to `<path>`", so the owner first tried a file write, which the prepare fence correctly blocked, before passing the checkpoint through `subagent_ready`. The request now says the checkpoint is the `subagent_ready` argument, matching manual `prepare`.
+
 ## Not covered live
 
-- The automatic 127,000-token handover: real contexts in this rehearsal stayed far below the threshold. Covered by `tests/omp/managed-trigger.test.ts` and combined scenario 3.
 - Lifecycle `failed`, never observed.
 - `recover` modes other than the commit-path checks.
