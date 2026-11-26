@@ -12,6 +12,7 @@ import { gateWorkerSpawn } from "./dispatch.ts";
 import { fence } from "./fence.ts";
 import { gateFreshOwnerLaunch } from "./launch.ts";
 import { recordWorkerLifecycle } from "./lifecycle.ts";
+import { managedCommitSessionStart, managedTriggerTurnEnd } from "./managed-trigger.ts";
 import { recordRelayResult } from "./relay-result.ts";
 import { startRuntimeErrorNotices } from "./runtime-error.ts";
 
@@ -28,9 +29,9 @@ export type HookTable = { [K in ExtensionEventName]: HookHandler<K>[] };
  * wins and later handlers are skipped. Slices append one entry each.
  */
 export const hooks: HookTable = {
-  session_start: [completeEstablishment, contextSessionStart, startRuntimeErrorNotices],
+  session_start: [completeEstablishment, contextSessionStart, startRuntimeErrorNotices, managedCommitSessionStart],
   session_shutdown: [contextSessionShutdown],
-  turn_end: [contextTurnEnd],
+  turn_end: [contextTurnEnd, managedTriggerTurnEnd],
   agent_end: [contextAgentEnd],
   tool_call: [fence],
   tool_result: [recordRelayResult],
