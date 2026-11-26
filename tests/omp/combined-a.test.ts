@@ -608,3 +608,79 @@ describe("combined scenario 4: contradictory mandate, stop, restart", () => {
     assert.equal(await w.owner.fire("before_subagent_spawn", { agent: "mp-worker" }), undefined, "the reconciled owner may dispatch");
   });
 });
+
+/** pi `initCandidateWorktree` plus `dirty`: a one-commit git worktree with an uncommitted edit. */
+function dirtyCandidateWorktree(root: string) {
+  const worktree = join(root, "candidate-worktree");
+  mkdirSync(worktree, { recursive: true });
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
+  const git = (...args: string[]) => spawnSync("git", ["-C", worktree, ...args], { encoding: "utf8", env });
+  assert.equal(git("init", "-q", "-b", "main").status, 0);
+  assert.equal(git("config", "user.email", "test@example.com").status, 0);
+  assert.equal(git("config", "user.name", "Test").status, 0);
+  writeFileSync(join(worktree, "src.txt"), "one\n");
+  assert.equal(git("add", ".").status, 0);
+  assert.equal(git("commit", "-q", "-m", "candidate").status, 0);
+  writeFileSync(join(worktree, "src.txt"), "two-dirty\n");
+  return { worktree, head: () => git("rev-parse", "HEAD").stdout.trim() };
+}
+
+describe("combined scenario 5: post-review edit, stop, reload", () => {
+  it("reads post-review evidence as stale after a stop and reload without claiming acceptance", async () => {
+    const w = await managed();
+    const { worktree, head } = dirtyCandidateWorktree(w.h.root);
+    const headBefore = head();
+
+    const pinned = await statusOf(w.supervisor, { worktree });
+    const identity: string = details(pinned).continuation.verification.currentCandidate.identity;
+    assert.match(identity, /^sha256:[0-9a-f]{64}$/);
+
+    const recorded = await handover(w.supervisor, "record", {
+      kind: "check",
+      contract_ref: "rescobar1230/pi-automative-subagents#11",
+      contract_revision: "20bb2d4",
+      check_command: "node --test test/phase3-combined.test.mjs",
+      classification: "behavioral-pass",
+      result: "passed",
+      behavioral_claim: "combined scenarios stay bound to the exact candidate",
+      evidence_ref: "docs/verification/issue-11.md",
+      totals: { tests: 11, passed: 11, failed: 0 },
+      candidate_identity: identity,
+      worktree,
+    });
+    assert.ok(!recorded.isError, text(recorded));
+    assert.equal(details(recorded).record.candidate.exact, true);
+    assert.equal(details(recorded).verification.acceptance.established, false);
+    assert.equal(head(), headBefore, "recording evidence never manufactures a commit");
+
+    // The review's own repair: a post-review edit makes the record history.
+    writeFileSync(join(worktree, "post-review-fix.txt"), "repair\n");
+
+    // Stop with the stale-but-recorded evidence present: the stop must not claim acceptance either.
+    const stopped = await handover(w.supervisor, "stop", { reason: "stop after the review-stage repair" });
+    assert.ok(!stopped.isError, text(stopped));
+    assert.equal(details(stopped).execution.state, "stopped");
+    assert.doesNotMatch(text(stopped), /acceptance established/i);
+    const sentBefore = sentCount(w);
+
+    // Reload: the ledger still reads stale, the record stays inspectable, and nothing establishes acceptance.
+    await reloadSupervisor(w);
+    w.supervisor.tick();
+    const status = await statusOf(w.supervisor);
+    const view = details(status).continuation.verification;
+    assert.equal(details(status).execution.state, "stopped", "the reload keeps the durable stop");
+    assert.equal(view.records.length, 1, "the earlier record remains inspectable");
+    assert.equal(view.records[0].candidate.identity, identity);
+    assert.equal(view.records[0].status, "stale");
+    assert.equal(view.checks.status, "stale");
+    assert.equal(view.checks.passing, null, "a stale check never reads as passing");
+    assert.equal(view.acceptance.established, false, "no acceptance is inferred from stale evidence");
+    assert.notEqual(view.currentCandidate.identity, identity, "the post-review edit is a different candidate");
+    assert.equal(details(status).continuation.milestones.accepted.established, false);
+    assert.match(text(status), /Checks stale/);
+    assert.match(text(status), /acceptance not established/);
+    assert.doesNotMatch(text(status), /acceptance established/i);
+    assert.equal(sentCount(w), sentBefore, "the reload sends nothing");
+    assert.equal(launchBytes(w), null, "the reload launches nothing");
+  });
+});
