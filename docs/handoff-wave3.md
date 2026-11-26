@@ -97,6 +97,8 @@ Two later user instructions, also in `decisions.md`:
 - `src/omp/schema.ts`: every tool's JSON schema, ported from pi without `coordination_dir`. `tests/omp/schema.test.ts` pins that each tool declares every parameter its handlers read. A new parameter must be added in both places.
 - `src/omp/host.ts`: the host contract. Events are `session_start`, `session_shutdown`, `turn_end`, `agent_end`, `tool_call`, `tool_result` and `before_subagent_spawn`, plus `task:subagent:lifecycle` on `pi.events`.
 
+> **Superseded in wave 3.** RA and RC changed the hook tables, the registry scan, polling and owner-exit evidence described below. The live table is `src/omp/hooks/index.ts`; the decisions are in `omp-port-wave1/decisions.md` (2026-11-26 entries).
+
 **Hook order matters** (`src/omp/hooks/index.ts`):
 - `session_start`: `completeEstablishment`, `contextSessionStart`, `startRuntimeErrorNotices`, `managedCommitSessionStart`.
 - `before_subagent_spawn`: `gateFreshOwnerLaunch` first, so a blocked relaunch never marks an establishment; then `markEstablishmentSpawn`, then `gateWorkerSpawn`.
@@ -132,6 +134,8 @@ Two later user instructions, also in `decisions.md`:
 - the D1 relay-claim map: a claimed relay stays `sending` and shows as unresolved, never replayed;
 - D3's per-handover auto-commit attempt guard: a restart may re-attempt, but core and `ownerQuiescence` re-check;
 - runtime-error notice dedup: one repeat notice after a reload.
+
+> **Resolved in wave 3 (RC):** one `listImplementationIds` / `supervisedImplementations` in `registry.ts`, and one supervisor poller (`hooks/supervisor-poll.ts`, 3 s). The stop message's delivery is now recorded from the supervisor's own `write` (`hooks/relay-result.ts`).
 
 **Crash window:** between `commitHandover` and the `launch.json` write. It leaves a committed handover with no token; recovery is `recover abandon`.
 

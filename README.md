@@ -1,16 +1,84 @@
 # omp-automative-subagents
 
-omp port of the orchestration extension from [`rescobar1230/pi-automative-subagents`](https://github.com/rescobar1230/pi-automative-subagents) (`pi-extension/subagents`).
+omp port of the managed-orchestration extension from [`rescobar1230/pi-automative-subagents`](https://github.com/rescobar1230/pi-automative-subagents) (`pi-extension/subagents`). It gives an omp main session (the **supervisor**) durable control over one long-running orchestrator subagent (the **owner**) and that owner's workers:
 
-No port code has landed yet. The port plan is in [`docs/port-plan.md`](docs/port-plan.md). Work is split into parallel slices, one GitHub issue each (#11–#32, by wave, in plan §6.5). Project agent overrides in `.omp/agents/` run the port's `mp-*` subagents on `claude-code/claude-opus-5-5` with medium thinking.
+- a mandate the owner must reconcile before it may dispatch;
+- a durable stop that fences the owner's tools and accounts for every worker;
+- an explicit restart against a renewed mandate;
+- a handover from a tired owner to a fresh one (prepare → ready → commit → adopt), which also fires automatically when the owner's context reaches 127,000 tokens;
+- candidate-bound check, review and acceptance evidence;
+- context-pressure warnings from each subagent to its direct parent.
+
+State lives in a file registry under `~/.omp/agent/coordination/implementations/<id>/`, so it survives reloads and restarts. The design and every difference from pi are in [`docs/port-plan.md`](docs/port-plan.md). The live rehearsal against real omp is recorded in [`docs/verification/`](docs/verification/).
+
+## Install
+
+Add the repository directory to `extensions:` in `~/.omp/agent/config.yml`, then restart omp. Extensions load at startup.
+
+```yaml
+extensions:
+  - /home/rigo/projects/omp-automative-subagents
+```
+
+For a single run, use `omp -e /home/rigo/projects/omp-automative-subagents` instead.
+
+Set a compaction trigger for the owner agent above the 127,000-token handover threshold. Otherwise omp compacts the owner before the managed handover can fire:
+
+```yaml
+task:
+  agentCompactionThresholdOverrides:
+    mp-orchestrator: 160000
+```
+
+## Tools
+
+omp shows extension tools to the model as `xd://` devices: call one by writing its JSON arguments to `xd://<tool>`.
+
+| Tool | Caller | Purpose |
+| --- | --- | --- |
+| `subagent_handover` | supervisor (owner: `status` and `reconcile` only) | `action` is one of `establish`, `status`, `mandate`, `reconcile`, `record`, `stop`, `restart`, `prepare`, `commit`, `cancel` or `recover`. Every action takes `implementation`. |
+| `subagent_ready` | current owner, during a prepared handover | writes the generation-tied checkpoint and acknowledges readiness |
+| `subagent_adopt` | fresh owner, first call | claims the single-use launch token from its task text and adopts the handover |
+
+omp has no API to spawn or message an agent from an extension. Wherever pi sent something itself, these actions return the exact `task` call or `write agent://<id>` message for the supervisor to issue. The extension observes those calls and records their outcome.
+
+## Lifecycle
+
+```mermaid
+sequenceDiagram
+  participant S as Supervisor (main)
+  participant O as Owner gen 1
+  participant N as Owner gen 2
+  S->>S: establish → returns task call
+  S->>O: task (mp-orchestrator)
+  S->>S: mandate
+  O->>O: status, reconcile, dispatch workers
+  S->>S: stop → returns message
+  S->>O: write agent:// (stop); fence blocks O
+  S->>S: mandate rev 2, restart
+  S->>S: prepare → returns message
+  S->>O: write agent:// (checkpoint)
+  O->>S: subagent_ready
+  S->>S: commit → returns task call with token
+  S->>N: task (mp-orchestrator)
+  N->>N: subagent_adopt, status, reconcile
+  S->>S: record check / acceptance
+```
+
+Rules that differ from pi, because omp behaves differently:
+
+- **Owner exit** is recorded only from a lifecycle `failed` or `aborted` event. `completed` ends one run; the agent parks and revives on `write agent://`.
+- **Commit** needs zero running workers. Live workers are not carried across a handover.
+- **Worker results** are delivered by omp itself; the extension marks them delivered in the registry.
+- **Retried launches** are never resent: `recover retry-commit` and `retry-adoption` are refused.
 
 ## Development
 
-Requires Node 22. Tests load TypeScript through the project-local `tsx` loader, so Node builds without built-in type stripping work too.
+Requires Node 22. Tests load TypeScript through the project-local `tsx` loader.
 
 ```sh
 npm ci
 npm run check   # tsc typecheck + node --test
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same typecheck and tests on every push to `main` and every pull request.
+Tests drive the extension through a fake omp host (`tests/omp/harness.ts`) and core `node:test` suites (`tests/core/`). CI (`.github/workflows/ci.yml`) runs the same check on every push to `main` and every pull request.
