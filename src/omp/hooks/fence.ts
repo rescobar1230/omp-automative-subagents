@@ -11,6 +11,7 @@ import {
 import type { BlockResult, ExtensionContext, ToolCallEvent } from "../host.ts";
 import { findCallerImplementation } from "../registry.ts";
 import type { HookHandler } from "./index.ts";
+import { noteRelayClaim } from "./relay-result.ts";
 
 /** omp read-only tools, mapped onto the core's pi name `read` (invariant 5). */
 const OMP_READ_ONLY_TOOLS: Record<string, true> = { read: true, grep: true, glob: true, wait: true };
@@ -101,6 +102,7 @@ function stopRelay(
   call: EffectiveCall,
   state: ImplementationState,
   coordinationDir: string,
+  toolCallId: string,
 ): BlockResult | "allow" | undefined {
   const path = call.toolName === "write" ? call.input?.path : undefined;
   if (typeof path !== "string") return undefined;
@@ -142,7 +144,11 @@ function stopRelay(
       expectedSessionFile: worker.sessionFile,
       expectedRuntimeId: targetId,
     });
-    if (claim.claimed) return "allow";
+    if (claim.claimed) {
+      // The `tool_result` of this same call records delivered/failed (relay-result.ts).
+      noteRelayClaim(toolCallId, { implementationId: state.implementationId, workerId: worker.workerId, runId: worker.runId });
+      return "allow";
+    }
     return refused(`${claim.reason}.`);
   } catch (error) {
     return refused(error instanceof Error ? error.message : String(error));
@@ -200,7 +206,7 @@ export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
   const exact = holdsExactLease(ctx, lease);
   if (exact && isExactOwnerStatusOrReconcile(call, state, lease)) return;
   if (exact && found.caller === "current-owner" && isExecutionFenced(state)) {
-    const relay = stopRelay(call, state, runtime.coordinationDir);
+    const relay = stopRelay(call, state, runtime.coordinationDir, event.toolCallId);
     if (relay === "allow") return;
     if (relay) return relay;
   }

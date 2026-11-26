@@ -340,6 +340,25 @@ describe("stop relay to running workers (hand 4269 relay, 4373, 4559, 4611)", ()
     assert.equal(current(h).execution.state, "stopped");
   });
 
+  test("a relay write that ran is recorded as delivered, and a failed one as failed (fence → tool_result)", async () => {
+    const second = register(h, await h.addSession({ id: "Orch.Second", kind: "sub", parent: owner }));
+    stop(h, main);
+    // The fence claims the send at tool_call; the outcome arrives at tool_result for the same toolCallId.
+    for (const [target, isError, expected] of [
+      [live, false, "delivered"],
+      [second, true, "failed"],
+    ] as const) {
+      const event: ToolCallEvent = { toolName: "write", toolCallId: `relay-${target.workerId}`, input: { path: `agent://${target.workerId}`, content: "STOP" } };
+      assert.equal(await owner.fire("tool_call", event), undefined);
+      await owner.fire("tool_result", {
+        ...event,
+        content: isError ? [{ type: "text", text: "agent not reachable" }] : [],
+        isError,
+      });
+      assert.equal(disposition(h, target.workerId, target.runId)?.delivery?.state, expected);
+    }
+  });
+
   test("4269: a relay to an agent that is not a worker of this implementation is blocked", async () => {
     stop(h, main);
     const result = await call(owner, "write", { path: "agent://Elsewhere", content: "STOP" });
