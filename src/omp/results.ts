@@ -5,6 +5,9 @@
  */
 import type { BlockResult, ToolResult } from "./host.ts";
 
+/** Supervisor notices use pi's `subagent_handover` message type. */
+export const SUBAGENT_HANDOVER_NOTICE = "subagent_handover";
+
 export function errorResult(text: string): ToolResult {
   return { content: [{ type: "text", text }], isError: true };
 }

@@ -3,7 +3,7 @@
  * (`status`, `mandate`, `reconcile`, `record`, and the wave 2 actions).
  * Ported from pi `index.ts` 5097–5391 at 747e11b.
  */
-import { CoordinationError, type ImplementationState } from "../../core/coordination.ts";
+import { CoordinationError, type ImplementationState, type OwnerLease } from "../../core/coordination.ts";
 import {
   projectContinuation,
   projectMilestones,
@@ -37,7 +37,8 @@ export function coordinationErrorResult(error: unknown): ToolResult {
   };
 }
 
-const LAUNCH_STATE_TEXT: Record<string, string> = {
+/** Text for each unresolved launch state; `sent` (adopted) has none. */
+const LAUNCH_STATE_TEXT: Partial<Record<OwnerLease["launchState"], string>> = {
   pending: "pending (committed, not yet spawned; issue the commit's task call once)",
   sending: "sending (crossed the spawn boundary, not yet adopted; outcome unknown, never resent)",
   uncertain: "uncertain (not yet adopted; outcome unknown, never resent)",

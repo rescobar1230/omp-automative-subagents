@@ -15,7 +15,7 @@ import type {
 } from "./host.ts";
 import { SUBAGENT_LIFECYCLE_CHANNEL } from "./host.ts";
 import { hooks, lifecycle, type HookHandler } from "./hooks/index.ts";
-import { errorResult } from "./results.ts";
+import { errorMessage, errorResult } from "./results.ts";
 import { SUBAGENT_ADOPT_PARAMETERS, SUBAGENT_HANDOVER_PARAMETERS, SUBAGENT_READY_PARAMETERS } from "./schema.ts";
 
 /** This session's identity; `sessionFile` is null for unpersisted sessions. */
@@ -77,7 +77,7 @@ function register(pi: ExtensionAPI, coordinationDir: string): void {
     void (async () => {
       for (const handler of lifecycle) await handler(data as SubagentLifecycleEvent, ctx, current);
     })().catch((error: unknown) => {
-      console.error(`[omp-automative-subagents] lifecycle handler failed: ${String(error)}`);
+      console.error(`[omp-automative-subagents] lifecycle handler failed: ${errorMessage(error)}`);
     });
   });
 
