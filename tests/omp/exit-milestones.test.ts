@@ -50,7 +50,7 @@ import {
   type VerificationResult,
 } from "../../src/core/verification.ts";
 import type { ContinuationView } from "../../src/omp/actions/continuation.ts";
-import type { ToolResult } from "../../src/omp/host.ts";
+import { SUBAGENT_LIFECYCLE_CHANNEL, type SubagentLifecycleEvent, type ToolResult } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
 const IMPL = "impl-1";
@@ -464,6 +464,21 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
     const foreign = await f.h.addSession({ id: "main-foreign", kind: "main" });
     const foreignChild = await f.h.addSession({ id: "Orch", kind: "sub", parent: foreign, agentName: OWNER_AGENT });
     await lifecycle(f.h, foreignChild, "aborted");
+    // Even the owner's exact event, delivered to a foreign main session or to
+    // a sub session, is not this supervisor's evidence.
+    const ownerEvent: SubagentLifecycleEvent = {
+      id: f.owner.agentId,
+      agent: OWNER_AGENT,
+      parentToolCallId: `call-${f.owner.agentId}`,
+      detached: false,
+      agentSource: "project",
+      status: "completed",
+      sessionFile: f.owner.sessionFile,
+      index: 0,
+    };
+    foreign.emit(SUBAGENT_LIFECYCLE_CHANNEL, ownerEvent);
+    sibling.emit(SUBAGENT_LIFECYCLE_CHANNEL, ownerEvent);
+    await setImmediate();
 
     const state = read(f.h);
     assert.equal(state.owner?.status, "active");
