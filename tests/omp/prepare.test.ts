@@ -23,6 +23,7 @@ import {
   clearRuntimeError,
   commitHandover,
   coordinationPaths,
+  CoordinationError,
   ensureEvent,
   establishImplementation,
   markOwnerExited,
@@ -117,6 +118,14 @@ function text(result: ToolResult): string {
 
 function details(result: ToolResult): Record<string, any> {
   return (result.details ?? {}) as Record<string, any>;
+}
+
+/** Asserts a core registry read fails closed with `code` (the status action's read path). */
+function assertReadRefused(h: Harness, code: string): void {
+  assert.throws(
+    () => readImplementation(h.coordinationDir, IMPL),
+    (error: unknown) => error instanceof CoordinationError && error.code === code,
+  );
 }
 
 interface Instruction {
@@ -832,7 +841,7 @@ describe("persistence recovery", () => {
 
     // A stale lock (dead pid, old timestamp) fails closed; an explicit clear works.
     writeFileSync(paths.lockPath, JSON.stringify({ token: "dead", pid: 999999, at: Date.now() - 3_600_000 }), "utf8");
-    assert.equal(details(await handover(main, "status")).code, "stale-lock");
+    assertReadRefused(h, "stale-lock");
     const lockBytes = readFileSync(paths.lockPath, "utf8");
     const foreignClear = await handover(foreign, "recover", { mode: "clear-stale-lock", confirm: true });
     assert.equal(details(foreignClear).code, "forbidden");
@@ -841,14 +850,14 @@ describe("persistence recovery", () => {
     assert.equal(details(await handover(main, "recover", { mode: "clear-stale-lock" })).code, "forbidden");
     const cleared = await handover(main, "recover", { mode: "clear-stale-lock", confirm: true });
     assert.equal(details(cleared).status, "lock-cleared", text(cleared));
-    assert.equal(details(await handover(main, "status")).status, "ok");
+    assert.equal(registry(h).owner?.generation, 1, "the registry reads again once the lock is cleared");
 
     // Corrupt state fails closed; a foreign restore touches nothing.
     assert.ok(existsSync(paths.backupPath), "mutations keep a durable backup");
     writeFileSync(paths.statePath, "{ definitely not json", "utf8");
     const corruptBytes = readFileSync(paths.statePath, "utf8");
     const backupBytes = readFileSync(paths.backupPath, "utf8");
-    assert.equal(details(await handover(main, "status")).code, "corrupt");
+    assertReadRefused(h, "corrupt");
     const foreignRestore = await handover(foreign, "recover", { mode: "restore-backup", confirm: true });
     assert.equal(details(foreignRestore).code, "forbidden");
     assert.equal(readFileSync(paths.statePath, "utf8"), corruptBytes);
@@ -885,8 +894,7 @@ describe("persistence recovery", () => {
     const malformed = JSON.parse(validBytes);
     malformed.owner.loadout = {};
     writeFileSync(statePath(h), JSON.stringify(malformed), "utf8");
-    const status = await handover(main, "status");
-    assert.equal(details(status).code, "corrupt");
+    assertReadRefused(h, "corrupt");
     assert.equal(readFileSync(statePath(h), "utf8"), JSON.stringify(malformed), "a corrupt read must not mutate");
     const restored = await handover(main, "recover", { mode: "restore-backup", confirm: true });
     assert.equal(details(restored).status, "restored", text(restored));
