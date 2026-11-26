@@ -585,24 +585,18 @@ describe("combined scenario 12: uncertain fresh-owner launch, stop, reload", () 
     assert.equal(f.owner.sent.length, 0);
   });
 
-  it(
-    "recovery names the unresolved launch state",
-    {
-      todo:
-        "finding F2: recover/status text never renders owner.launchState, so a crossed (sending) launch is not " +
-        "reported as unresolved; pi asserted /uncertain/ on the recover report (src/omp/actions/recover.ts, status.ts)",
-    },
-    async () => {
-      const f = await managedOwner();
-      const prepared = await prepareHandover(f);
-      await acknowledgeReady(f.owner, prepared);
-      writeSettledActivity(f.owner);
-      assert.equal((await handover(f.supervisor, "commit")).details?.status, "committed");
-      await f.supervisor.fire("before_subagent_spawn", { agent: OWNER_AGENT });
-      const report = await handover(f.supervisor, "recover");
-      assert.match(text(report), /launch[^\n]*(sending|uncertain)/i, "recovery reports the unresolved launch");
-    },
-  );
+  it("recovery and status name the unresolved launch state", async () => {
+    const f = await managedOwner();
+    const prepared = await prepareHandover(f);
+    await acknowledgeReady(f.owner, prepared);
+    writeSettledActivity(f.owner);
+    assert.equal((await handover(f.supervisor, "commit")).details?.status, "committed");
+    await f.supervisor.fire("before_subagent_spawn", { agent: OWNER_AGENT });
+    const report = await handover(f.supervisor, "recover");
+    assert.match(text(report), /launch[^\n]*(sending|uncertain)/i, "recovery reports the unresolved launch");
+    const status = await statusOf(f.supervisor);
+    assert.match(text(status), /launch[^\n]*(sending|uncertain)/i, "status reports the unresolved launch");
+  });
 });
 
 describe("combined scenario 13: uncertain question answer, stop, reload", () => {

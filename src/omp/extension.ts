@@ -4,7 +4,6 @@ import { defaultCoordinationDir } from "../core/coordination.ts";
 import type { OwnerIdentity } from "../core/owner-identity.ts";
 import { ACTIONS, actions, ownerTools, type Action, type ActionHandler, type OwnerTool } from "./actions/index.ts";
 import type {
-  BlockResult,
   ExtensionAPI,
   ExtensionContext,
   ExtensionEventName,
@@ -16,6 +15,7 @@ import type {
 } from "./host.ts";
 import { SUBAGENT_LIFECYCLE_CHANNEL } from "./host.ts";
 import { hooks, lifecycle, type HookHandler } from "./hooks/index.ts";
+import { errorResult } from "./results.ts";
 import { SUBAGENT_ADOPT_PARAMETERS, SUBAGENT_HANDOVER_PARAMETERS, SUBAGENT_READY_PARAMETERS } from "./schema.ts";
 
 /** This session's identity; `sessionFile` is null for unpersisted sessions. */
@@ -38,20 +38,6 @@ const HOOK_EVENTS: readonly ExtensionEventName[] = [
   "tool_result",
   "before_subagent_spawn",
 ];
-
-export function errorResult(text: string): ToolResult {
-  return { content: [{ type: "text", text }], isError: true };
-}
-
-/** A hook's block decision with the reason the model sees. */
-export function block(reason: string): BlockResult {
-  return { block: true, reason };
-}
-
-/** The message of a thrown value, for logs and refusal text. */
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 async function runHooks<K extends ExtensionEventName>(
   event: K,

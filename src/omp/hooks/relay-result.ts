@@ -23,7 +23,7 @@
  * replays.
  */
 import { recordStopShutdown, recordWorkerShutdown } from "../../core/coordination.ts";
-import { errorMessage } from "../extension.ts";
+import { errorMessage } from "../results.ts";
 import type { ToolResultEvent } from "../host.ts";
 import { findCallerImplementation, supervisedImplementations } from "../registry.ts";
 import type { HookHandler } from "./index.ts";

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { readImplementation, type ImplementationState, type OwnerLease } from "../core/coordination.ts";
 import { classifyCaller, holdsLease, type CallerClass } from "./caller.ts";
 import type { ExtensionContext } from "./host.ts";
-import { errorMessage } from "./extension.ts";
+import { errorMessage } from "./results.ts";
 
 export interface CallerImplementation {
   state: ImplementationState;
