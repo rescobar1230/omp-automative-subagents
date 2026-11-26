@@ -684,3 +684,119 @@ describe("combined scenario 5: post-review edit, stop, reload", () => {
     assert.equal(launchBytes(w), null, "the reload launches nothing");
   });
 });
+
+describe("combined scenario 6: late worker result after stop, then reload", () => {
+  it("completes stop accounting from one late result and keeps the final manifest after a reload", async () => {
+    const w = await ownerWithLiveWorker();
+    const { worker, workerSession } = w;
+    const resultEvents = () =>
+      read(w).events.filter((event) => event.kind === "result" && event.workerId === worker.workerId);
+
+    const stopped = await handover(w.supervisor, "stop", { reason: "stop before the late result" });
+    assert.equal(details(stopped).status, "stop-requested", text(stopped));
+    assert.deepEqual(details(stopped).workersToStop, [`agent://${worker.workerId}`]);
+    assert.equal(await relayStop(w.owner, worker.workerId), undefined, "the owner relays the stop once");
+    assert.equal(readManifest(w).kind, "incomplete");
+
+    // The late terminal result arrives while the stop fence is up.
+    await finishWorker(w, workerSession);
+    const accounted = read(w);
+    assert.equal(accounted.execution.state, "stopped", "late terminal evidence completes the accounting");
+    assert.equal(resultEvents().length, 1, "one result event is the single terminal evidence");
+    assert.equal(resultEvents()[0]?.state, "pending", "the fenced stop delivers no new work to the owner");
+    assert.equal(accounted.workers[worker.workerId]?.status, "finished");
+    assert.equal(readManifest(w).kind, "final");
+    const relayAfterResult = await relayStop(w.owner, worker.workerId);
+    assert.equal(relayAfterResult?.block, true, "the late result never opens a new shutdown send");
+    const sentBefore = sentCount(w);
+    const ownerSentBefore = w.owner.sent.length;
+
+    // Reload, then ticks; a repeated terminal event is the same evidence.
+    await reloadSupervisor(w);
+    w.supervisor.tick();
+    w.supervisor.tick();
+    w.owner.tick();
+    await finishWorker(w, workerSession);
+    const after = read(w);
+    assert.equal(after.execution.state, "stopped", "the reload never reopens the stop");
+    assert.equal(resultEvents().length, 1, "the reload does not duplicate the terminal evidence");
+    assert.equal(resultEvents()[0]?.state, "pending");
+    const manifest = readManifest(w);
+    assert.equal(manifest.kind, "final", "the final manifest is not regressed to incomplete");
+    assert.deepEqual(manifest.unresolvedWorkerIds, []);
+    assert.equal(manifest.derivedFrom.registryRevision, after.revision, "the projection is current");
+    assert.equal(sentCount(w), sentBefore, "no worker or owner message is replayed after reload");
+    assert.equal(w.owner.sent.length, ownerSentBefore, "the reload re-presents nothing to the owner");
+    assert.equal(launchBytes(w), null, "no launch or resume after reload");
+    const repeat = await handover(w.supervisor, "stop", { reason: "repeat after reload" });
+    assert.equal(details(repeat).status, "stop-preserved");
+    assert.equal(details(repeat).instruction, null, "the original send stays one-shot");
+  });
+});
+
+describe("combined scenario 7: uncertain delivery, stop, reload", () => {
+  it("never replays or re-presents an unresolved worker shutdown send across a stop and reload", async () => {
+    const w = await ownerWithLiveWorker();
+    const { worker } = w;
+
+    const stopped = await handover(w.supervisor, "stop", { reason: "uncertain shutdown sends" });
+    assert.ok(!stopped.isError, text(stopped));
+    assert.equal(details(stopped).instruction.path, "agent://Orch", "one owner instruction");
+
+    // The owner's relay crosses the claim boundary and its process is lost
+    // before the `tool_result`: the claim is durable, its outcome unknown.
+    assert.equal(await relayStop(w.owner, worker.workerId, false), undefined, "the relay crossed the fence once");
+    let current = read(w);
+    assert.equal(current.execution.state, "stop_requested");
+    assert.equal(current.shutdown?.workers[0]?.workerId, worker.workerId);
+    assert.equal(current.shutdown?.workers[0]?.delivery?.state, "sending", "the worker send outcome is unknown");
+    assert.equal(current.shutdown?.workers[0]?.terminal, null);
+    assert.equal(readManifest(w).kind, "incomplete");
+    const stopRequestedAt = current.execution.stop?.requestedAt;
+
+    // Owner process loss: the same session restarts on a new module instance,
+    // so the in-memory claim is gone; supervisor reload and ticks follow.
+    const revived = await w.h.addSession({ id: "Orch", kind: "sub", parent: w.supervisor, agentName: ORCHESTRATOR, instance: 2 });
+    assert.equal(revived.sessionFile, w.owner.sessionFile);
+    w.sessions.push(revived);
+    await revived.fire("tool_result", {
+      toolName: "write",
+      toolCallId: "relay-lost",
+      input: { path: `agent://${worker.workerId}`, content: "STOP REQUESTED" },
+      content: [{ type: "text", text: "sent" }],
+      isError: false,
+    });
+    await reloadSupervisor(w);
+    w.supervisor.tick();
+    w.supervisor.tick();
+    const sentBefore = sentCount(w);
+
+    current = read(w);
+    assert.equal(current.execution.state, "stop_requested", "unresolved evidence keeps the stop open");
+    assert.equal(current.shutdown?.workers[0]?.delivery?.state, "sending", "the unknown claim is never rewritten");
+    for (const session of [w.owner, revived]) {
+      const replay = await relayStop(session, worker.workerId);
+      assert.equal(replay?.block, true, `${session.instance}: no worker shutdown replay after reload`);
+      assert.match(replay!.reason, /already claimed/);
+    }
+    assert.equal(read(w).shutdown?.workers[0]?.delivery?.state, "sending");
+
+    const status = await statusOf(w.supervisor);
+    assert.equal(details(status).execution.state, "stop_requested");
+    assert.equal(details(status).execution.shutdownAccounting.kind, "incomplete");
+    assert.match(text(status), /Worker accounting: incomplete/);
+    assert.equal(readManifest(w).kind, "incomplete");
+    assert.equal(sentCount(w), sentBefore, "nothing is re-presented to the owner or anyone else");
+
+    // A repeated stop after the reload keeps the unknown outcome as evidence:
+    // an unknown send is never retried, cleared, or reconciled by replay.
+    const repeat = await handover(w.supervisor, "stop", { reason: "repeat after reload" });
+    assert.equal(details(repeat).status, "stop-preserved");
+    assert.equal(details(repeat).instruction, null, "the repeat sends no owner message");
+    assert.deepEqual(details(repeat).workersToStop, [], "the repeat names no worker to message");
+    const afterRepeat = read(w);
+    assert.equal(afterRepeat.shutdown?.workers[0]?.delivery?.state, "sending", "the unknown outcome is preserved");
+    assert.equal(afterRepeat.execution.stop?.requestedAt, stopRequestedAt);
+    assert.equal(sentCount(w), sentBefore);
+  });
+});
