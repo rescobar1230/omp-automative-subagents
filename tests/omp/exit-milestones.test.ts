@@ -166,7 +166,7 @@ function ownerDispatch(state: ImplementationState) {
 // ── Owner exit diagnostics (pi #10, hand 9359–10170) ────────────────────────
 
 describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", () => {
-  for (const exitStatus of ["completed", "failed", "aborted"] as const) {
+  for (const exitStatus of ["failed", "aborted"] as const) {
     test(`records the owner's lifecycle ${exitStatus} as lifecycle-${exitStatus} with no fabricated exit code`, async () => {
       const f = await liveOwner();
       await lifecycle(f.h, f.owner, exitStatus);
@@ -183,6 +183,22 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
       assert.equal(diagnostics.lifecycleState, "active");
     });
   }
+
+  test("never treats lifecycle completed as exit evidence: it ends one run and the owner parks, revivable", async () => {
+    const f = await liveOwner();
+    const before = read(f.h).revision;
+    await lifecycle(f.h, f.owner, "started");
+    await lifecycle(f.h, f.owner, "completed");
+    // A revival by `write agent://` re-emits started and completes again.
+    await lifecycle(f.h, f.owner, "started");
+    await lifecycle(f.h, f.owner, "completed");
+
+    const state = read(f.h);
+    assert.equal(state.owner?.status, "active", "a parked owner is still alive");
+    assert.equal(state.owner?.exitDiagnostics, undefined);
+    assert.equal(state.revision, before, "no registry write");
+    assert.equal(ownerDispatch(state).allowed, true, "the parked owner keeps its authority");
+  });
 
   test("reports the exit, reason and activity tool in status and keeps them across a supervisor reload and replacement", async () => {
     const f = await liveOwner();
@@ -313,12 +329,12 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
         targetSessionFile: f.owner.sessionFile,
       });
     }
-    await lifecycle(f.h, f.owner, "completed");
+    await lifecycle(f.h, f.owner, "aborted");
 
     const exited = read(f.h);
     assert.equal(exited.owner?.status, "exited");
     assert.equal(exited.owner?.exitDiagnostics?.source, "lifecycle");
-    assert.equal(exited.owner?.exitDiagnostics?.reason, "lifecycle-completed");
+    assert.equal(exited.owner?.exitDiagnostics?.reason, "lifecycle-aborted");
     assert.equal(exited.owner?.exitDiagnostics?.expected, true);
     const report = await status(f.supervisor);
     assert.match(report.text, /expected yes/);
@@ -427,7 +443,7 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
     assert.match(historical.text, /expected unknown/);
 
     // A later lifecycle observation of the dead lease is not evidence about that exit.
-    await lifecycle(f.h, f.owner, "completed");
+    await lifecycle(f.h, f.owner, "aborted");
     assert.equal(read(f.h).owner?.exitDiagnostics, undefined, "an already-exited owner gains no retroactive diagnostics");
   });
 
@@ -439,7 +455,7 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
     assert.equal(first.lastTool, null, "no telemetry was readable at the first observation");
 
     writeOwnerActivity(f.owner, "edit");
-    await lifecycle(f.h, f.owner, "completed");
+    await lifecycle(f.h, f.owner, "aborted");
     const merged = read(f.h).owner?.exitDiagnostics;
     assert.ok(merged);
     assert.equal(merged.reason, "lifecycle-failed", "a later observer never overwrites the recorded reason");
@@ -454,7 +470,7 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
   test("ignores terminal events of other children, foreign supervisors, and non-supervisor receivers", async () => {
     const f = await liveOwner();
     const sibling = await f.h.addSession({ id: "Side", kind: "sub", parent: f.supervisor, agentName: OWNER_AGENT });
-    await lifecycle(f.h, sibling, "completed");
+    await lifecycle(f.h, sibling, "aborted");
 
     const worker = await f.h.addSession({ id: "Orch.W", kind: "sub", parent: f.owner, agentName: "mp-worker" });
     await lifecycle(f.h, worker, "started");
@@ -472,7 +488,7 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
       parentToolCallId: `call-${f.owner.agentId}`,
       detached: false,
       agentSource: "project",
-      status: "completed",
+      status: "aborted",
       sessionFile: f.owner.sessionFile,
       index: 0,
     };
@@ -498,8 +514,8 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
       supervisorSessionFile: supervisor.sessionFile,
       owner: lease(owner, 1),
     });
-    await lifecycle(h, owner, "completed");
-    assert.equal(read(h).owner?.exitDiagnostics?.reason, "lifecycle-completed");
+    await lifecycle(h, owner, "aborted");
+    assert.equal(read(h).owner?.exitDiagnostics?.reason, "lifecycle-aborted");
   });
 
   test("a retired owner's late terminal event never marks its successor exited", async () => {
@@ -526,7 +542,7 @@ describe("owner exit diagnostics from the supervisor's lifecycle events (#10)", 
     });
     const before = read(f.h).revision;
 
-    await lifecycle(f.h, f.owner, "completed");
+    await lifecycle(f.h, f.owner, "aborted");
     const state = read(f.h);
     assert.equal(state.owner?.generation, 2);
     assert.equal(state.owner?.status, "pending_adoption");
@@ -910,11 +926,11 @@ describe("milestone and acceptance reporting through status (#8)", () => {
     assert.equal(details.continuation.workers.count, 1);
 
     // An owner exit is reported, never a milestone.
-    await lifecycle(f.h, f.owner, "completed");
+    await lifecycle(f.h, f.owner, "aborted");
     const afterExit = await milestones(f);
     assert.equal(afterExit.details.owner?.status, "exited");
     assert.equal(afterExit.milestones.reviewed.established, false);
-    assert.equal(afterExit.milestones.accepted.established, false, "owner completion is not acceptance");
+    assert.equal(afterExit.milestones.accepted.established, false, "an owner exit is not acceptance");
   });
 
   test("validates acceptance records through record: pinned identity, no check/review fields, supervisor-only", async () => {

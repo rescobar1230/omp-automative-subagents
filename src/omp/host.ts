@@ -130,7 +130,12 @@ export interface SubagentLifecycleEvent {
   parentToolCallId: string;
   detached: boolean;
   agentSource: string;
-  /** Observed: started, completed. UNCERTAIN: failed, aborted (plan §4.5). */
+  /**
+   * Observed: started, completed, aborted. UNCERTAIN: failed (never observed).
+   * `completed` ends one run, not the agent: a parked agent revives on
+   * `write agent://` with a new `started` for the same id. Only `failed` and
+   * `aborted` are owner exit evidence (decisions.md, 2026-11-26 triage).
+   */
   status: "started" | "completed" | "failed" | "aborted";
   /** The child's session JSONL path. */
   sessionFile: string;

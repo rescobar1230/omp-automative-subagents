@@ -1,14 +1,18 @@
 /**
- * Owner exit diagnostics (plan §4.5, brief item 13).
+ * Owner exit diagnostics (plan §4.5, brief item 13; superseded for `completed`
+ * by decisions.md "2026-11-26 — Wave 3 repair triage").
  *
  * The supervisor is the owner's direct parent, so its session alone receives
- * the owner's `task:subagent:lifecycle` events (S2). A terminal status
- * (`completed` / `failed` / `aborted`) for the child whose session file is the
- * current owner's lease is the only exit evidence omp provides; it is recorded
- * through core `markOwnerExited` with `source: "lifecycle"` (K3).
+ * the owner's `task:subagent:lifecycle` events (S2). A `failed` or `aborted`
+ * status for the child whose session file is the current owner's lease is the
+ * only exit evidence omp provides; it is recorded through core
+ * `markOwnerExited` with `source: "lifecycle"` (K3).
  *
- * Deliberately not exit evidence: `session_shutdown` (parking fires it, S3)
- * and `agent_end` (a parked owner is still alive). Neither has a handler here.
+ * Deliberately not exit evidence:
+ * - lifecycle `completed`: it ends one run. The real-omp probe shows the agent
+ *   parks and revives on `write agent://` with a new `started` for the same id.
+ * - `session_shutdown` (parking fires it, S3) and `agent_end` (a parked owner
+ *   is still alive). Neither has a handler here.
  * Dropped from pi: the tmux watcher, sentinel, `.exit` sidecar and pane
  * evidence, which have no omp source.
  */
@@ -21,16 +25,15 @@ import { classifyCaller } from "../caller.ts";
 import type { SubagentLifecycleEvent } from "../host.ts";
 import type { LifecycleHandler } from "./index.ts";
 
-type TerminalStatus = Exclude<SubagentLifecycleEvent["status"], "started">;
+type ExitStatus = Exclude<SubagentLifecycleEvent["status"], "started" | "completed">;
 
-const EXIT_REASONS: Record<TerminalStatus, OwnerExitEvidence["reason"]> = {
-  completed: "lifecycle-completed",
+const EXIT_REASONS: Record<ExitStatus, OwnerExitEvidence["reason"]> = {
   failed: "lifecycle-failed",
   aborted: "lifecycle-aborted",
 };
 
 export const recordOwnerExit: LifecycleHandler = (event, ctx, runtime) => {
-  if (event.status === "started" || ctx.agent.kind !== "main") return;
+  if (event.status === "started" || event.status === "completed" || ctx.agent.kind !== "main") return;
   const reason = EXIT_REASONS[event.status];
   for (const implementationId of listImplementationIds(runtime.coordinationDir)) {
     try {
