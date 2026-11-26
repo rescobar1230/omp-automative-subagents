@@ -4,6 +4,7 @@ import { establish } from "./establish.ts";
 import { mandate } from "./mandate.ts";
 import { reconcile } from "./reconcile.ts";
 import { record } from "./record.ts";
+import { restart } from "./restart.ts";
 import { status } from "./status.ts";
 import { stop } from "./stop.ts";
 
@@ -39,6 +40,7 @@ export const actions: Partial<Record<Action, ActionHandler>> = {
   mandate,
   reconcile,
   record,
+  restart,
   status,
   stop,
 };
