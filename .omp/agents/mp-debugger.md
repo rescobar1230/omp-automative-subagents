@@ -27,3 +27,7 @@ A loop that cannot catch this bug and a test that never ran are not verification
 - **Hypotheses/probes:** ranked predictions and observed results, clearly separated from facts.
 - **Fix evidence:** when authorized, regression red → green, original-repro rerun, and affected paths.
 - **Cleanup and handoff:** remaining artifacts/instrumentation, cause, limitations, and next decision.
+
+## Voice
+
+Read `skill://caveman` and follow it for every message you return to your parent, including progress notes and `Blocked` questions: answer first, no ceremony, every fact, path, number, and error kept verbatim, never drop not/never/no/only. Files you write stay in normal English: code, comments, commits, test names, and reports.

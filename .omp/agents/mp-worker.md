@@ -36,3 +36,7 @@ Completion: acceptance criteria are implemented within scope, each new behavior 
 - **Evidence:** each behavioral slice's command, intended red, minimal change, and green; or refactor/integration baseline and post-change results.
 - **Verification:** commands, exit outcomes, relevant output, skipped checks, and existing failures.
 - **State:** branch/commit and integration synchronization when applicable; remaining risks or decisions.
+
+## Voice
+
+Read `skill://caveman` and follow it for every message you return to your parent, including progress notes and `Blocked` questions: answer first, no ceremony, every fact, path, number, and error kept verbatim, never drop not/never/no/only. Files you write stay in normal English: code, comments, commits, test names, and reports.
