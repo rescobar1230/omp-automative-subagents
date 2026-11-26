@@ -10,6 +10,7 @@ import { completeEstablishment, markEstablishmentSpawn } from "../actions/establ
 import { contextAgentEnd, contextLifecycle, contextSessionShutdown, contextSessionStart, contextTurnEnd } from "./context.ts";
 import { gateWorkerSpawn } from "./dispatch.ts";
 import { fence } from "./fence.ts";
+import { gateFreshOwnerLaunch } from "./launch.ts";
 import { recordWorkerLifecycle } from "./lifecycle.ts";
 import { recordRelayResult } from "./relay-result.ts";
 import { startRuntimeErrorNotices } from "./runtime-error.ts";
@@ -34,7 +35,8 @@ export const hooks: HookTable = {
   tool_call: [fence],
   tool_result: [recordRelayResult],
   // markEstablishmentSpawn acts only in main sessions, gateWorkerSpawn only in the current owner.
-  before_subagent_spawn: [markEstablishmentSpawn, gateWorkerSpawn],
+  // gateFreshOwnerLaunch runs first so a blocked launch never marks an establishment reservation.
+  before_subagent_spawn: [gateFreshOwnerLaunch, markEstablishmentSpawn, gateWorkerSpawn],
 };
 
 export type LifecycleHandler = (
