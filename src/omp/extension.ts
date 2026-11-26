@@ -9,11 +9,13 @@ import type {
   ExtensionEventName,
   ExtensionEventResults,
   ExtensionEvents,
+  JsonSchema,
   SubagentLifecycleEvent,
   ToolResult,
 } from "./host.ts";
 import { SUBAGENT_LIFECYCLE_CHANNEL } from "./host.ts";
 import { hooks, lifecycle, type HookHandler } from "./hooks/index.ts";
+import { SUBAGENT_ADOPT_PARAMETERS, SUBAGENT_HANDOVER_PARAMETERS, SUBAGENT_READY_PARAMETERS } from "./schema.ts";
 
 /** This session's identity; `sessionFile` is null for unpersisted sessions. */
 export type RuntimeIdentity = Omit<OwnerIdentity, "sessionFile"> & { sessionFile: string | null };
@@ -113,13 +115,10 @@ function register(pi: ExtensionAPI, coordinationDir: string): void {
   pi.registerTool({
     name: "subagent_handover",
     label: "Subagent handover",
-    description: "Managed-owner coordination: establish, prepare, commit, cancel, mandate, reconcile, record, status, recover, stop.",
-    parameters: {
-      type: "object",
-      properties: { action: { type: "string", enum: [...ACTIONS] } },
-      required: ["action"],
-      additionalProperties: true,
-    },
+    description:
+      "Managed-owner coordination (supervisor; the exact current owner may only call status and scope-free reconcile): " +
+      `${ACTIONS.join(", ")}.`,
+    parameters: SUBAGENT_HANDOVER_PARAMETERS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const action = params.action;
       if (typeof action !== "string" || !(ACTIONS as readonly string[]).includes(action)) {
@@ -129,16 +128,23 @@ function register(pi: ExtensionAPI, coordinationDir: string): void {
     },
   });
 
-  const ownerToolDescriptions: Record<OwnerTool, string> = {
-    subagent_ready: "Current managed owner only: acknowledge readiness.",
-    subagent_adopt: "Fresh owner only: claim the launch token and adopt the handover.",
+  const ownerToolSpecs: Record<OwnerTool, { description: string; parameters: JsonSchema }> = {
+    subagent_ready: {
+      description:
+        "Current managed owner only: acknowledge a prepared handover with your checkpoint (handover_id, generation, checkpoint).",
+      parameters: SUBAGENT_READY_PARAMETERS,
+    },
+    subagent_adopt: {
+      description: "Fresh owner only: claim the single-use launch token from your task text and adopt the handover.",
+      parameters: SUBAGENT_ADOPT_PARAMETERS,
+    },
   };
-  for (const name of Object.keys(ownerToolDescriptions) as OwnerTool[]) {
+  for (const name of Object.keys(ownerToolSpecs) as OwnerTool[]) {
     pi.registerTool({
       name,
       label: name,
-      description: ownerToolDescriptions[name],
-      parameters: { type: "object", properties: {}, additionalProperties: true },
+      description: ownerToolSpecs[name].description,
+      parameters: ownerToolSpecs[name].parameters,
       execute: (_toolCallId, params, _signal, _onUpdate, ctx) => dispatch(name, ownerTools[name])(params, ctx),
     });
   }

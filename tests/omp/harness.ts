@@ -23,6 +23,7 @@ import type {
   ExtensionEvents,
   ExtensionFactory,
   ExtensionHandler,
+  JsonSchema,
   SendMessageOptions,
   SubagentLifecycleEvent,
   ToolDefinition,
@@ -75,6 +76,8 @@ export interface FakeSession {
   readonly pi: ExtensionAPI;
   readonly sent: SentMessage[];
   toolNames(): string[];
+  /** The JSON schema a registered tool advertises to the model. */
+  toolSchema(name: string): JsonSchema;
   callTool(name: string, params: Record<string, unknown>): Promise<ToolResult>;
   fire<K extends ExtensionEventName>(event: K, payload: ExtensionEvents[K]): Promise<ExtensionEventResults[K]>;
   /** Register an extra handler on this session, as another extension would. */
@@ -193,6 +196,11 @@ export async function createHarness(): Promise<Harness> {
       pi,
       sent,
       toolNames: () => [...tools.keys()],
+      toolSchema(name) {
+        const tool = tools.get(name);
+        if (!tool) throw new Error(`tool ${name} is not registered in session ${options.id}`);
+        return tool.parameters;
+      },
       async callTool(name, params) {
         const tool = tools.get(name);
         if (!tool) throw new Error(`tool ${name} is not registered in session ${options.id}`);
