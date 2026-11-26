@@ -1,11 +1,14 @@
 import type { ExtensionContext, ToolResult } from "../host.ts";
 import type { Runtime } from "../extension.ts";
+import { cancel } from "./cancel.ts";
 import { establish } from "./establish.ts";
 import { mandate } from "./mandate.ts";
+import { prepare } from "./prepare.ts";
 import { reconcile } from "./reconcile.ts";
 import { record } from "./record.ts";
 import { status } from "./status.ts";
 import { stop } from "./stop.ts";
+import { subagentReady } from "../tools/ready.ts";
 
 /** `subagent_handover` actions (plan §5). */
 export const ACTIONS = [
@@ -35,8 +38,10 @@ export type ActionHandler = (
 
 /** Slices append one line each: `<action>: <handler>,`. */
 export const actions: Partial<Record<Action, ActionHandler>> = {
+  cancel,
   establish,
   mandate,
+  prepare,
   reconcile,
   record,
   status,
@@ -44,4 +49,6 @@ export const actions: Partial<Record<Action, ActionHandler>> = {
 };
 
 /** Slices append one line each: `<tool>: <handler>,`. */
-export const ownerTools: Partial<Record<OwnerTool, ActionHandler>> = {};
+export const ownerTools: Partial<Record<OwnerTool, ActionHandler>> = {
+  subagent_ready: subagentReady,
+};
