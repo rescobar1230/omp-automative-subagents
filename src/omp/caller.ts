@@ -30,7 +30,7 @@ export function classifyCaller(ctx: ExtensionContext, state: CallerState | null)
  * the agent id must match too. Leases without identity fall back to the
  * session file alone, as the core treats identity as optional evidence.
  */
-function holdsLease(ctx: ExtensionContext, lease: OwnerLease): boolean {
+export function holdsLease(ctx: ExtensionContext, lease: OwnerLease): boolean {
   if (ctx.sessionManager.getSessionFile() !== lease.sessionFile) return false;
   return !lease.ownerIdentity || lease.ownerIdentity.agentId === ctx.agent.id;
 }

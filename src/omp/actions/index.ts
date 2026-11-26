@@ -1,5 +1,7 @@
 import type { ExtensionContext, ToolResult } from "../host.ts";
 import type { Runtime } from "../extension.ts";
+import { adopt } from "../tools/adopt.ts";
+import { commit } from "./commit.ts";
 import { establish } from "./establish.ts";
 import { mandate } from "./mandate.ts";
 import { reconcile } from "./reconcile.ts";
@@ -35,6 +37,7 @@ export type ActionHandler = (
 
 /** Slices append one line each: `<action>: <handler>,`. */
 export const actions: Partial<Record<Action, ActionHandler>> = {
+  commit,
   establish,
   mandate,
   reconcile,
@@ -44,4 +47,6 @@ export const actions: Partial<Record<Action, ActionHandler>> = {
 };
 
 /** Slices append one line each: `<tool>: <handler>,`. */
-export const ownerTools: Partial<Record<OwnerTool, ActionHandler>> = {};
+export const ownerTools: Partial<Record<OwnerTool, ActionHandler>> = {
+  subagent_adopt: adopt,
+};
