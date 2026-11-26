@@ -138,9 +138,45 @@ function ownerDispatch(current: ImplementationState) {
   });
 }
 
-// Unused until later scenarios land; keeps the helper set stable.
-void writeSubagentActivityFile;
-void readManifest;
+/**
+ * pi `managedOwnerWithWorker`: the owner spawned one live worker, recorded by
+ * B2 from the owner's lifecycle `started` event.
+ */
+async function ownerWithLiveWorker(): Promise<Fixture & { worker: FakeSession; runId: string }> {
+  const f = await managedOwner();
+  const worker = await f.h.addSession({ id: "Orch.Builder", kind: "sub", parent: f.owner, agentName: "mp-worker" });
+  await lifecycle(f.h, worker, "started");
+  const record = state(f.h).workers[worker.agentId];
+  assert.equal(record?.status, "running", "the fixture has one live worker");
+  return { ...f, worker, runId: record.runId };
+}
+
+/** Owner telemetry as P2 writes it, settled (agent_end) after the ready ack. */
+function writeSettledActivity(owner: FakeSession): void {
+  writeSubagentActivityFile(ownerActivityFile(owner), {
+    version: 1,
+    runningChildId: owner.agentId,
+    createdAt: 1,
+    updatedAt: Date.now() + 10,
+    sequence: 9,
+    latestEvent: "agent_end",
+    phase: "waiting",
+    agentActive: false,
+    turnActive: false,
+    providerActive: false,
+    toolActive: false,
+  });
+}
+
+/** pi `acknowledgeReady`: the owner's own `subagent_ready` call. */
+async function acknowledgeReady(owner: FakeSession, prepared: ImplementationState): Promise<void> {
+  const ready = await owner.callTool("subagent_ready", {
+    handover_id: prepared.handover!.id,
+    generation: prepared.handover!.fromGeneration,
+    checkpoint: "# Checkpoint\n\n- stage: test\n- pending: finish",
+  });
+  assert.ok(!ready.isError, text(ready));
+}
 
 // ── Scenarios ───────────────────────────────────────────────────────────────
 
@@ -203,4 +239,53 @@ describe("combined scenario 8: unknown-cause owner exit during a prepared handov
       assert.match(text(status), /expected yes/);
     },
   );
+});
+
+describe("combined scenario 9: pre-transfer cancel, then reload", () => {
+  it("restores the pre-transfer owner after a cancel and reload without duplicating the worker", async () => {
+    const f = await ownerWithLiveWorker();
+    const prepared = await prepareHandover(f);
+    assert.equal(prepared.handover?.phase, "prepared");
+
+    const cancelled = await handover(f.supervisor, "cancel");
+    assert.equal(cancelled.details?.status, "cancelled", text(cancelled));
+    // omp has no pane steer: the restored owner's resume is the one write the
+    // supervisor issues, returned exactly once by the cancel.
+    const resume = cancelled.details?.instruction as { path: string } | null;
+    assert.equal(resume?.path, `agent://${f.owner.agentId}`, "only the restored owner is told to resume");
+    const afterCancel = state(f.h);
+    assert.equal(afterCancel.handover?.phase, "cancelled");
+    assert.equal(afterCancel.owner?.status, "active");
+    assert.equal(afterCancel.owner?.generation, 1, "the pre-transfer owner keeps ownership");
+    assert.equal(afterCancel.owner?.sessionFile, f.owner.sessionFile);
+    assert.deepEqual(Object.keys(afterCancel.workers), [f.worker.agentId], "no worker is copied or re-spawned");
+    assert.equal(afterCancel.workers[f.worker.agentId]?.runId, f.runId, "the worker run is unchanged");
+    assert.equal(ownerDispatch(afterCancel).allowed, true);
+
+    // Reload: the same owner is restored; nothing is launched, re-sent, or
+    // retired, and the worker is neither resurrected nor duplicated.
+    await reloadSupervisor(f);
+    f.supervisor.tick();
+    f.supervisor.tick();
+    const after = state(f.h);
+    assert.equal(after.handover?.phase, "cancelled", "the cancel stays terminal");
+    assert.equal(after.owner?.status, "active");
+    assert.equal(after.owner?.generation, 1);
+    assert.deepEqual(after.previousOwners, [], "a cancelled transfer retires no owner");
+    assert.deepEqual(Object.keys(after.workers), [f.worker.agentId]);
+    assert.equal(after.workers[f.worker.agentId]?.runId, f.runId);
+    assert.equal(after.handover?.paneCleanup, undefined, "no retirement record was ever written");
+    assert.equal(
+      await f.supervisor.fire("before_subagent_spawn", { agent: OWNER_AGENT }),
+      undefined,
+      "no fresh-owner launch is pending, so the reload gates nothing",
+    );
+    assert.equal(f.supervisor.sent.length, 0, "the reload sends nothing to the supervisor");
+    assert.equal(f.owner.sent.length, 0, "the reload re-sends nothing to the owner");
+    assert.equal(
+      await f.owner.fire("tool_call", { toolName: "bash", toolCallId: "tc-after-cancel", input: {} }),
+      undefined,
+      "the restored owner is not fenced",
+    );
+  });
 });
