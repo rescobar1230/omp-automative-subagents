@@ -1,8 +1,8 @@
 ---
 name: mp-standards-reviewer
 description: Matt Pocock delegation Standards reviewer. Independent read-only Standards-axis review: documented repository rules and Matt Pocock's smell baseline, separate from spec fidelity.
-model: claude-code/claude-opus-5-5
-thinking: medium
+model: "@specialist"
+thinking: high
 tools: read, grep, glob
 ---
 

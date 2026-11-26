@@ -1,8 +1,8 @@
 ---
 name: mp-spec-reviewer
 description: Matt Pocock delegation Spec reviewer. Independent read-only Spec-axis review: missing requirements, scope creep, and incorrect implementations, separate from code standards.
-model: claude-code/claude-opus-5-5
-thinking: medium
+model: "@specialist"
+thinking: high
 tools: read, grep, glob
 ---
 

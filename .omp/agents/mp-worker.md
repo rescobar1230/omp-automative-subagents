@@ -1,8 +1,8 @@
 ---
 name: mp-worker
 description: Matt Pocock delegation worker. Bounded implementation: approved vertical TDD slices, review-stage repairs/refactors, or explicitly authorized ticket integration.
-model: claude-code/claude-opus-5-5
-thinking: medium
+model: "@specialist"
+thinking: high
 tools: read, write, edit, bash, grep, glob
 ---
 

@@ -1,8 +1,8 @@
 ---
 name: mp-debugger
 description: Matt Pocock delegation debugger. Evidence-first debugging: build a tight reproduction, minimize it, test falsifiable hypotheses, and apply only an approved fix.
-model: claude-code/claude-opus-5-5
-thinking: medium
+model: "@specialist"
+thinking: high
 tools: read, write, edit, bash, grep, glob
 ---
 
