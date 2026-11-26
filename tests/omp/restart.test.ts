@@ -569,12 +569,11 @@ describe("fresh restart authorization (#6) — reload on either side", () => {
     assert.deepEqual(reloadedState.execution.history, [authorization], "history survives the reload");
     assert.equal(sentCount(f), 0, "the reload replays no restart, stop, or dispatch message");
 
-    const status = await reloaded.callTool("subagent_handover", { action: "status", implementation: IMPL });
-    assert.ok(!status.isError, text(status));
-    const statusContinuation = details(status).continuation;
+    // The supervisor's status projection, read through core after the reload.
+    const { continuation: statusContinuation, text: statusText } = view(f.h);
     assert.equal(statusContinuation.execution.restartHistory.count, 1);
     assert.equal(statusContinuation.execution.restartHistory.items[0]?.authorizationId, authorization?.authorizationId);
-    assert.match(text(status), /Restart history: 1 authorization/);
+    assert.match(statusText, /Restart history: 1 authorization/);
     assert.equal(statusContinuation.mandate.gate.status, "stale-reconciliation");
     assert.equal(statusContinuation.approval.dispatchAuthorized, false);
     const blocked = await ownerSpawn(f);
@@ -662,15 +661,22 @@ describe("fresh restart authorization (#6) — dispatch scope after restart", ()
     await restartOk(f.supervisor, renewed, "scoped restart");
     const afterRestart = read(f.h);
 
-    // Reconciliation must target the renewed revision: the old one conflicts.
-    const staleReconcile = await f.owner.callTool("subagent_handover", {
-      action: "reconcile",
-      implementation: IMPL,
-      expected_revision: 1,
-      expected_digest: firstBaseline.digest,
-    });
-    assert.equal(details(staleReconcile).code, "conflict", text(staleReconcile));
-    assert.match(text(staleReconcile), /revision 2|current revision/i);
+    // Reconciliation must target the renewed revision: the old one conflicts and writes nothing.
+    assert.throws(
+      () =>
+        reconcileMandate({
+          coordinationDir: f.h.coordinationDir,
+          implementationId: IMPL,
+          generation: afterRestart.owner!.generation,
+          sessionFile: f.owner.sessionFile,
+          runtimeId: f.owner.agentId,
+          expectedRevision: 1,
+          expectedDigest: firstBaseline.digest,
+        }),
+      (error: unknown) =>
+        error instanceof CoordinationError && error.code === "conflict" && /revision 2|current revision/i.test(error.message),
+    );
+    assert.equal(read(f.h).revision, afterRestart.revision, "a stale reconciliation writes nothing");
 
     // Generation, session file, and runtime id are all load-bearing.
     const generation = afterRestart.owner!.generation;
@@ -861,11 +867,10 @@ describe("fresh restart authorization (#6) — archived stop evidence", () => {
     assert.ok((finishedRun?.terminalAt ?? 0) > 0);
     assert.notEqual(finishedRun?.terminalResultEventId, null);
 
-    // After a supervisor reload the archived evidence stays readable in status.
-    const reloaded = await reloadSupervisor(f);
-    const status = await reloaded.callTool("subagent_handover", { action: "status", implementation: IMPL });
-    assert.ok(!status.isError, text(status));
-    const archived = details(status).continuation.execution.restartHistory.items[0]?.priorAccounting;
+    // After a supervisor reload the archived evidence stays readable in the status projection.
+    await reloadSupervisor(f);
+    const { continuation: reloadedContinuation, text: statusText } = view(f.h);
+    const archived = reloadedContinuation.execution.restartHistory.items[0]?.priorAccounting;
     assert.ok(archived);
     assert.deepEqual(archived.evidence.candidates, {
       integrated: ["candidate-integrated"],
@@ -875,7 +880,6 @@ describe("fresh restart authorization (#6) — archived stop evidence", () => {
     assert.deepEqual(archived.evidence.dirtyWorktrees, ["/tmp/restart-evidence-dirty"]);
     assert.equal(archived.kind, "incomplete");
     assert.equal(archived.unresolvedCount, 1);
-    const statusText = text(status);
     assert.match(statusText, /Restart history: 1 authorization/);
     assert.match(statusText, /archived stop evidence: 1 integrated, 1 unintegrated candidate\(s\)/);
     assert.match(statusText, /1 dirty worktree\(s\)/);
