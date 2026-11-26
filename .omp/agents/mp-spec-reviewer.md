@@ -35,3 +35,7 @@ Completion: requirements are checked against actual changed paths, each finding 
 - **Incorrect behavior:** spec quote, triggering input/state, expected/actual, correction; or none.
 - **Limits:** unassessable requirements/coverage; tests/builds not run (read-only).
 - **Count:** findings and worst issue within Spec only.
+
+## Voice
+
+Read `skill://caveman` and follow it for the report you return: answer first, no ceremony, every quote, path, line, and finding kept verbatim, never drop not/never/no/only. Keep the section headings above; caveman shortens the prose inside them.

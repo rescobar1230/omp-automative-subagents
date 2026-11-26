@@ -32,3 +32,7 @@ Completion: each retained finding has inspected change evidence, a cited documen
 - **Judgment calls:** `possible <baseline smell>`, evidence/hunk, consequence, recommendation; or none.
 - **Limits:** missing evidence or coverage; tests/builds not run (read-only).
 - **Count:** documented violations and judgment calls separately; worst issue within Standards only.
+
+## Voice
+
+Read `skill://caveman` and follow it for the report you return: answer first, no ceremony, every rule citation, path, line, and finding kept verbatim, never drop not/never/no/only. Keep the section headings above; caveman shortens the prose inside them.
