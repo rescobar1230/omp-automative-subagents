@@ -727,6 +727,30 @@ describe("subagent_adopt (hand 433, 740, 1019, 1112, 1573, 1712, 2137, 2285)", (
     assert.equal(taskCallOf(committed).agent, AGENT);
   });
 
+  test("commit carries the owner's recorded spawn loadout into the fresh owner, and adoption keeps it", async () => {
+    const loadout = {
+      agent: AGENT,
+      toolAllowlist: null,
+      model: "anthropic/claude-opus-4",
+      thinking: "high",
+      systemPromptMode: null,
+      identity: null,
+      spawnable: null,
+      autoExit: false,
+      cwd: h.root,
+      agentDir: null,
+    };
+    tamper((raw) => {
+      raw.owner!.loadout = loadout;
+    });
+    readyToCommit();
+    const { token, fresh } = await launched();
+    assert.deepEqual(registry().owner?.loadout, loadout, "the committed lease carries the loadout");
+    assert.deepEqual(registry().handover?.toOwner?.loadout, loadout);
+    assert.equal((await adopt(fresh, token)).details?.status, "adopted");
+    assert.deepEqual(registry().owner?.loadout, loadout, "the adopted owner keeps it");
+  });
+
   test("an exited adopted owner is replaced by a strictly higher generation; the old one stays fenced (hand 1712)", async () => {
     readyToCommit();
     const first = await launched();

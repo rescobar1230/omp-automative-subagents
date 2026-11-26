@@ -31,6 +31,7 @@ import {
 import type { ContinuationProjection, ImplementationStatus } from "../../src/core/projection.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
+import { isCompleteSubagentLoadout } from "../../src/core/session.ts";
 
 const OWNER_AGENT = "mp-orchestrator";
 
@@ -138,6 +139,46 @@ describe("managed establishment through before_subagent_spawn and the child's se
     assert.ok([a.sessionFile, b.sessionFile].includes(state.owner.sessionFile));
     const owners = [a, b].filter((child) => child.sessionFile === state.owner?.sessionFile);
     assert.equal(owners.length, 1, "exactly one child holds the lease");
+  });
+
+  test("records a complete loadout from the establishing spawn on the owner lease", async () => {
+    await establish(main, "impl-1");
+    assert.equal(
+      await main.fire("before_subagent_spawn", { agent: OWNER_AGENT, patterns: ["anthropic/claude-opus-4:high", "openai/gpt-5"] }),
+      undefined,
+    );
+    const owner = await h.addSession({ id: "Owner", kind: "sub", parent: main, agentName: OWNER_AGENT });
+    const loadout = readImplementation(h.coordinationDir, "impl-1")?.owner?.loadout;
+    assert.ok(isCompleteSubagentLoadout(loadout), `a complete loadout is recorded: ${JSON.stringify(loadout)}`);
+    assert.deepEqual(loadout, {
+      agent: OWNER_AGENT,
+      toolAllowlist: null,
+      model: "anthropic/claude-opus-4",
+      thinking: "high",
+      systemPromptMode: null,
+      identity: null,
+      spawnable: null,
+      autoExit: false,
+      cwd: owner.ctx.cwd,
+      agentDir: null,
+    });
+  });
+
+  test("records a null model and thinking when the spawn names no pattern, and a bare model without a level", async () => {
+    await establish(main, "impl-1");
+    await spawnChild(h, main, "Owner");
+    const bare = readImplementation(h.coordinationDir, "impl-1")?.owner?.loadout;
+    assert.ok(isCompleteSubagentLoadout(bare));
+    assert.equal(bare.model, null);
+    assert.equal(bare.thinking, null);
+
+    await establish(main, "impl-2");
+    await main.fire("before_subagent_spawn", { agent: OWNER_AGENT, patterns: ["openai/gpt-5"] });
+    await h.addSession({ id: "Owner2", kind: "sub", parent: main, agentName: OWNER_AGENT });
+    const unlevelled = readImplementation(h.coordinationDir, "impl-2")?.owner?.loadout;
+    assert.ok(isCompleteSubagentLoadout(unlevelled));
+    assert.equal(unlevelled.model, "openai/gpt-5");
+    assert.equal(unlevelled.thinking, null);
   });
 
   test("binds only a direct child of the supervisor, of the named agent, after the spawn was observed", async () => {
