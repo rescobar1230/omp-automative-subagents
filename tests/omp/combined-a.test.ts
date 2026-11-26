@@ -320,3 +320,71 @@ describe("combined scenario 1: adoption, durable stop, supervisor reload", () =>
     assert.match(freshTask!.reason, /durable stop intent/);
   });
 });
+
+describe("combined scenario 2: stop during commit, before adoption", () => {
+  it("fences adoption and continuation when a stop lands after the commit launched but before adoption", async () => {
+    const w = await transferred("committed");
+    const launchBefore = launchBytes(w);
+    assert.ok(launchBefore, "the commit wrote the launch record");
+    const sentBefore = sentCount(w);
+
+    const stopped = await handover(w.supervisor, "stop", { reason: "stop between commit and adoption" });
+    assert.ok(!stopped.isError, text(stopped));
+    assert.equal(details(stopped).status, "stop-requested");
+    const afterStop = read(w);
+    assert.equal(afterStop.handover?.phase, "committed", "the stop never commits or rolls back the transfer");
+    // omp: the worker finished before the commit (zero running workers, §4.1 A),
+    // so accounting is final; pi's retained worker kept it `stop_requested`.
+    assert.equal(afterStop.execution.state, "stopped");
+    assert.equal(afterStop.shutdown?.workers.length, 1, "every worker in the inventory has a disposition");
+    assert.equal(afterStop.shutdown?.workers[0]?.workerId, w.worker.workerId, "the disposition names the worker run");
+    assert.equal(launchBytes(w), launchBefore, "the stop cancels nothing and re-mints no launch");
+    assert.equal(sentCount(w), sentBefore, "the stop sends nothing itself");
+
+    // Ticks, a reload, and a second spawn of the agent resend no launch while fenced.
+    w.supervisor.tick();
+    await reloadSupervisor(w);
+    w.supervisor.tick();
+    const resend = await w.supervisor.fire("before_subagent_spawn", { agent: ORCHESTRATOR });
+    assert.equal(resend?.block, true, "no launch is resent while fenced");
+    assert.equal(launchBytes(w), launchBefore);
+    assert.equal(read(w).owner?.launchState, "sending", "the crossed launch is not replayed or rewritten");
+
+    // The committed generation may attach technically, but adoption grants no
+    // dispatch authority and no restart.
+    const fresh = await w.h.addSession({ id: "Fresh", kind: "sub", parent: w.supervisor, agentName: ORCHESTRATOR });
+    w.sessions.push(fresh);
+    const adopted = await fresh.callTool("subagent_adopt", { token: w.token });
+    assert.equal(details(adopted).status, "adopted", text(adopted));
+    assert.match(text(adopted), /Durable stop intent is recorded/);
+    const state = read(w);
+    assert.equal(state.handover?.phase, "adopted");
+    assert.equal(state.execution.state, "stopped");
+    assert.deepEqual(state.execution.history, [], "adoption is never a restart authorization");
+    assert.deepEqual(Object.keys(state.workers), [w.worker.workerId], "no duplicate assignment on adoption");
+
+    // The refusal is specific: the durable stop fence names what remains available.
+    const blocked = await toolCall(fresh, "task", { agent: "mp-worker", task: "fenced dispatch" });
+    assert.equal(blocked?.block, true);
+    assert.match(blocked!.reason, /durable stop intent .*No new dispatch/i);
+    const blockedSpawn = await fresh.fire("before_subagent_spawn", { agent: "mp-worker" });
+    assert.equal(blockedSpawn?.block, true, "the refused dispatch launches nothing");
+    assert.deepEqual(Object.keys(read(w).workers), [w.worker.workerId]);
+
+    // The transfer adopted with no structured mandate: that refusal reason is reported on its own.
+    const mandateView = details(await statusOf(w.supervisor)).continuation.mandate;
+    assert.equal(mandateView.baseline, null, "no mandate baseline was ever recorded");
+    assert.equal(mandateView.gate.status, "missing");
+    assert.equal(mandateView.gate.dispatchAllowed, false);
+    assert.match(mandateView.gate.reasons.join(" "), /No structured mandate baseline/i);
+
+    // The predecessor is retired and fenced; a reload and tick send and launch nothing.
+    const sentAfterAdopt = sentCount(w);
+    await reloadSupervisor(w);
+    w.supervisor.tick();
+    await assertRetiredOwnerFenced(w, w.worker.workerId);
+    assert.equal(typeof JSON.parse(launchBytes(w)!).usedAt, "number", "the token was burned by the one adoption");
+    assert.equal(sentCount(w), sentAfterAdopt, "no launch, restart, resume, steer, or dispatch");
+    assert.equal(read(w).execution.state, "stopped");
+  });
+});
