@@ -9,6 +9,7 @@ import type { Runtime } from "../extension.ts";
 import { completeEstablishment, markEstablishmentSpawn } from "../actions/establish.ts";
 import { contextAgentEnd, contextLifecycle, contextSessionShutdown, contextSessionStart, contextTurnEnd } from "./context.ts";
 import { gateWorkerSpawn } from "./dispatch.ts";
+import { recordOwnerExit } from "./exit-diagnostics.ts";
 import { fence } from "./fence.ts";
 import { gateFreshOwnerLaunch } from "./launch.ts";
 import { recordWorkerLifecycle } from "./lifecycle.ts";
@@ -51,4 +52,4 @@ export type LifecycleHandler = (
  * session's ctx (S2: only the direct parent receives a child's events).
  * Slices append one entry each.
  */
-export const lifecycle: LifecycleHandler[] = [recordWorkerLifecycle, contextLifecycle];
+export const lifecycle: LifecycleHandler[] = [recordWorkerLifecycle, contextLifecycle, recordOwnerExit];
