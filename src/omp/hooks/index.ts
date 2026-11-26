@@ -13,9 +13,9 @@ import { recordOwnerExit } from "./exit-diagnostics.ts";
 import { fence } from "./fence.ts";
 import { claimSupervisorSpawn } from "./launch.ts";
 import { recordWorkerLifecycle } from "./lifecycle.ts";
-import { managedCommitSessionStart, managedTriggerTurnEnd } from "./managed-trigger.ts";
-import { recordRelayResult } from "./relay-result.ts";
-import { startRuntimeErrorNotices } from "./runtime-error.ts";
+import { managedTriggerTurnEnd } from "./managed-trigger.ts";
+import { recordRelayResult, recordStopDelivery, recordStopSending } from "./relay-result.ts";
+import { startSupervisorPoll } from "./supervisor-poll.ts";
 
 export type HookHandler<K extends ExtensionEventName> = (
   event: ExtensionEvents[K],
@@ -30,12 +30,13 @@ export type HookTable = { [K in ExtensionEventName]: HookHandler<K>[] };
  * wins and later handlers are skipped. Slices append one entry each.
  */
 export const hooks: HookTable = {
-  session_start: [completeEstablishment, contextSessionStart, startRuntimeErrorNotices, managedCommitSessionStart],
+  session_start: [completeEstablishment, contextSessionStart, startSupervisorPoll],
   session_shutdown: [contextSessionShutdown],
   turn_end: [contextTurnEnd, managedTriggerTurnEnd],
   agent_end: [contextAgentEnd],
-  tool_call: [fence],
-  tool_result: [recordRelayResult],
+  // fence first: a blocked call never records a stop delivery attempt.
+  tool_call: [fence, recordStopSending],
+  tool_result: [recordRelayResult, recordStopDelivery],
   // claimSupervisorSpawn acts only in main sessions, gateWorkerSpawn only in the current owner.
   before_subagent_spawn: [claimSupervisorSpawn, gateWorkerSpawn],
 };

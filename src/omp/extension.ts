@@ -15,6 +15,7 @@ import type {
 } from "./host.ts";
 import { SUBAGENT_LIFECYCLE_CHANNEL } from "./host.ts";
 import { hooks, lifecycle, type HookHandler } from "./hooks/index.ts";
+import { errorResult } from "./results.ts";
 import { SUBAGENT_ADOPT_PARAMETERS, SUBAGENT_HANDOVER_PARAMETERS, SUBAGENT_READY_PARAMETERS } from "./schema.ts";
 
 /** This session's identity; `sessionFile` is null for unpersisted sessions. */
@@ -37,10 +38,6 @@ const HOOK_EVENTS: readonly ExtensionEventName[] = [
   "tool_result",
   "before_subagent_spawn",
 ];
-
-export function errorResult(text: string): ToolResult {
-  return { content: [{ type: "text", text }], isError: true };
-}
 
 async function runHooks<K extends ExtensionEventName>(
   event: K,

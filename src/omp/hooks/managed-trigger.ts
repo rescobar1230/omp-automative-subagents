@@ -13,39 +13,32 @@
  * owner generation, so a reload or a later turn never re-prepares or re-sends.
  * Supervisor, worker, retired and unmanaged sessions never trigger.
  *
- * Supervisor half: the main session polls on `ctx.setInterval`. For each
- * implementation it supervises, an automatically prepared handover whose
- * durable intent matches the exact current owner (core
+ * Supervisor half: a check of the supervisor poller (`supervisor-poll.ts`).
+ * For each implementation it supervises, an automatically prepared handover
+ * whose durable intent matches the exact current owner (core
  * `contextHandoverTargets`) is committed through D2's `commitPreparedHandover`
  * once `ownerQuiescence` holds. Manual handovers keep the explicit commit step.
  * Every notice goes into the supervisor's own session, deduplicated per
  * session, and a commit is attempted at most once per handover per session.
  */
-import { readdirSync } from "node:fs";
-import { join } from "node:path";
-
 import { CONTEXT_HANDOVER_TOKENS, evaluateManagedHandoverThreshold, resolveContextSample } from "../../core/context-policy.ts";
 import {
   beginHandover,
   contextHandoverTargets,
   isExecutionFenced,
   isTerminalHandoverPhase,
-  readImplementation,
   type ImplementationState,
 } from "../../core/coordination.ts";
 import { commitPreparedHandover } from "../actions/commit.ts";
-import { classifyCaller } from "../caller.ts";
-import type { Runtime } from "../extension.ts";
-import type { ExtensionContext, TimerHandle } from "../host.ts";
 import { ownerQuiescence } from "../quiescence.ts";
 import { findCallerImplementation } from "../registry.ts";
+import { errorMessage } from "../results.ts";
 import type { HookHandler } from "./index.ts";
+import type { SupervisorCheck } from "./supervisor-poll.ts";
 
 export const SUBAGENT_HANDOVER_REQUEST = "subagent_handover_request";
 /** Supervisor notices use pi's `subagent_handover` message type. */
 export const SUBAGENT_HANDOVER_NOTICE = "subagent_handover";
-/** Handover progress changes only at owner turn boundaries; a coarse poll is enough. */
-export const MANAGED_COMMIT_POLL_MS = 5_000;
 
 export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runtime) => {
   const sessionFile = ctx.sessionManager.getSessionFile();
@@ -136,62 +129,24 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
 };
 
 /**
- * Per-session supervisor state, keyed by session file (unique per session;
- * the main agent id is not): sessions on one thread share this module (S6).
- * A repeated `session_start` (reload) replaces the timer through the ctx that
- * created it, but keeps the notice and attempt memory, so a reload never
+ * Per-session supervisor memory, keyed by `sessionKey` (supervisor-poll.ts).
+ * It survives a reload in the same module instance, so a reload never
  * re-sends a notice or re-attempts a commit that this session already tried.
  */
-const pollTimers = new Map<string, { ctx: ExtensionContext; handle: TimerHandle }>();
 const lastNotice = new Map<string, string>();
 const commitAttempts = new Set<string>();
 
-function sessionKey(ctx: ExtensionContext): string {
-  return ctx.sessionManager.getSessionFile() ?? `session:${ctx.sessionManager.getSessionId()}`;
-}
-
-export const managedCommitSessionStart: HookHandler<"session_start"> = (_event, ctx, runtime) => {
-  if (ctx.agent.kind !== "main") return;
-  const key = sessionKey(ctx);
-  const previous = pollTimers.get(key);
-  if (previous) previous.ctx.clearTimer(previous.handle);
-  pollTimers.set(key, {
-    ctx,
-    handle: ctx.setInterval(() => pollAutomaticHandovers(ctx, runtime), MANAGED_COMMIT_POLL_MS),
-  });
-};
-
-function pollAutomaticHandovers(ctx: ExtensionContext, runtime: Runtime): void {
-  let ids: string[];
-  try {
-    ids = readdirSync(join(runtime.coordinationDir, "implementations")).sort();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.error(`[omp-automative-subagents] automatic handover poll: ${String(error)}`);
-    }
-    return;
-  }
-  for (const implementationId of ids) {
-    try {
-      const state = readImplementation(runtime.coordinationDir, implementationId);
-      if (state && classifyCaller(ctx, state) === "supervisor") advanceAutomaticHandover(state, ctx, runtime);
-    } catch (error) {
-      // One unreadable registry must not stop the poll for the others.
-      console.error(`[omp-automative-subagents] automatic handover poll skipped ${implementationId}: ${String(error)}`);
-    }
-  }
-}
-
-function advanceAutomaticHandover(state: ImplementationState, ctx: ExtensionContext, runtime: Runtime): void {
+/** Supervisor poller check: advance one supervised implementation's automatic handover. */
+export const advanceAutomaticHandover: SupervisorCheck = (state, { ctx, runtime, key }) => {
   const handover = state.handover;
   const intent = state.contextHandover;
   // Only the handover the durable intent names takes the automatic path.
   if (!handover || !intent || intent.handoverId !== handover.id) return;
   const implementation = state.implementationId;
   const notify = (kind: string, signature: string, content: string, details: Record<string, unknown> = {}) => {
-    const key = `${sessionKey(ctx)}:${implementation}:${kind}`;
-    if (lastNotice.get(key) === signature) return;
-    lastNotice.set(key, signature);
+    const noticeKey = `${key}:${implementation}:${kind}`;
+    if (lastNotice.get(noticeKey) === signature) return;
+    lastNotice.set(noticeKey, signature);
     try {
       runtime.sendMessage(
         {
@@ -203,7 +158,7 @@ function advanceAutomaticHandover(state: ImplementationState, ctx: ExtensionCont
         { deliverAs: "steer", triggerTurn: true },
       );
     } catch (error) {
-      console.error(`[omp-automative-subagents] automatic handover notice not delivered: ${String(error)}`);
+      console.error(`[omp-automative-subagents] automatic handover notice not delivered: ${errorMessage(error)}`);
     }
   };
 
@@ -265,7 +220,7 @@ function advanceAutomaticHandover(state: ImplementationState, ctx: ExtensionCont
     return;
   }
 
-  const attempt = `${sessionKey(ctx)}:${implementation}:${handover.id}`;
+  const attempt = `${key}:${implementation}:${handover.id}`;
   if (commitAttempts.has(attempt)) return;
   commitAttempts.add(attempt);
   const result = commitPreparedHandover(state, ctx, runtime);
@@ -288,4 +243,4 @@ function advanceAutomaticHandover(state: ImplementationState, ctx: ExtensionCont
       `quiescence.\n\n${text}`,
     { generation: handover.toGeneration, taskCall: result.details?.taskCall },
   );
-}
+};

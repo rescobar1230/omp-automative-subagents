@@ -31,7 +31,7 @@ import {
 import { projectStatus } from "../../core/projection.ts";
 import type { ExtensionContext } from "../host.ts";
 import { cancelResult, performCancel } from "./cancel.ts";
-import { buildContinuation, continuationStatusText, coordinationErrorResult } from "./continuation.ts";
+import { buildContinuation, continuationStatusText, coordinationErrorResult, ownerLaunchText } from "./continuation.ts";
 import type { ActionHandler } from "./index.ts";
 import { assertSupervisorCaller, readAddressedImplementation } from "./mandate.ts";
 
@@ -191,11 +191,12 @@ function report(state: ImplementationState) {
             : state.owner
               ? "No pending handover. Use prepare for an explicit transfer."
               : "No live owner. Workers/events are preserved; establish a replacement only deliberately.";
+  const launch = ownerLaunchText(state);
   return {
     content: [
       {
         type: "text" as const,
-        text: `${continuationStatusText(buildContinuation(state))}\nRecovery: ${recommendation}`,
+        text: `${continuationStatusText(buildContinuation(state))}${launch ? `\n${launch}` : ""}\nRecovery: ${recommendation}`,
       },
     ],
     details: { status: "report", recommendation, ...projectStatus(state) },

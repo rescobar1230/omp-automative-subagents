@@ -22,7 +22,7 @@ import {
 import { classifyCaller } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
-import { buildContinuation, continuationStatusText, coordinationErrorResult } from "./continuation.ts";
+import { buildContinuation, continuationStatusText, coordinationErrorResult, ownerLaunchText } from "./continuation.ts";
 
 /** Owner lease states with exact durable identity; exited/paused leases have none. */
 const LIVE_OWNER_STATUSES: Record<OwnerStatus, boolean> = {
@@ -73,7 +73,9 @@ export async function status(
     const snapshot = projectStatus(state);
     const continuation = buildContinuation(state, typeof params.worktree === "string" ? params.worktree : null);
     return {
-      content: [{ type: "text", text: `${handoverStatusText(snapshot)}\n\n${continuationStatusText(continuation)}` }],
+      content: [
+        { type: "text", text: `${handoverStatusText(snapshot, ownerLaunchText(state))}\n\n${continuationStatusText(continuation)}` },
+      ],
       details: { status: "ok", ...snapshot, continuation },
     };
   } catch (error) {
@@ -106,7 +108,7 @@ function formatOwnerExitDiagnostics(diagnostics: OwnerExitDiagnosticsProjection 
   ].join(", ");
 }
 
-function handoverStatusText(status: ImplementationStatus): string {
+function handoverStatusText(status: ImplementationStatus, launch: string): string {
   const owner = status.owner
     ? `generation ${status.owner.generation}, ${status.owner.status}, session ${status.owner.sessionFile}`
     : "none";
@@ -133,6 +135,7 @@ function handoverStatusText(status: ImplementationStatus): string {
     `Implementation ${status.implementationId}: handover ${status.phase}${status.handoverId ? ` (${status.handoverId})` : ""}`,
     `Execution: ${executionText}`,
     `Owner: ${owner}`,
+    launch,
     status.owner && (status.owner.status === "exited" || status.owner.exitDiagnostics)
       ? `Owner exit: ${formatOwnerExitDiagnostics(status.owner.exitDiagnostics)}`
       : "",

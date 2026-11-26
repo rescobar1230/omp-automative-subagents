@@ -18,13 +18,14 @@ import {
   type VerificationProjection,
 } from "../../core/verification.ts";
 import type { ToolResult } from "../host.ts";
+import { errorMessage } from "../results.ts";
 
 /** pi `coordinationErrorResult`, plus omp's `isError`. */
 export function coordinationErrorResult(error: unknown): ToolResult {
   const message =
     error instanceof CoordinationError
       ? `${error.message}${error.hint ? `\n\n${error.hint}` : ""}`
-      : `Coordination error: ${error instanceof Error ? error.message : String(error)}`;
+      : `Coordination error: ${errorMessage(error)}`;
   return {
     content: [{ type: "text", text: message }],
     details: {
@@ -34,6 +35,24 @@ export function coordinationErrorResult(error: unknown): ToolResult {
     },
     isError: true,
   };
+}
+
+const LAUNCH_STATE_TEXT: Record<string, string> = {
+  pending: "pending (committed, not yet spawned; issue the commit's task call once)",
+  sending: "sending (crossed the spawn boundary, not yet adopted; outcome unknown, never resent)",
+  uncertain: "uncertain (not yet adopted; outcome unknown, never resent)",
+};
+
+/**
+ * The fresh owner's launch state while it is pending or unresolved and not yet
+ * adopted (decisions.md "2026-11-26 — X2 findings F1, F2", F2); empty otherwise.
+ * Core's projections do not carry `launchState`, so it is read from the lease.
+ */
+export function ownerLaunchText(state: ImplementationState): string {
+  const owner = state.owner;
+  if (!owner || owner.status !== "pending_adoption") return "";
+  const text = LAUNCH_STATE_TEXT[owner.launchState];
+  return text ? `Fresh-owner launch (generation ${owner.generation}): ${text}` : "";
 }
 
 export type ContinuationView = ContinuationProjection & {
