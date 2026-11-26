@@ -6,12 +6,12 @@ import type {
   SubagentLifecycleEvent,
 } from "../host.ts";
 import type { Runtime } from "../extension.ts";
-import { completeEstablishment, markEstablishmentSpawn } from "../actions/establish.ts";
+import { completeEstablishment } from "../actions/establish.ts";
 import { contextAgentEnd, contextLifecycle, contextSessionShutdown, contextSessionStart, contextTurnEnd } from "./context.ts";
 import { gateWorkerSpawn } from "./dispatch.ts";
 import { recordOwnerExit } from "./exit-diagnostics.ts";
 import { fence } from "./fence.ts";
-import { gateFreshOwnerLaunch } from "./launch.ts";
+import { claimSupervisorSpawn } from "./launch.ts";
 import { recordWorkerLifecycle } from "./lifecycle.ts";
 import { managedCommitSessionStart, managedTriggerTurnEnd } from "./managed-trigger.ts";
 import { recordRelayResult } from "./relay-result.ts";
@@ -36,9 +36,8 @@ export const hooks: HookTable = {
   agent_end: [contextAgentEnd],
   tool_call: [fence],
   tool_result: [recordRelayResult],
-  // markEstablishmentSpawn acts only in main sessions, gateWorkerSpawn only in the current owner.
-  // gateFreshOwnerLaunch runs first so a blocked launch never marks an establishment reservation.
-  before_subagent_spawn: [gateFreshOwnerLaunch, markEstablishmentSpawn, gateWorkerSpawn],
+  // claimSupervisorSpawn acts only in main sessions, gateWorkerSpawn only in the current owner.
+  before_subagent_spawn: [claimSupervisorSpawn, gateWorkerSpawn],
 };
 
 export type LifecycleHandler = (

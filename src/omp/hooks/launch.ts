@@ -2,8 +2,10 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 
 import { markHandoverLaunchState, readImplementation } from "../../core/coordination.ts";
+import { markEstablishmentSpawn } from "../actions/establish.ts";
 import { classifyCaller } from "../caller.ts";
-import type { BlockResult } from "../host.ts";
+import type { Runtime } from "../extension.ts";
+import type { BeforeSubagentSpawnEvent, BlockResult, ExtensionContext } from "../host.ts";
 import type { HookHandler } from "./index.ts";
 
 function listImplementationIds(coordinationDir: string): string[] {
@@ -16,19 +18,33 @@ function listImplementationIds(coordinationDir: string): string[] {
 }
 
 /**
- * Supervisor-side fresh-owner launch gate (plan §4.2 A, brief item 11). The
- * first spawn of the committed agent crosses the send boundary: the launch is
- * marked `sending` once, through core. Any later spawn of that agent while the
- * launch is `sending`, `sent` or `uncertain` is blocked, so a launch whose
- * outcome is unknown is never replayed. Core also refuses `sending` under a
- * durable stop, which blocks a launch that has not crossed yet. Spawns of other
- * agents, and sessions that supervise nothing, are untouched (invariant 8).
- *
- * Runs before A1's `markEstablishmentSpawn`, so a blocked launch never marks
- * an establishment reservation as spawn-observed.
+ * Supervisor-side spawn claim (plan §4.2 A, §5; brief items 10, 11). One
+ * supervisor spawn is claimed by at most one managed purpose (decisions.md,
+ * 2026-11-26 triage, item 4):
+ * 1. A committed fresh-owner launch of the spawned agent claims it first. The
+ *    first spawn crosses the send boundary: the launch is marked `sending`
+ *    once, through core. Any later spawn of that agent while the launch is
+ *    `sending`, `sent` or `uncertain` is blocked, so a launch whose outcome is
+ *    unknown is never replayed. Core also refuses `sending` under a durable
+ *    stop, which blocks a launch that has not crossed yet.
+ * 2. Only a spawn no launch claimed or blocked may mark an establishment
+ *    reservation as spawn-observed (A1's `markEstablishmentSpawn`).
+ * Spawns of other agents, and sessions that supervise nothing, are untouched
+ * (invariant 8).
  */
-export const gateFreshOwnerLaunch: HookHandler<"before_subagent_spawn"> = (event, ctx, runtime) => {
+export const claimSupervisorSpawn: HookHandler<"before_subagent_spawn"> = (event, ctx, runtime) => {
   if (ctx.agent.kind !== "main") return;
+  const launch = gateFreshOwnerLaunch(event, ctx, runtime);
+  if (launch === "claimed") return;
+  if (launch) return launch;
+  markEstablishmentSpawn(event, ctx, runtime);
+};
+
+function gateFreshOwnerLaunch(
+  event: BeforeSubagentSpawnEvent,
+  ctx: ExtensionContext,
+  runtime: Runtime,
+): BlockResult | "claimed" | null {
   for (const implementationId of listImplementationIds(runtime.coordinationDir)) {
     let state;
     try {
@@ -64,9 +80,10 @@ export const gateFreshOwnerLaunch: HookHandler<"before_subagent_spawn"> = (event
         `Fresh owner launch of implementation "${implementationId}" refused: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    return;
+    return "claimed";
   }
-};
+  return null;
+}
 
 function block(reason: string): BlockResult {
   return { block: true, reason };

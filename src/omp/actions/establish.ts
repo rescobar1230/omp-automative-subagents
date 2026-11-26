@@ -105,6 +105,54 @@ function* openReservations(
   }
 }
 
+/**
+ * This supervisor's open (ownerless) reservation for `agent`, if any. `commit`
+ * refuses while one exists, so a spawn of that agent is never claimed by both
+ * a reservation and a fresh-owner launch (decisions.md, 2026-11-26 triage,
+ * item 4).
+ */
+export function findOpenReservation(
+  ctx: ExtensionContext,
+  coordinationDir: string,
+  agent: string,
+): { implementationId: string; generation: number } | null {
+  for (const { state, reservation } of openReservations(coordinationDir)) {
+    if (reservation.agent !== agent || classifyCaller(ctx, state) !== "supervisor") continue;
+    return { implementationId: state.implementationId, generation: reservation.generation };
+  }
+  return null;
+}
+
+/**
+ * A committed, not yet adopted fresh-owner launch of `agent` in an
+ * implementation this session supervises. While its launch is `pending` its
+ * next spawn belongs to the launch; once `sending`/`sent`/`uncertain`, the
+ * launch gate blocks every further spawn of that agent. Either way a new
+ * reservation could never observe its own spawn, so `establish` for the same
+ * agent is refused until the handover is adopted or cancelled.
+ */
+function findCommittedLaunch(
+  ctx: ExtensionContext,
+  coordinationDir: string,
+  agent: string,
+): { implementationId: string; handoverId: string; launchState: string } | null {
+  for (const implementationId of listImplementationIds(coordinationDir)) {
+    let state: ImplementationState | null;
+    try {
+      state = readImplementation(coordinationDir, implementationId);
+    } catch (error) {
+      console.error(`[omp-automative-subagents] skipped registry ${implementationId}: ${String(error)}`);
+      continue;
+    }
+    const handover = state?.handover;
+    const toOwner = handover?.toOwner;
+    if (!state || handover?.phase !== "committed" || toOwner?.agent !== agent) continue;
+    if (classifyCaller(ctx, state) !== "supervisor") continue;
+    return { implementationId, handoverId: handover.id, launchState: toOwner.launchState };
+  }
+  return null;
+}
+
 function requiredText(params: Record<string, unknown>, key: string): string {
   const value = params[key];
   if (typeof value !== "string" || !value.trim()) {
@@ -149,6 +197,16 @@ export async function establish(
         `Implementation "${implementationId}" is already managed` +
           (existing.owner ? ` (generation ${existing.owner.generation}, ${existing.owner.status}).` : " (reserved, owner not started)."),
         { hint: "Use subagent_handover to replace a live owner." },
+      );
+    }
+    const launch = findCommittedLaunch(ctx, runtime.coordinationDir, agent);
+    if (launch) {
+      throw new CoordinationError(
+        "conflict",
+        `A committed fresh-owner launch of agent "${agent}" is ${launch.launchState} in implementation ` +
+          `"${launch.implementationId}" (handover ${launch.handoverId}); a "${agent}" spawn belongs to that launch, ` +
+          "so no establishment is reserved.",
+        { hint: "Let the fresh owner adopt (or cancel the handover), then establish again." },
       );
     }
     const { generation } = reserveManagedEstablishment({

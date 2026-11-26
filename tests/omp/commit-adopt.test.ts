@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 
@@ -19,6 +19,7 @@ import {
   beginOwnerReplacement,
   cancelHandover,
   claimEventsForDelivery,
+  commitHandover,
   coordinationPaths,
   ensureEvent,
   establishImplementation,
@@ -36,7 +37,7 @@ import {
   type ImplementationState,
   type WorkerRecord,
 } from "../../src/core/coordination.ts";
-import { commitPreparedHandover, launchPath } from "../../src/omp/actions/commit.ts";
+import { commitPreparedHandover, launchPath, placeholderRuntimeId, placeholderSessionFile } from "../../src/omp/actions/commit.ts";
 import type { Runtime } from "../../src/omp/extension.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
@@ -470,6 +471,97 @@ describe("fresh-owner launch gate (before_subagent_spawn, hand 2971, 4143)", () 
     const freshSpawn = await spawn(fresh, "mp-worker");
     assert.equal(freshSpawn?.block, true);
     assert.match(freshSpawn!.reason, /stop/i);
+  });
+});
+
+describe("spawn claim exclusivity between a fresh-owner launch and an establishment (two implementations)", () => {
+  const OTHER = "impl-2";
+
+  function establishOther(agent = AGENT, implementation = OTHER): Promise<ToolResult> {
+    return main.callTool("subagent_handover", { action: "establish", implementation, agent, task: "own impl-2" });
+  }
+
+  function reservationOf(implementation = OTHER): { spawnObservedAt: number | null } {
+    const path = join(coordinationPaths(h.coordinationDir, implementation).implementationDir, "establishment.json");
+    return JSON.parse(readFileSync(path, "utf8"));
+  }
+
+  test("a spawn claimed by a pending fresh-owner launch never marks an establishment reservation", async () => {
+    const reserved = await establishOther();
+    assert.equal(reserved.details?.status, "reserved", text(reserved));
+    // The overlap the actions now refuse, built through core: impl-1's launch
+    // is committed while impl-2's reservation for the same agent is open.
+    const prepared = readyToCommit();
+    const handoverId = prepared.handover!.id;
+    commitHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      isSubagentProcess: false,
+      handoverId,
+      expectedFromGeneration: 1,
+      toOwner: ownerFromInput(
+        {
+          generation: 2,
+          name: placeholderRuntimeId(handoverId),
+          agent: AGENT,
+          runtimeId: placeholderRuntimeId(handoverId),
+          surface: placeholderRuntimeId(handoverId),
+          sessionFile: placeholderSessionFile(h.coordinationDir, IMPL, handoverId),
+          sessionId: null,
+          activityFile: null,
+          contextStateFile: null,
+          task: "fresh owner",
+          loadout: null,
+        },
+        Date.now(),
+        "pending_adoption",
+      ),
+    });
+
+    assert.equal(await spawn(main), undefined, "the launch crosses the gate");
+    assert.equal(registry().owner?.launchState, "sending", "impl-1's launch claimed the spawn");
+    assert.equal(reservationOf().spawnObservedAt, null, "the claimed spawn never also marks impl-2's reservation");
+    await freshOwner();
+    assert.equal(readImplementation(h.coordinationDir, OTHER)?.owner, null, "the fresh owner never becomes impl-2's owner");
+  });
+
+  test("establish is refused while a committed launch for that agent is pending in another supervised implementation", async () => {
+    readyToCommit();
+    const committed = await commit();
+    assert.equal(committed.details?.status, "committed", text(committed));
+
+    const refused = await establishOther();
+    assert.equal(refused.details?.code, "conflict", text(refused));
+    assert.match(text(refused), new RegExp(`${IMPL}.*${AGENT}|${AGENT}.*${IMPL}`));
+    assert.equal(readImplementation(h.coordinationDir, OTHER), null, "a refused establish reserves nothing");
+    const otherAgent = await establishOther("mp-worker", "impl-3");
+    assert.equal(otherAgent.details?.status, "reserved", "another agent is not affected");
+
+    // Once the launch is adopted, the agent is free to establish again.
+    await spawn(main);
+    const fresh = await freshOwner();
+    assert.equal((await adopt(fresh, tokenOf(committed))).details?.status, "adopted");
+    const after = await establishOther();
+    assert.equal(after.details?.status, "reserved", text(after));
+  });
+
+  test("commit is refused while an open reservation for that agent exists", async () => {
+    const reserved = await establishOther();
+    assert.equal(reserved.details?.status, "reserved", text(reserved));
+    readyToCommit();
+    const refused = await commit();
+    assert.equal(refused.details?.code, "conflict", text(refused));
+    assert.match(text(refused), new RegExp(OTHER));
+    assert.equal(registry().handover?.phase, "prepared", "nothing was committed");
+    assert.equal(existsSync(launchPath(h.coordinationDir, IMPL)), false, "no launch record was written");
+
+    // The reservation completes through its own spawn; then commit proceeds.
+    assert.equal(await spawn(main), undefined);
+    await freshOwner("Other");
+    assert.ok(readImplementation(h.coordinationDir, OTHER)?.owner, "impl-2 is established by its own spawn");
+    const committed = await commit();
+    assert.equal(committed.details?.status, "committed", text(committed));
   });
 });
 
