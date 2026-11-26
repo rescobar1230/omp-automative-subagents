@@ -226,27 +226,24 @@ describe("combined scenario 8: unknown-cause owner exit during a prepared handov
     assert.equal(f.supervisor.sent.length, 0, "the supervisor is told nothing that implies a resume");
   });
 
-  it(
-    "the same exit explained by a durable stop changes only the explanation, never the authority",
-    {
-      todo:
-        "finding F1: after action=stop and an owner lifecycle exit, exitDiagnostics.expected is null, not true; " +
-        "omp never records the owner stop delivery (execution.shutdown stays null), so core expectedOwnerExit " +
-        "cannot explain the exit (src/omp/actions/stop.ts)",
-    },
-    async () => {
-      const f = await managedOwner();
-      const stopped = await handover(f.supervisor, "stop", { reason: "operator stop" });
-      assert.equal(stopped.details?.status, "stop-requested", text(stopped));
-      await lifecycle(f.h, f.owner, "aborted");
-      const exited = state(f.h);
-      assert.equal(exited.owner?.status, "exited");
-      assert.equal(ownerDispatch(exited).allowed, false);
-      const status = await statusOf(f.supervisor);
-      assert.equal(exited.owner?.exitDiagnostics?.expected, true, "durable stop intent explains this exit");
-      assert.match(text(status), /expected yes/);
-    },
-  );
+  it("the same exit explained by a durable stop changes only the explanation, never the authority", async () => {
+    const f = await managedOwner();
+    const stopped = await handover(f.supervisor, "stop", { reason: "operator stop" });
+    assert.equal(stopped.details?.status, "stop-requested", text(stopped));
+    // The supervisor relays the returned instruction with its own `write`;
+    // that call and its result are the stop delivery evidence (F1).
+    const instruction = stopped.details?.instruction as { tool: string; path: string; content: string };
+    const write = { toolName: instruction.tool, toolCallId: "tc-stop", input: { path: instruction.path, content: instruction.content } };
+    assert.equal(await f.supervisor.fire("tool_call", write), undefined, "the supervisor's stop write is not fenced");
+    await f.supervisor.fire("tool_result", { ...write, content: [{ type: "text", text: "sent" }], isError: false });
+    await lifecycle(f.h, f.owner, "aborted");
+    const exited = state(f.h);
+    assert.equal(exited.owner?.status, "exited");
+    assert.equal(ownerDispatch(exited).allowed, false);
+    const status = await statusOf(f.supervisor);
+    assert.equal(exited.owner?.exitDiagnostics?.expected, true, "durable stop intent explains this exit");
+    assert.match(text(status), /expected yes/);
+  });
 });
 
 describe("combined scenario 9: pre-transfer cancel, then reload", () => {

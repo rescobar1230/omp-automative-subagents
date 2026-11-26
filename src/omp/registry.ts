@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { readImplementation, type ImplementationState, type OwnerLease } from "../core/coordination.ts";
 import { classifyCaller, holdsLease, type CallerClass } from "./caller.ts";
 import type { ExtensionContext } from "./host.ts";
+import { errorMessage } from "./extension.ts";
 
 export interface CallerImplementation {
   state: ImplementationState;
@@ -46,11 +47,41 @@ export function findCallerImplementation(
   return null;
 }
 
-function listImplementationIds(coordinationDir: string): string[] {
+/**
+ * Every implementation id under `<coordinationDir>/implementations`, sorted.
+ * A missing directory means no implementations; any other error rethrows.
+ */
+export function listImplementationIds(coordinationDir: string): string[] {
   try {
     return readdirSync(join(coordinationDir, "implementations")).sort();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
+  }
+}
+
+/**
+ * The registries this session supervises (`classifyCaller` = supervisor), in
+ * sorted id order.
+ *
+ * Per-registry error policy: an unreadable registry is logged with `purpose`
+ * and skipped. It is never treated as this session's, and it never stops the
+ * scan of the others; `status`/`recover` surface it. A failure to list the
+ * implementations directory itself rethrows (`listImplementationIds`).
+ */
+export function* supervisedImplementations(
+  ctx: ExtensionContext,
+  coordinationDir: string,
+  purpose: string,
+): Generator<ImplementationState> {
+  for (const implementationId of listImplementationIds(coordinationDir)) {
+    let state: ImplementationState | null;
+    try {
+      state = readImplementation(coordinationDir, implementationId);
+    } catch (error) {
+      console.error(`[omp-automative-subagents] ${purpose} skipped registry ${implementationId}: ${errorMessage(error)}`);
+      continue;
+    }
+    if (state && classifyCaller(ctx, state) === "supervisor") yield state;
   }
 }

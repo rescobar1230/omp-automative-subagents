@@ -14,7 +14,7 @@ import { fence } from "./fence.ts";
 import { claimSupervisorSpawn } from "./launch.ts";
 import { recordWorkerLifecycle } from "./lifecycle.ts";
 import { managedCommitSessionStart, managedTriggerTurnEnd } from "./managed-trigger.ts";
-import { recordRelayResult } from "./relay-result.ts";
+import { recordRelayResult, recordStopDelivery, recordStopSending } from "./relay-result.ts";
 import { startRuntimeErrorNotices } from "./runtime-error.ts";
 
 export type HookHandler<K extends ExtensionEventName> = (
@@ -34,8 +34,9 @@ export const hooks: HookTable = {
   session_shutdown: [contextSessionShutdown],
   turn_end: [contextTurnEnd, managedTriggerTurnEnd],
   agent_end: [contextAgentEnd],
-  tool_call: [fence],
-  tool_result: [recordRelayResult],
+  // fence first: a blocked call never records a stop delivery attempt.
+  tool_call: [fence, recordStopSending],
+  tool_result: [recordRelayResult, recordStopDelivery],
   // claimSupervisorSpawn acts only in main sessions, gateWorkerSpawn only in the current owner.
   before_subagent_spawn: [claimSupervisorSpawn, gateWorkerSpawn],
 };

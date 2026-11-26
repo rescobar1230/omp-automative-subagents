@@ -213,6 +213,32 @@ describe("durable supervisor stop", () => {
     assert.equal(current.execution.stop?.reason, "unreachable owner");
     assert.equal(current.owner?.status, "active", "stop does not fabricate an owner exit");
   });
+
+  test("records the supervisor's stop write as delivery evidence once: sending, then failed with the error text", async () => {
+    establish(h, main, owner.agentId, owner.sessionFile);
+    const unrelated = { toolName: "write", toolCallId: "tc-other", input: { path: "agent://Orch", content: "hi" } };
+    await main.fire("tool_call", unrelated);
+    assert.equal(registry(h).execution.shutdown, null, "a write before any stop is not stop evidence");
+
+    const stopped = await main.callTool("subagent_handover", { action: "stop", implementation: IMPL, reason: "operator stop" });
+    const instruction = stopped.details?.instruction as Instruction;
+    const write = { toolName: "write", toolCallId: "tc-stop", input: { path: instruction.path, content: instruction.content } };
+    assert.equal(await main.fire("tool_call", write), undefined);
+    const sending = registry(h).execution.shutdown;
+    assert.equal(sending?.state, "sending", "sending is durable before the write runs");
+    assert.equal(sending?.targetSessionFile, owner.sessionFile);
+
+    await main.fire("tool_result", { ...write, content: [{ type: "text", text: "agent Orch not found" }], isError: true });
+    const failed = registry(h).execution.shutdown;
+    assert.equal(failed?.state, "failed");
+    assert.equal(failed?.error, "agent Orch not found");
+
+    // A second write to the owner never overwrites the recorded outcome.
+    const again = { ...write, toolCallId: "tc-stop-2" };
+    await main.fire("tool_call", again);
+    await main.fire("tool_result", { ...again, content: [{ type: "text", text: "sent" }], isError: false });
+    assert.deepEqual(registry(h).execution.shutdown, failed, "at most one delivery record per stop");
+  });
 });
 
 describe("shutdown accounting through the stop action", () => {

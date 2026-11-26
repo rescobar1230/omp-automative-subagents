@@ -4,6 +4,7 @@ import { defaultCoordinationDir } from "../core/coordination.ts";
 import type { OwnerIdentity } from "../core/owner-identity.ts";
 import { ACTIONS, actions, ownerTools, type Action, type ActionHandler, type OwnerTool } from "./actions/index.ts";
 import type {
+  BlockResult,
   ExtensionAPI,
   ExtensionContext,
   ExtensionEventName,
@@ -40,6 +41,16 @@ const HOOK_EVENTS: readonly ExtensionEventName[] = [
 
 export function errorResult(text: string): ToolResult {
   return { content: [{ type: "text", text }], isError: true };
+}
+
+/** A hook's block decision with the reason the model sees. */
+export function block(reason: string): BlockResult {
+  return { block: true, reason };
+}
+
+/** The message of a thrown value, for logs and refusal text. */
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 async function runHooks<K extends ExtensionEventName>(
