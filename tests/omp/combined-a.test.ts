@@ -1,0 +1,322 @@
+/**
+ * Combined cross-feature scenarios 1–7 (issue #28, slice X1), ported from pi
+ * `test/phase3-combined.test.mjs` 159–755 at 747e11b.
+ *
+ * Each scenario combines two or more durable controls (stop fence, handover
+ * prepare/commit/adoption, retired-owner fence, mandate reconciliation,
+ * verification ledger, shutdown accounting, reload) and asserts the combined
+ * outcome black-box. Scenarios are named `combined scenario N: …` so TAP
+ * output names every one of them.
+ *
+ * Seam (user-confirmed, waves 2–4): the `tests/omp/harness.ts` fake host.
+ * Actions are called through `callTool`, hooks through `fire`, worker
+ * inventory through `emitLifecycle`, polls through `tick()`, and messages are
+ * observed through captured `sent`. Only the initial establishment is built
+ * through `src/core`. A supervisor reload is a fresh `session_start` in the
+ * same session; a lost owner process is a new module instance (`instance: 2`)
+ * on the same session file.
+ *
+ * omp has no panes, no pane send, and no launch command: pi's `proc.closed`,
+ * `proc.steers` and `proc.commands` assertions are replaced by the retired
+ * owner's fence, captured `sent` in every session, the actions' `write
+ * agent://` instructions, the owner's relay claims, and the launch record.
+ * The per-scenario list is in the slice report (`reports/x1.md`).
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { setImmediate } from "node:timers/promises";
+
+import { getSubagentActivityFile } from "../../src/core/activity.ts";
+import {
+  establishImplementation,
+  ownerFromInput,
+  readImplementation,
+  type ImplementationState,
+  type ShutdownManifest,
+  type WorkerRecord,
+} from "../../src/core/coordination.ts";
+import { launchPath } from "../../src/omp/actions/commit.ts";
+import type { ToolResult } from "../../src/omp/host.ts";
+import { createHarness, type FakeSession, type Harness } from "./harness.ts";
+
+const IMPL = "impl-1";
+const ORCHESTRATOR = "mp-orchestrator";
+
+// ── Fixtures ────────────────────────────────────────────────────────────────
+
+interface World {
+  h: Harness;
+  supervisor: FakeSession;
+  owner: FakeSession;
+  /** Every session of this world, for "nothing was sent anywhere" checks. */
+  sessions: FakeSession[];
+}
+
+let harnesses: Harness[] = [];
+afterEach(() => {
+  for (const h of harnesses) h.dispose();
+  harnesses = [];
+});
+
+/**
+ * A managed implementation with a generation-1 owner (invariant 2: runtimeId
+ * and surface are the omp agent id; the activity file is the one the owner's
+ * own recorder writes, invariant 7).
+ */
+async function managed(): Promise<World> {
+  const h = await createHarness();
+  harnesses.push(h);
+  const supervisor = await h.addSession({ id: "main", kind: "main" });
+  const owner = await h.addSession({ id: "Orch", kind: "sub", parent: supervisor, agentName: ORCHESTRATOR });
+  establishImplementation({
+    coordinationDir: h.coordinationDir,
+    implementationId: IMPL,
+    supervisorSessionId: supervisor.sessionId,
+    supervisorSessionFile: supervisor.sessionFile,
+    owner: ownerFromInput(
+      {
+        generation: 1,
+        name: owner.agentName,
+        agent: ORCHESTRATOR,
+        runtimeId: owner.agentId,
+        surface: owner.agentId,
+        sessionFile: owner.sessionFile,
+        sessionId: owner.sessionId,
+        activityFile: getSubagentActivityFile(dirname(owner.sessionFile), owner.agentId),
+        contextStateFile: null,
+        task: "Approved brief: build the thing",
+        loadout: null,
+        ownerIdentity: { agentId: owner.agentId, sessionFile: owner.sessionFile, runtimeId: "rt-owner" },
+      },
+      Date.now(),
+    ),
+  });
+  return { h, supervisor, owner, sessions: [supervisor, owner] };
+}
+
+/** A running worker as B2 records it: a child of the owner whose `started` lifecycle event the owner received. */
+async function startWorker(w: World, name = "W", agentName = "mp-worker") {
+  const session = await w.h.addSession({ id: `${w.owner.agentId}.${name}`, kind: "sub", parent: w.owner, agentName });
+  w.sessions.push(session);
+  w.h.emitLifecycle(session, "started");
+  await setImmediate();
+  const worker = read(w).workers[session.agentId];
+  assert.ok(worker, `${name} is registered`);
+  assert.equal(worker.status, "running");
+  return { session, worker };
+}
+
+/** pi `managedOwnerWithWorker`: the owner runs one live worker. */
+async function ownerWithLiveWorker() {
+  const w = await managed();
+  const { session: workerSession, worker } = await startWorker(w);
+  return { ...w, workerSession, worker };
+}
+
+/** The worker's terminal lifecycle event reaches its direct parent, the owner. */
+async function finishWorker(w: World, workerSession: FakeSession): Promise<void> {
+  w.h.emitLifecycle(workerSession, "completed");
+  await setImmediate();
+}
+
+function read(w: Pick<World, "h">): ImplementationState {
+  const state = readImplementation(w.h.coordinationDir, IMPL);
+  assert.ok(state, "registry exists");
+  return state;
+}
+
+function readManifest(w: Pick<World, "h">): ShutdownManifest {
+  const path = join(w.h.coordinationDir, "implementations", IMPL, "shutdown-manifest.json");
+  return JSON.parse(readFileSync(path, "utf8")) as ShutdownManifest;
+}
+
+function handover(session: FakeSession, action: string, params: Record<string, unknown> = {}): Promise<ToolResult> {
+  return session.callTool("subagent_handover", { action, implementation: IMPL, ...params });
+}
+
+function text(result: ToolResult): string {
+  return result.content.map((part) => part.text).join("\n");
+}
+
+/** Untyped `details` access; each test asserts `status` or `code` before relying on a field. */
+type Loose = any;
+function details(result: ToolResult): Loose {
+  return result.details ?? {};
+}
+
+async function statusOf(session: FakeSession, params: Record<string, unknown> = {}) {
+  const status = await handover(session, "status", params);
+  assert.ok(!status.isError, text(status));
+  return status;
+}
+
+function sentCount(w: World): number {
+  return w.sessions.reduce((total, session) => total + session.sent.length, 0);
+}
+
+let toolCallSeq = 0;
+function toolCall(session: FakeSession, toolName: string, input: Record<string, unknown>, toolCallId?: string) {
+  toolCallSeq += 1;
+  return session.fire("tool_call", { toolName, toolCallId: toolCallId ?? `tc-${toolCallSeq}`, input });
+}
+
+/**
+ * The owner relays the stop to a worker: `write agent://<worker>` through the
+ * fence (one claim per run), then, when `complete`, the same call's
+ * `tool_result`, which records the outcome.
+ */
+async function relayStop(owner: FakeSession, workerId: string, complete = true) {
+  toolCallSeq += 1;
+  const toolCallId = `relay-${toolCallSeq}`;
+  const input = { path: `agent://${workerId}`, content: "STOP REQUESTED: stop and preserve your work." };
+  const decision = await owner.fire("tool_call", { toolName: "write", toolCallId, input });
+  if (!decision && complete) {
+    await owner.fire("tool_result", { toolName: "write", toolCallId, input, content: [{ type: "text", text: "sent" }], isError: false });
+  }
+  return decision;
+}
+
+/** Supervisor reload: a fresh `session_start` in the same session (user-confirmed seam). */
+async function reloadSupervisor(w: World): Promise<void> {
+  await w.supervisor.fire("session_start", {});
+}
+
+function launchBytes(w: World): string | null {
+  const path = launchPath(w.h.coordinationDir, IMPL);
+  return existsSync(path) ? readFileSync(path, "utf8") : null;
+}
+
+function tokenOf(result: ToolResult): string {
+  const task = String(details(result).taskCall?.task ?? "");
+  const token = /subagent_adopt \{"token":"([^"]+)"\}/.exec(task)?.[1];
+  assert.ok(token, `the commit carries the launch token: ${text(result)}`);
+  return token;
+}
+
+/**
+ * pi `transferredFixture`, driven through the actions: prepare, the owner's
+ * `subagent_ready`, owner quiescence (`agent_end` after the ack), commit, and
+ * the supervisor's launch crossing its spawn gate. `adopted` then starts the
+ * fresh owner and adopts with the token.
+ *
+ * Deliberate omp difference (plan §4.1 A): commit requires zero running
+ * workers, because a worker's completion reaches only the session that spawned
+ * it. pi retained a live worker across the transfer; here the worker finishes
+ * before the commit, and the fixture checks that the commit waited for it.
+ */
+async function transferred(stage: "committed" | "adopted") {
+  const w = await ownerWithLiveWorker();
+  const prepared = await handover(w.supervisor, "prepare", { reason: "fresh context" });
+  assert.equal(details(prepared).status, "prepared", text(prepared));
+  const handoverId: string = details(prepared).handoverId;
+  const ready = await w.owner.callTool("subagent_ready", {
+    handover_id: handoverId,
+    generation: 1,
+    checkpoint: "# Checkpoint\n\n- stage: test\n- pending: finish",
+  });
+  assert.equal(details(ready).status, "acknowledged", text(ready));
+  await w.owner.fire("agent_end", {});
+
+  const waiting = await handover(w.supervisor, "commit");
+  assert.equal(details(waiting).code, "not-ready", "a running worker keeps the transfer from committing");
+  await finishWorker(w, w.workerSession);
+  assert.equal(read(w).workers[w.worker.workerId]?.status, "finished");
+
+  const committed = await handover(w.supervisor, "commit");
+  assert.equal(details(committed).status, "committed", text(committed));
+  const token = tokenOf(committed);
+  assert.equal(await w.supervisor.fire("before_subagent_spawn", { agent: ORCHESTRATOR }), undefined, "the launch crosses once");
+  assert.equal(read(w).owner?.launchState, "sending");
+  const committedState = read(w);
+  assert.equal(committedState.handover?.phase, "committed");
+  if (stage === "committed") return { ...w, handoverId, token, committedState, fresh: null };
+
+  const fresh = await w.h.addSession({ id: "Fresh", kind: "sub", parent: w.supervisor, agentName: ORCHESTRATOR });
+  w.sessions.push(fresh);
+  const adopted = await fresh.callTool("subagent_adopt", { token });
+  assert.equal(details(adopted).status, "adopted", text(adopted));
+  const state = read(w);
+  assert.equal(state.handover?.phase, "adopted");
+  assert.equal(state.owner?.status, "active");
+  assert.equal(state.owner?.generation, 2);
+  assert.equal(state.owner?.sessionFile, fresh.sessionFile);
+  return { ...w, handoverId, token, committedState, fresh };
+}
+
+/** The retired generation-1 owner gets no authority back: every mutating or dispatch tool is fenced as stale. */
+async function assertRetiredOwnerFenced(w: World, workerId: string): Promise<void> {
+  for (const [tool, input] of [
+    ["task", { agent: "mp-worker" }],
+    ["write", { path: `agent://${workerId}`, content: "resume" }],
+    ["bash", { command: "echo" }],
+  ] as const) {
+    const blocked = await toolCall(w.owner, tool, input);
+    assert.equal(blocked?.block, true, `${tool} is fenced for the retired owner`);
+    assert.match(blocked!.reason, /generation \(1\) is no longer the owner/);
+  }
+  assert.equal((await w.owner.fire("before_subagent_spawn", { agent: "mp-worker" }))?.block, true);
+}
+
+// ── Scenarios ───────────────────────────────────────────────────────────────
+
+describe("combined scenario 1: adoption, durable stop, supervisor reload", () => {
+  it("keeps the retired owner fenced and unwoken while stopped, leaves stop accounting intact, and continues nothing", async () => {
+    const w = await transferred("adopted");
+    const fresh = w.fresh!;
+    assert.notEqual(fresh.sessionFile, w.owner.sessionFile, "the replacement is its own session");
+    assert.equal(read(w).previousOwners.at(-1)?.sessionFile, w.owner.sessionFile, "the outgoing owner is retired");
+    const ownerSentBefore = w.owner.sent.length;
+    const launchBefore = launchBytes(w);
+
+    // 1. Durable stop of the adopted implementation: every worker has terminal evidence.
+    const stopped = await handover(w.supervisor, "stop", { reason: "combined tracer stop" });
+    assert.ok(!stopped.isError, text(stopped));
+    assert.equal(details(stopped).status, "stop-requested");
+    assert.equal(details(stopped).execution.state, "stopped", "every worker has terminal evidence");
+    assert.equal(details(stopped).instruction.path, "agent://Fresh", "the stop addresses the adopted owner only");
+    assert.deepEqual(details(stopped).workersToStop, [], "no running worker is messaged");
+
+    const before = read(w);
+    const manifestBefore = readManifest(w);
+    assert.equal(manifestBefore.kind, "final", "the stop is fully accounted");
+    const sentBefore = sentCount(w);
+
+    // 2. Supervisor reload, then the supervisor's polls.
+    await reloadSupervisor(w);
+    w.supervisor.tick();
+    await assertRetiredOwnerFenced(w, w.worker.workerId);
+    assert.equal(w.owner.sent.length, ownerSentBefore, "the retired owner gets no wake");
+
+    // 3. Stop authority and worker accounting are untouched by the reload.
+    const reloaded = read(w);
+    assert.equal(reloaded.execution.state, "stopped");
+    assert.deepEqual(reloaded.execution, before.execution, "no stop provenance, shutdown evidence, or restart history changes");
+    assert.deepEqual(reloaded.shutdown, before.shutdown, "worker accounting is unchanged");
+    assert.deepEqual(reloaded.workers, before.workers, "no worker is restarted or re-run");
+    assert.equal(reloaded.revision, before.revision, "the reload and the tick write nothing");
+    const manifestAfter = readManifest(w);
+    assert.equal(manifestAfter.kind, "final");
+    assert.deepEqual(manifestAfter.workerDispositions, manifestBefore.workerDispositions);
+    assert.deepEqual(manifestAfter.unresolvedWorkerIds, []);
+    assert.equal(manifestAfter.derivedFrom.registryRevision, before.revision);
+
+    // 4. Status while stopped keeps the stop and the handover apart.
+    const status = await statusOf(w.supervisor);
+    assert.equal(details(status).execution.state, "stopped");
+    assert.equal(details(status).phase, "adopted");
+    assert.match(text(status), /^Execution: stopped /m);
+    assert.match(text(status), /Worker accounting: final \(all workers terminal\)/);
+
+    // 5. A second tick continues nothing: no launch, no message, no write.
+    w.supervisor.tick();
+    assert.equal(read(w).revision, before.revision, "the repeat tick changes no accounting");
+    assert.equal(launchBytes(w), launchBefore, "no launch, restart, or resume while stopped");
+    assert.equal(sentCount(w), sentBefore, "no steer or dispatch while stopped");
+    const freshTask = await toolCall(fresh, "task", { agent: "mp-worker" });
+    assert.equal(freshTask?.block, true, "the adopted owner is fenced by the stop");
+    assert.match(freshTask!.reason, /durable stop intent/);
+  });
+});
