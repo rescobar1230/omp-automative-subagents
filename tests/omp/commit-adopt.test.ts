@@ -566,7 +566,7 @@ describe("spawn claim exclusivity between a fresh-owner launch and an establishm
 });
 
 describe("subagent_adopt (hand 433, 740, 1019, 1112, 1573, 1712, 2137, 2285)", () => {
-  test("adopts the launched session, binds its identity, burns the token, and delivers pending evidence (hand 433)", async () => {
+  test("adopts the launched session, binds its identity, burns the token, and marks the fenced result delivered (hand 433)", async () => {
     const prepared = readyToCommit();
     // Evidence recorded during the fenced window waits for the new owner.
     ensureEvent({
@@ -604,8 +604,13 @@ describe("subagent_adopt (hand 433, 740, 1019, 1112, 1573, 1712, 2137, 2285)", (
     assert.equal(state.runtimeError, null);
     assert.equal(typeof launchRecord().usedAt, "number", "the token is burned");
 
-    const delivered = claimEventsForDelivery({ coordinationDir: h.coordinationDir, implementationId: IMPL, generation: 2 });
-    assert.deepEqual(delivered.map((entry) => entry.event.id), ["result:Orch.W:run-1"]);
+    // omp delivered the result natively; adoption lifts the fence, so the
+    // ledger records it as delivered to the adopted generation.
+    const event = state.events.find((entry) => entry.id === "result:Orch.W:run-1");
+    assert.equal(event?.state, "delivered");
+    assert.equal(event?.lastDeliveredGeneration, 2);
+    assert.deepEqual(fresh.sent, [], "the drain re-injects nothing");
+    assert.deepEqual(claimEventsForDelivery({ coordinationDir: h.coordinationDir, implementationId: IMPL, generation: 2 }), []);
 
     const replay = await adopt(fresh, token);
     assert.equal(replay.details?.code, "forbidden");

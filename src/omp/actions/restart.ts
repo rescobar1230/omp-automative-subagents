@@ -11,6 +11,7 @@
  */
 import { CoordinationError, restartExecution, type ImplementationState } from "../../core/coordination.ts";
 import { projectStatus } from "../../core/projection.ts";
+import { markResultsDelivered } from "../delivery.ts";
 import { buildContinuation, continuationStatusText, coordinationErrorResult } from "./continuation.ts";
 import type { ActionHandler } from "./index.ts";
 import { assertSupervisorCaller, readAddressedImplementation } from "./mandate.ts";
@@ -68,6 +69,8 @@ export const restart: ActionHandler = async (params, ctx, runtime) => {
       reason: (params.reason as string | undefined) ?? "",
     });
     const authorization = restarted.authorization;
+    // Execution runs again: results omp delivered while stopped are drained (delivery.ts).
+    markResultsDelivered(restarted.state);
     const owner = restarted.state.owner;
     const instruction: StopInstruction | null =
       owner?.status === "active"

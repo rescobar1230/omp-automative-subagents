@@ -14,6 +14,7 @@ import {
   type ImplementationState,
 } from "../../core/coordination.ts";
 import { projectStatus } from "../../core/projection.ts";
+import { markResultsDelivered } from "../delivery.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
 import { coordinationErrorResult } from "./continuation.ts";
 import type { ActionHandler } from "./index.ts";
@@ -53,6 +54,8 @@ export function performCancel(
     isSubagentProcess: false,
     handoverId,
   });
+  // The restored lease may deliver again unless stopped or exited (delivery.ts).
+  markResultsDelivered(cancelled);
   const owner = cancelled.owner;
   // A synthesized exited-owner recovery has no live owner, and resuming a dead
   // lease would resurrect it. A stopped implementation is never told to resume.

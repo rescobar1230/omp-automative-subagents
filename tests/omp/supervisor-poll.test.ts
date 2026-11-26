@@ -9,7 +9,16 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 
-import { establishImplementation, ownerFromInput, recordRuntimeError } from "../../src/core/coordination.ts";
+import {
+  beginHandover,
+  cancelHandover,
+  ensureEvent,
+  establishImplementation,
+  ownerFromInput,
+  readImplementation,
+  recordRuntimeError,
+  requestStop,
+} from "../../src/core/coordination.ts";
 import type { TimerHandle } from "../../src/omp/host.ts";
 import { SUPERVISOR_POLL_MS } from "../../src/omp/hooks/supervisor-poll.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
@@ -56,6 +65,19 @@ function recordFault(h: Harness, owner: FakeSession, message: string): void {
 
 function runtimeNotices(session: FakeSession) {
   return session.sent.filter((entry) => /Managed runtime error/.test(entry.message.content));
+}
+
+function pendingResult(h: Harness, id: string): void {
+  ensureEvent({
+    coordinationDir: h.coordinationDir,
+    implementationId: IMPL,
+    expectedGeneration: 1,
+    event: { id, kind: "result", workerId: "Orch.W", name: "W", runId: id, ownerGeneration: 1, payload: { status: "completed" } },
+  });
+}
+
+function eventState(h: Harness, id: string): string | undefined {
+  return readImplementation(h.coordinationDir, IMPL)?.events.find((event) => event.id === id)?.state;
 }
 
 describe("supervisor poller", () => {
@@ -112,5 +134,44 @@ describe("supervisor poller", () => {
     writeFileSync(join(h.coordinationDir, "implementations"), "not a directory");
     assert.doesNotThrow(() => main.tick());
     assert.equal(main.sent.length, 0);
+  });
+
+  test("each tick marks results delivered once the owner may deliver again, and never while stopped", () => {
+    establish(h, main, owner);
+    const prepared = beginHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      isSubagentProcess: false,
+    });
+    pendingResult(h, "result:Orch.W:fenced");
+    main.tick();
+    assert.equal(eventState(h, "result:Orch.W:fenced"), "pending", "a prepared handover fences delivery");
+
+    // A transition observed only through the registry (no action of this session).
+    cancelHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      isSubagentProcess: false,
+      handoverId: prepared.handover!.id,
+    });
+    assert.equal(eventState(h, "result:Orch.W:fenced"), "pending");
+    main.tick();
+    assert.equal(eventState(h, "result:Orch.W:fenced"), "delivered", "the tick drains the result");
+    assert.equal(owner.sent.length, 0, "the drain re-injects nothing");
+
+    requestStop({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+      isSubagentProcess: false,
+    });
+    pendingResult(h, "result:Orch.W:stopped");
+    const before = readImplementation(h.coordinationDir, IMPL)!.revision;
+    main.tick();
+    assert.equal(eventState(h, "result:Orch.W:stopped"), "pending", "a stop keeps the result pending");
+    assert.equal(readImplementation(h.coordinationDir, IMPL)!.revision, before, "a fenced tick writes nothing");
   });
 });

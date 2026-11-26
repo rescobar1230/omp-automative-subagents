@@ -34,6 +34,7 @@ import {
 } from "../actions/commit.ts";
 import { coordinationErrorResult } from "../actions/continuation.ts";
 import type { ActionHandler } from "../actions/index.ts";
+import { markResultsDelivered } from "../delivery.ts";
 import type { ExtensionContext } from "../host.ts";
 import { listImplementationIds } from "../registry.ts";
 import { errorMessage } from "../results.ts";
@@ -171,6 +172,8 @@ export const adopt: ActionHandler = async (params, ctx, runtime) => {
     }
     if (adopted.state.runtimeError) clearRuntimeError(identity);
     writeLaunchRecord(coordinationDir, { ...record, usedAt: runtime.now() });
+    // The adopted owner may deliver unless stopped (delivery.ts).
+    markResultsDelivered(adopted.state);
 
     const handover = adopted.state.handover!;
     const fenced = adopted.state.execution.state !== "running";
