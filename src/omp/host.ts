@@ -127,7 +127,12 @@ export interface SubagentLifecycleEvent {
   /** Dotted child id; the parent id is the prefix. */
   id: string;
   agent: string;
-  parentToolCallId: string;
+  /**
+   * The parent's `task` tool call that spawned this run. A revived run (after
+   * `write agent://`) may repeat the original call id or carry none at all,
+   * and so may its terminal event (lifecycle probe, 2026-11-26).
+   */
+  parentToolCallId?: string;
   detached: boolean;
   agentSource: string;
   /**

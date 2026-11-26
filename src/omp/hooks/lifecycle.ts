@@ -21,10 +21,14 @@ export const recordWorkerLifecycle: LifecycleHandler = (event, ctx, runtime) => 
     const coordinationDir = runtime.coordinationDir;
     const implementationId = found.state.implementationId;
     const generation = found.state.owner.generation;
-    const runId = event.parentToolCallId;
+    const known = found.state.workers[event.id];
+    // A revived run (after `write agent://`) may carry no parent tool call;
+    // it then continues the worker's recorded run (lifecycle probe, run B).
+    // An unknown child without a call id has no run to record.
+    const runId = event.parentToolCallId ?? known?.runId;
+    if (!runId) return;
     // The worker's own name is the last segment of its dotted omp id (S2).
     const name = event.id.slice(event.id.lastIndexOf(".") + 1);
-    const known = found.state.workers[event.id];
     if (event.status === "started") {
       if (known) {
         // A new run of a known worker: update the run in place. Unlike
