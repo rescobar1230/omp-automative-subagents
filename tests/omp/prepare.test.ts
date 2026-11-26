@@ -19,6 +19,7 @@ import {
   beginHandover,
   canDispatch,
   claimEventsForDelivery,
+  claimWorkerShutdownSend,
   commitHandover,
   coordinationPaths,
   ensureEvent,
@@ -36,6 +37,7 @@ import {
   type WorkerRecord,
 } from "../../src/core/coordination.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
+import { noteRelayClaim } from "../../src/omp/hooks/relay-result.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
 const IMPL = "impl-1";
@@ -887,5 +889,99 @@ describe("persistence recovery", () => {
     const restored = await handover(main, "recover", { mode: "restore-backup", confirm: true });
     assert.equal(details(restored).status, "restored", text(restored));
     assert.equal(registry(h).owner?.loadout, null);
+  });
+});
+
+describe("relay delivery outcome", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let owner: FakeSession;
+  let worker: FakeSession;
+  let record: WorkerRecord;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    owner = await h.addSession({ id: "Orch", kind: "sub", parent: main, agentName: "mp-orchestrator" });
+    establish(h, main, owner);
+    worker = await h.addSession({ id: "Orch.W1", kind: "sub", parent: owner, agentName: "mp-worker" });
+    record = registerRunningWorker(h, worker);
+    requestStop({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+      isSubagentProcess: false,
+    });
+  });
+  afterEach(() => h.dispose());
+
+  /** What the fence does on an allowed relay: claim the send, then note the tool call. */
+  function claimRelay(toolCallId: string) {
+    const claim = claimWorkerShutdownSend({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      workerId: record.workerId,
+      runId: record.runId,
+      expectedSessionFile: record.sessionFile,
+      expectedRuntimeId: record.workerId,
+    });
+    assert.equal(claim.claimed, true);
+    noteRelayClaim(toolCallId, { implementationId: IMPL, workerId: record.workerId, runId: record.runId });
+  }
+
+  function delivery() {
+    return registry(h).shutdown?.workers.find((entry) => entry.workerId === record.workerId)?.delivery ?? null;
+  }
+
+  function relayResult(toolCallId: string, isError: boolean, message = "ok") {
+    return owner.fire("tool_result", {
+      toolName: "write",
+      toolCallId,
+      input: { path: `agent://${record.workerId}`, content: "stop" },
+      content: [{ type: "text", text: message }],
+      isError,
+    });
+  }
+
+  test("records delivered when the owner's claimed relay write completes", async () => {
+    claimRelay("tc-relay");
+    assert.equal(delivery()?.state, "sending");
+    await relayResult("tc-relay", false);
+    assert.equal(delivery()?.state, "delivered");
+    assert.equal(delivery()?.targetSessionFile, record.sessionFile);
+  });
+
+  test("records failed with the error text when the relay write errors", async () => {
+    claimRelay("tc-relay");
+    await relayResult("tc-relay", true, "agent Orch.W1 is not reachable");
+    assert.equal(delivery()?.state, "failed");
+    assert.equal(delivery()?.error, "agent Orch.W1 is not reachable");
+  });
+
+  test("ignores unclaimed tool calls, other sessions, and repeated results", async () => {
+    await relayResult("tc-unclaimed", false);
+    assert.equal(delivery(), null, "an unclaimed write records nothing");
+
+    claimRelay("tc-relay");
+    await worker.fire("tool_result", {
+      toolName: "write",
+      toolCallId: "tc-relay",
+      input: { path: `agent://${record.workerId}`, content: "stop" },
+      content: [{ type: "text", text: "ok" }],
+      isError: false,
+    });
+    assert.equal(delivery()?.state, "sending", "a non-owner session never records the outcome");
+
+    await relayResult("tc-relay", true, "late failure");
+    assert.equal(delivery()?.state, "sending", "the claim is consumed once, by the first result");
+  });
+
+  test("a recorded outcome is final: a second claimed result does not downgrade it", async () => {
+    claimRelay("tc-relay");
+    await relayResult("tc-relay", false);
+    noteRelayClaim("tc-again", { implementationId: IMPL, workerId: record.workerId, runId: record.runId });
+    await relayResult("tc-again", true, "should not overwrite");
+    assert.equal(delivery()?.state, "delivered");
   });
 });

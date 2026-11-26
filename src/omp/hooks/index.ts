@@ -11,6 +11,7 @@ import { contextAgentEnd, contextLifecycle, contextSessionShutdown, contextSessi
 import { gateWorkerSpawn } from "./dispatch.ts";
 import { fence } from "./fence.ts";
 import { recordWorkerLifecycle } from "./lifecycle.ts";
+import { recordRelayResult } from "./relay-result.ts";
 
 export type HookHandler<K extends ExtensionEventName> = (
   event: ExtensionEvents[K],
@@ -30,7 +31,7 @@ export const hooks: HookTable = {
   turn_end: [contextTurnEnd],
   agent_end: [contextAgentEnd],
   tool_call: [fence],
-  tool_result: [],
+  tool_result: [recordRelayResult],
   // markEstablishmentSpawn acts only in main sessions, gateWorkerSpawn only in the current owner.
   before_subagent_spawn: [markEstablishmentSpawn, gateWorkerSpawn],
 };
