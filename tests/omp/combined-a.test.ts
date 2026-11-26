@@ -469,3 +469,142 @@ describe("combined scenario 3: urgent worker pressure, automatic 127k prepare, s
     assert.equal(automaticNotices().length, automaticBefore, "no second automatic-handover explanation after the stop");
   });
 });
+
+/** pi `mandatePacket`, in the tool's snake_case shape. */
+function mandatePacket(worker: WorkerRecord | null = null, overrides: Record<string, unknown> = {}) {
+  return {
+    brief_ref: "brief.md#approved-scope",
+    frontier_ref: "frontier/ticket-5",
+    frontier_contract_ids: ["contract-core"],
+    contracts: [{ id: "contract-core", revision: "r1" }],
+    decisions: ["decision-use-existing-lifecycle-seam"],
+    unresolved_choices: [],
+    integrated: ["candidate-integrated-1"],
+    candidates: ["candidate-next-1"],
+    worker_assignments: worker ? [{ worker_id: worker.workerId, assignment: `continue bounded work: ${worker.task}` }] : [],
+    next_actions: ["complete the approved frontier"],
+    exclusions: ["no push, main merge, or unrelated ticket work"],
+    ...overrides,
+  };
+}
+
+async function recordMandate(supervisor: FakeSession, packet: Record<string, unknown>) {
+  const result = await handover(supervisor, "mandate", { mandate: packet });
+  assert.equal(details(result).status, "mandate-recorded", text(result));
+  return details(result);
+}
+
+describe("combined scenario 4: contradictory mandate, stop, restart", () => {
+  it("keeps dispatch unauthorized and refuses restart until a renewed baseline assigns the unresolved run", async () => {
+    const w = await ownerWithLiveWorker();
+    const { worker } = w;
+
+    // 1. A contradictory packet: baseline recorded, gate closed, dispatch fenced.
+    const contradictory = await recordMandate(
+      w.supervisor,
+      mandatePacket(worker, {
+        brief_ref: "",
+        frontier_contract_ids: ["contract-a", "contract-missing"],
+        contracts: [
+          { id: "contract-a", revision: "r1" },
+          { id: "contract-a", revision: "r2" },
+        ],
+        decisions: ["choice-x"],
+        unresolved_choices: ["choice-x"],
+        worker_assignments: [
+          { worker_id: worker.workerId, assignment: "first assignment" },
+          { worker_id: worker.workerId, assignment: "duplicate assignment" },
+        ],
+      }),
+    );
+    assert.ok(contradictory.conflicts.length > 0, "the contradiction is explained, not hidden");
+    const gate = details(await statusOf(w.supervisor)).continuation.mandate.gate;
+    assert.equal(gate.dispatchAllowed, false, "the contradicted mandate fences dispatch before any tool call");
+
+    const blocked = await w.owner.fire("before_subagent_spawn", { agent: "mp-worker" });
+    assert.equal(blocked?.block, true, "dispatch stays unauthorized while the mandate is contradicted");
+    assert.match(blocked!.reason, /mandate|contradictory|contract/i);
+    assert.equal((await toolCall(w.owner, "task", { agent: "mp-worker" }))?.block, true);
+    assert.deepEqual(Object.keys(read(w).workers), [worker.workerId], "the refusal launched nothing");
+
+    // 2. Stop: the unresolved run is recorded and the stop decides restart.
+    const stopped = await handover(w.supervisor, "stop", { reason: "stop under a contradicted mandate" });
+    assert.ok(!stopped.isError, text(stopped));
+    const afterStop = read(w);
+    assert.equal(afterStop.execution.state, "stop_requested", "the live run keeps the stop incomplete");
+    assert.equal(afterStop.execution.stop?.mandateRevisionAtStop, 1);
+    assert.deepEqual(details(stopped).workersToStop, [`agent://${worker.workerId}`], "one shutdown relay for the worker");
+
+    // 3. Restart citing the pre-stop revision is refused outright.
+    const staleRestart = await handover(w.supervisor, "restart", {
+      expected_mandate_revision: 1,
+      expected_mandate_digest: contradictory.baseline.digest,
+      reason: "restart from the pre-stop baseline",
+    });
+    assert.equal(staleRestart.isError, true, "a pre-stop baseline can never restart the implementation");
+    assert.equal(read(w).revision, afterStop.revision, "the refused restart wrote nothing");
+
+    // 4. A renewed baseline that does not assign the unresolved run is refused.
+    const unassigned = await recordMandate(
+      w.supervisor,
+      mandatePacket(null, {
+        decisions: ["decision-use-existing-lifecycle-seam", "decision-renew-after-stop"],
+        next_actions: ["complete the approved frontier after restart"],
+      }),
+    );
+    assert.equal(unassigned.baseline.revision, 2);
+    const beforeRefusal = read(w);
+    const refused = await handover(w.supervisor, "restart", {
+      expected_mandate_revision: 2,
+      expected_mandate_digest: unassigned.baseline.digest,
+      reason: "renewal without the unresolved assignment",
+    });
+    assert.equal(refused.isError, true, "restart is refused while an unresolved run is unassigned");
+    assert.ok(text(refused).includes(worker.workerId), "the refusal names the unresolved worker");
+    assert.equal(read(w).revision, beforeRefusal.revision, "the refusal mutates nothing");
+    assert.deepEqual(read(w).execution, beforeRefusal.execution);
+
+    // 5. A renewed baseline that assigns the exact run authorizes the restart —
+    // and still sends nothing and resumes no worker.
+    const assigned = await recordMandate(
+      w.supervisor,
+      mandatePacket(worker, {
+        // The repair records the decision for the choice the contradicted packet carried forward.
+        decisions: ["decision-use-existing-lifecycle-seam", "decision-renew-after-stop", "choice-x"],
+        next_actions: ["continue the assigned bounded work after restart"],
+      }),
+    );
+    assert.equal(assigned.baseline.revision, 3);
+    const sentBefore = sentCount(w);
+    const restarted = await handover(w.supervisor, "restart", {
+      expected_mandate_revision: 3,
+      expected_mandate_digest: assigned.baseline.digest,
+      reason: "renewed and assigned",
+    });
+    assert.ok(!restarted.isError, text(restarted));
+    assert.equal(details(restarted).status, "restarted");
+    const afterRestart = read(w);
+    assert.equal(afterRestart.execution.state, "running");
+    assert.equal(afterRestart.execution.history.length, 1, "the restart authorization is archived");
+    assert.equal(sentCount(w), sentBefore, "restart sends no message itself");
+    assert.equal(details(restarted).instruction.path, "agent://Orch", "the one effect is the owner instruction");
+    assert.doesNotMatch(details(restarted).instruction.content, new RegExp(`agent://${worker.workerId}`), "no worker is re-messaged");
+    assert.deepEqual(Object.keys(afterRestart.workers), [worker.workerId], "the restart neither duplicates nor re-runs the worker");
+    assert.deepEqual(afterRestart.workers[worker.workerId], afterStop.workers[worker.workerId], "the same run, not resumed");
+
+    // Dispatch is still gated until the exact owner reconciles the renewal.
+    const status = details(await statusOf(w.supervisor));
+    assert.equal(status.execution.state, "running");
+    assert.equal(status.continuation.mandate.gate.dispatchAllowed, false, "restart grants no scope");
+    assert.equal(status.continuation.approval.dispatchAuthorized, false);
+    assert.equal((await w.owner.fire("before_subagent_spawn", { agent: "mp-worker" }))?.block, true);
+    const reconciled = await handover(w.owner, "reconcile", {
+      expected_revision: assigned.baseline.revision,
+      expected_digest: assigned.baseline.digest,
+    });
+    assert.equal(details(reconciled).status, "reconciled", text(reconciled));
+    assert.equal(details(reconciled).continuation.mandate.gate.status, "reconciled");
+    assert.equal(details(reconciled).continuation.approval.dispatchAuthorized, true);
+    assert.equal(await w.owner.fire("before_subagent_spawn", { agent: "mp-worker" }), undefined, "the reconciled owner may dispatch");
+  });
+});
