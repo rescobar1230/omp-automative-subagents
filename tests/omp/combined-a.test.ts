@@ -388,3 +388,84 @@ describe("combined scenario 2: stop during commit, before adoption", () => {
     assert.equal(read(w).execution.state, "stopped");
   });
 });
+
+describe("combined scenario 3: urgent worker pressure, automatic 127k prepare, stop", () => {
+  it("keeps one urgent warning and one prepared transfer when a stop interrupts an automatic 127k handover", async () => {
+    const w = await managed();
+    const { session: workerSession, worker } = await startWorker(w, "worker-under-pressure");
+    assert.equal(worker.agent, "mp-worker", "the urgent threshold follows the configured agent role");
+    const urgentWarnings = () =>
+      w.owner.sent.filter(
+        (entry) =>
+          entry.message.customType === "subagent_context_warning" &&
+          (entry.message.details as { level?: string } | undefined)?.level === "urgent",
+      );
+    const checkpointRequests = () => w.owner.sent.filter((entry) => entry.message.customType === "subagent_handover_request");
+    const automaticNotices = () =>
+      w.supervisor.sent.filter(
+        (entry) => entry.message.customType === "subagent_handover" && /automatic managed handover/i.test(String(entry.message.content)),
+      );
+
+    // 1. The running worker crosses the absolute urgent context threshold (512k for a specialist).
+    workerSession.setContextUsage({ tokens: 512_000, contextWindow: 1_000_000, percent: 51.2 });
+    await workerSession.fire("turn_end", {});
+    w.owner.tick();
+    assert.equal(urgentWarnings().length, 1, "exactly one urgent warning before the transfer starts");
+    assert.deepEqual(urgentWarnings()[0]?.options, { deliverAs: "aside", triggerTurn: true });
+
+    // 2. The owner crosses the 127k auto-handover threshold: one prepare.
+    w.owner.setContextUsage({ tokens: 127_000, contextWindow: 200_000, percent: 63.5 });
+    await w.owner.fire("turn_end", {});
+    let current = read(w);
+    assert.equal(current.handover?.phase, "prepared", "the automatic handover prepared exactly at the threshold");
+    assert.equal(current.contextHandover?.tokens, 127_000);
+    assert.equal(checkpointRequests().length, 1);
+    w.supervisor.tick();
+
+    // 3. The owner acknowledges and settles: the running worker and the stop
+    // now stand between this transfer and an automatic commit.
+    const ready = await w.owner.callTool("subagent_ready", {
+      handover_id: current.handover!.id,
+      generation: 1,
+      checkpoint: "# Checkpoint\n\n- stage: test",
+    });
+    assert.equal(details(ready).status, "acknowledged", text(ready));
+    await w.owner.fire("agent_end", {});
+    assert.ok(read(w).handover?.readyAck, "the checkpoint is acknowledged before the stop");
+    const automaticBefore = automaticNotices().length;
+    assert.ok(automaticBefore >= 1, "the supervisor explained the automatic preparation");
+
+    const stopped = await handover(w.supervisor, "stop", { reason: "operator stop during the automatic transfer" });
+    assert.ok(!stopped.isError, text(stopped));
+    assert.equal(details(stopped).execution.state, "stop_requested", "the running worker stays unresolved");
+    assert.match(details(stopped).instruction.content, /STOP REQUESTED/);
+    assert.deepEqual(details(stopped).workersToStop, [`agent://${worker.workerId}`], "one fixed shutdown relay for the worker");
+    assert.equal(await relayStop(w.owner, worker.workerId), undefined, "the owner relays the stop once");
+    assert.equal(read(w).shutdown?.workers[0]?.delivery?.state, "delivered");
+    const second = await relayStop(w.owner, worker.workerId);
+    assert.equal(second?.block, true, "a second relay to the same run is refused");
+
+    // The worker finishes: commit is no longer blocked by a running worker, only by the stop.
+    await finishWorker(w, workerSession);
+    assert.equal(read(w).execution.state, "stopped");
+    const sentAfterStop = sentCount(w);
+
+    // 4. Ticks and a supervisor reload must not auto-commit, resend, or repeat the warning.
+    w.supervisor.tick();
+    w.supervisor.tick();
+    w.owner.tick();
+    await reloadSupervisor(w);
+    w.supervisor.tick();
+    w.supervisor.tick();
+    await w.owner.fire("turn_end", {});
+
+    const after = read(w);
+    assert.equal(after.handover?.phase, "prepared", "the stop prevents the automatic commit");
+    assert.equal(after.execution.state, "stopped");
+    assert.equal(launchBytes(w), null, "no fresh owner was launched");
+    assert.equal(sentCount(w), sentAfterStop, "no prepare, stop, commit, or warning message is repeated");
+    assert.equal(checkpointRequests().length, 1, "one checkpoint request for the whole run");
+    assert.equal(urgentWarnings().length, 1, "the urgent warning stays single across stop, ticks, and reload");
+    assert.equal(automaticNotices().length, automaticBefore, "no second automatic-handover explanation after the stop");
+  });
+});
