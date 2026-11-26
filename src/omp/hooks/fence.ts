@@ -188,7 +188,14 @@ export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
   const call = effectiveCall(event);
   if (found.caller === "worker") return fenceWorker(call, state, found.workerId ?? "");
 
-  const lease = found.caller === "current-owner" ? state.owner : state.handover?.toOwner;
+  // A retired owner holds an older generation: core `canDispatch` refuses it as
+  // stale (pi blocks every tool for a stale owner, read-only included).
+  const lease =
+    found.caller === "retired-owner"
+      ? found.retiredLease
+      : found.caller === "current-owner"
+        ? state.owner
+        : state.handover?.toOwner;
   if (!lease) return block("Managed owner lease is missing; stop work.");
   const exact = holdsExactLease(ctx, lease);
   if (exact && isExactOwnerStatusOrReconcile(call, state, lease)) return;

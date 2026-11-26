@@ -1,16 +1,23 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 
-import { readImplementation, type ImplementationState } from "../core/coordination.ts";
-import { classifyCaller, type CallerClass } from "./caller.ts";
+import { readImplementation, type ImplementationState, type OwnerLease } from "../core/coordination.ts";
+import { classifyCaller, holdsLease, type CallerClass } from "./caller.ts";
 import type { ExtensionContext } from "./host.ts";
 
 export interface CallerImplementation {
   state: ImplementationState;
-  /** `classifyCaller`'s class, or `"worker"` for a registered worker session. */
-  caller: Exclude<CallerClass, "other"> | "worker";
+  /**
+   * `classifyCaller`'s class; `"worker"` for a registered worker session;
+   * `"retired-owner"` for a previous owner generation (after adoption, or an
+   * owner replaced while still live). A retired owner is managed and fenced as
+   * a stale generation, never unmanaged.
+   */
+  caller: Exclude<CallerClass, "other"> | "worker" | "retired-owner";
   /** Set when `caller` is `"worker"`. */
   workerId?: string;
+  /** Set when `caller` is `"retired-owner"`: the newest lease this session held. */
+  retiredLease?: OwnerLease;
 }
 
 /**
@@ -33,6 +40,8 @@ export function findCallerImplementation(
     if (ctx.agent.kind !== "sub" || !sessionFile) continue;
     const worker = Object.values(state.workers).find((w) => w.sessionFile === sessionFile);
     if (worker) return { state, caller: "worker", workerId: worker.workerId };
+    const retired = [...state.previousOwners].reverse().find((lease) => holdsLease(ctx, lease));
+    if (retired) return { state, caller: "retired-owner", retiredLease: retired };
   }
   return null;
 }
