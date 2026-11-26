@@ -1,0 +1,91 @@
+/**
+ * The one supervisor poller (decisions.md "2026-11-26 — Wave 3 repair
+ * triage", item 5).
+ *
+ * A main session starts one `ctx.setInterval` at `session_start`. Each tick
+ * scans the registries this session supervises once (`supervisedImplementations`)
+ * and runs every check on each of them, in order:
+ * 1. runtime-error notices (`runtime-error.ts`);
+ * 2. the automatic managed-handover commit (`managed-trigger.ts`).
+ *
+ * Cadence: both checks share `SUPERVISOR_POLL_MS` (3 s, the former runtime-error
+ * cadence; the commit check was 5 s). Both are cheap reads of the same scan, so
+ * one cadence halves the registry I/O of two separate pollers, and a commit
+ * reacts at most 3 s after quiescence instead of 5 s.
+ *
+ * Reload rule: a repeated `session_start` in the same session (same
+ * `sessionKey`) clears the previous timer through the ctx that created it and
+ * starts one new timer with the new ctx and runtime. The checks' dedup memory
+ * is keyed by `sessionKey` and survives the reload, so a reload never repeats a
+ * notice or a commit attempt this module instance already made.
+ *
+ * Error policy: an unreadable registry is logged and skipped (registry.ts).
+ * A failure to list the implementations directory, or a check that throws, is
+ * logged and ends only that tick or that check; the timer keeps running.
+ * Owner, worker and unmanaged sessions never poll.
+ */
+import type { ImplementationState } from "../../core/coordination.ts";
+import type { Runtime } from "../extension.ts";
+import type { ExtensionContext, TimerHandle } from "../host.ts";
+import { supervisedImplementations } from "../registry.ts";
+import { errorMessage } from "../results.ts";
+import type { HookHandler } from "./index.ts";
+import { advanceAutomaticHandover } from "./managed-trigger.ts";
+import { checkRuntimeError } from "./runtime-error.ts";
+
+export const SUPERVISOR_POLL_MS = 3_000;
+
+/** What a check sees on one tick: the polling session and its stable key. */
+export interface SupervisorPoll {
+  ctx: ExtensionContext;
+  runtime: Runtime;
+  /** `sessionKey(ctx)`: dedup memory is keyed by it. */
+  key: string;
+}
+
+export type SupervisorCheck = (state: ImplementationState, poll: SupervisorPoll) => void;
+
+const CHECKS: ReadonlyArray<[name: string, check: SupervisorCheck]> = [
+  ["runtime-error notice", checkRuntimeError],
+  ["automatic handover", advanceAutomaticHandover],
+];
+
+/**
+ * A stable per-session key: the session file (unique per session; the main
+ * agent id is not, S6), or the session id for an unpersisted session.
+ */
+export function sessionKey(ctx: ExtensionContext): string {
+  return ctx.sessionManager.getSessionFile() ?? `session:${ctx.sessionManager.getSessionId()}`;
+}
+
+const timers = new Map<string, { ctx: ExtensionContext; handle: TimerHandle }>();
+
+function tick(poll: SupervisorPoll): void {
+  let states: ImplementationState[];
+  try {
+    states = [...supervisedImplementations(poll.ctx, poll.runtime.coordinationDir, "supervisor poll")];
+  } catch (error) {
+    console.error(`[omp-automative-subagents] supervisor poll: ${errorMessage(error)}`);
+    return;
+  }
+  for (const state of states) {
+    for (const [name, check] of CHECKS) {
+      try {
+        check(state, poll);
+      } catch (error) {
+        console.error(
+          `[omp-automative-subagents] ${name} check failed for ${state.implementationId}: ${errorMessage(error)}`,
+        );
+      }
+    }
+  }
+}
+
+export const startSupervisorPoll: HookHandler<"session_start"> = (_event, ctx, runtime) => {
+  if (ctx.agent.kind !== "main") return;
+  const key = sessionKey(ctx);
+  const previous = timers.get(key);
+  if (previous) previous.ctx.clearTimer(previous.handle);
+  const poll: SupervisorPoll = { ctx, runtime, key };
+  timers.set(key, { ctx, handle: ctx.setInterval(() => tick(poll), SUPERVISOR_POLL_MS) });
+};

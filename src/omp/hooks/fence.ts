@@ -10,6 +10,7 @@ import {
 } from "../../core/coordination.ts";
 import type { BlockResult, ExtensionContext, ToolCallEvent } from "../host.ts";
 import { findCallerImplementation } from "../registry.ts";
+import { block, errorMessage } from "../results.ts";
 import type { HookHandler } from "./index.ts";
 import { noteRelayClaim } from "./relay-result.ts";
 
@@ -64,10 +65,6 @@ function isDispatchCall(call: EffectiveCall): boolean {
     return true;
   }
   return call.toolName === "write" && typeof call.input?.path === "string" && call.input.path.startsWith("agent://");
-}
-
-function block(reason: string): BlockResult {
-  return { block: true, reason };
 }
 
 /** Exact durable owner identity (invariant 2): session file and `ctx.agent.id`. */
@@ -151,7 +148,7 @@ function stopRelay(
     }
     return refused(`${claim.reason}.`);
   } catch (error) {
-    return refused(error instanceof Error ? error.message : String(error));
+    return refused(errorMessage(error));
   }
 }
 
@@ -185,9 +182,7 @@ export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
   try {
     found = findCallerImplementation(ctx, runtime.coordinationDir);
   } catch (error) {
-    return block(
-      `Coordination registry unreadable; refusing to run tools. ${error instanceof Error ? error.message : String(error)}`,
-    );
+    return block(`Coordination registry unreadable; refusing to run tools. ${errorMessage(error)}`);
   }
   if (!found || found.caller === "supervisor") return;
   const { state } = found;

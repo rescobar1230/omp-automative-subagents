@@ -11,8 +11,7 @@
  * burns only after adoption succeeds, so an authorized adoption failure is
  * retried by the same session with the same token, and never by a relaunch.
  */
-import { readdirSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 
 import { getSubagentActivityFile } from "../../core/activity.ts";
 import {
@@ -36,15 +35,8 @@ import {
 import { coordinationErrorResult } from "../actions/continuation.ts";
 import type { ActionHandler } from "../actions/index.ts";
 import type { ExtensionContext } from "../host.ts";
-
-function listImplementationIds(coordinationDir: string): string[] {
-  try {
-    return readdirSync(join(coordinationDir, "implementations")).sort();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-}
+import { listImplementationIds } from "../registry.ts";
+import { errorMessage } from "../results.ts";
 
 function forbidden(message: string): CoordinationError {
   return new CoordinationError("forbidden", message, { recoverable: false });
@@ -171,9 +163,9 @@ export const adopt: ActionHandler = async (params, ctx, runtime) => {
       // The caller is now the exact durable owner, so the failure is
       // authorized evidence. The token stays valid for a same-session retry.
       try {
-        recordRuntimeError({ ...identity, phase: "adoption", message: error instanceof Error ? error.message : String(error) });
+        recordRuntimeError({ ...identity, phase: "adoption", message: errorMessage(error) });
       } catch (recordError) {
-        console.error(`[omp-automative-subagents] adoption failure not recorded: ${String(recordError)}`);
+        console.error(`[omp-automative-subagents] adoption failure not recorded: ${errorMessage(recordError)}`);
       }
       throw error;
     }

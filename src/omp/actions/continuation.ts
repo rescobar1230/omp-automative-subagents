@@ -18,13 +18,14 @@ import {
   type VerificationProjection,
 } from "../../core/verification.ts";
 import type { ToolResult } from "../host.ts";
+import { errorMessage } from "../results.ts";
 
 /** pi `coordinationErrorResult`, plus omp's `isError`. */
 export function coordinationErrorResult(error: unknown): ToolResult {
   const message =
     error instanceof CoordinationError
       ? `${error.message}${error.hint ? `\n\n${error.hint}` : ""}`
-      : `Coordination error: ${error instanceof Error ? error.message : String(error)}`;
+      : `Coordination error: ${errorMessage(error)}`;
   return {
     content: [{ type: "text", text: message }],
     details: {

@@ -15,7 +15,7 @@
  *    The core registry lock decides which child wins; every other child stays
  *    unmanaged.
  */
-import { readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 import { getSubagentActivityFile } from "../../core/activity.ts";
@@ -30,6 +30,8 @@ import {
   type ImplementationState,
 } from "../../core/coordination.ts";
 import { classifyCaller } from "../caller.ts";
+import { listImplementationIds, supervisedImplementations } from "../registry.ts";
+import { errorMessage } from "../results.ts";
 import type { Runtime } from "../extension.ts";
 import type { BeforeSubagentSpawnEvent, ExtensionContext, SessionStartEvent, ToolResult } from "../host.ts";
 import { coordinationErrorResult } from "./continuation.ts";
@@ -86,15 +88,6 @@ function readReservation(coordinationDir: string, implementationId: string): Res
   return parsed as Reservation;
 }
 
-function listImplementationIds(coordinationDir: string): string[] {
-  try {
-    return readdirSync(join(coordinationDir, "implementations")).sort();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-}
-
 /** Ownerless reservations of this supervisor, with their records. */
 function* openReservations(
   coordinationDir: string,
@@ -109,7 +102,7 @@ function* openReservations(
     } catch (error) {
       // An unrelated unreadable registry must not stop this session; it is
       // never treated as this session's reservation either.
-      console.error(`[omp-automative-subagents] skipped registry ${implementationId}: ${String(error)}`);
+      console.error(`[omp-automative-subagents] establishment skipped registry ${implementationId}: ${errorMessage(error)}`);
     }
   }
 }
@@ -145,19 +138,11 @@ function findCommittedLaunch(
   coordinationDir: string,
   agent: string,
 ): { implementationId: string; handoverId: string; launchState: string } | null {
-  for (const implementationId of listImplementationIds(coordinationDir)) {
-    let state: ImplementationState | null;
-    try {
-      state = readImplementation(coordinationDir, implementationId);
-    } catch (error) {
-      console.error(`[omp-automative-subagents] skipped registry ${implementationId}: ${String(error)}`);
-      continue;
-    }
-    const handover = state?.handover;
+  for (const state of supervisedImplementations(ctx, coordinationDir, "establishment")) {
+    const handover = state.handover;
     const toOwner = handover?.toOwner;
-    if (!state || handover?.phase !== "committed" || toOwner?.agent !== agent) continue;
-    if (classifyCaller(ctx, state) !== "supervisor") continue;
-    return { implementationId, handoverId: handover.id, launchState: toOwner.launchState };
+    if (handover?.phase !== "committed" || toOwner?.agent !== agent) continue;
+    return { implementationId: state.implementationId, handoverId: handover.id, launchState: toOwner.launchState };
   }
   return null;
 }
@@ -314,7 +299,7 @@ export function completeEstablishment(
       // Another child won the lock, or the reservation was fenced: this
       // session stays unmanaged.
       console.error(
-        `[omp-automative-subagents] ${agentId} did not become owner of ${state.implementationId}: ${String(error)}`,
+        `[omp-automative-subagents] ${agentId} did not become owner of ${state.implementationId}: ${errorMessage(error)}`,
       );
     }
   }

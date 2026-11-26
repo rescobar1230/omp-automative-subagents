@@ -1,21 +1,10 @@
-import { readdirSync } from "node:fs";
-import { join } from "node:path";
-
-import { markHandoverLaunchState, readImplementation } from "../../core/coordination.ts";
+import { markHandoverLaunchState } from "../../core/coordination.ts";
 import { markEstablishmentSpawn } from "../actions/establish.ts";
-import { classifyCaller } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
 import type { BeforeSubagentSpawnEvent, BlockResult, ExtensionContext } from "../host.ts";
+import { supervisedImplementations } from "../registry.ts";
+import { block, errorMessage } from "../results.ts";
 import type { HookHandler } from "./index.ts";
-
-function listImplementationIds(coordinationDir: string): string[] {
-  try {
-    return readdirSync(join(coordinationDir, "implementations")).sort();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-}
 
 /**
  * Supervisor-side spawn claim (plan §4.2 A, §5; brief items 10, 11). One
@@ -45,20 +34,13 @@ function gateFreshOwnerLaunch(
   ctx: ExtensionContext,
   runtime: Runtime,
 ): BlockResult | "claimed" | null {
-  for (const implementationId of listImplementationIds(runtime.coordinationDir)) {
-    let state;
-    try {
-      state = readImplementation(runtime.coordinationDir, implementationId);
-    } catch (error) {
-      // Not provably this supervisor's launch; an unreadable registry cannot
-      // be adopted either, so the spawn is not the one to gate.
-      console.error(`[omp-automative-subagents] launch gate skipped registry ${implementationId}: ${String(error)}`);
-      continue;
-    }
-    const handover = state?.handover;
+  // An unreadable registry is skipped: it is not provably this supervisor's
+  // launch, and it cannot be adopted either, so the spawn is not the one to gate.
+  for (const state of supervisedImplementations(ctx, runtime.coordinationDir, "launch gate")) {
+    const implementationId = state.implementationId;
+    const handover = state.handover;
     const toOwner = handover?.toOwner;
-    if (!state || handover?.phase !== "committed" || !toOwner || toOwner.agent !== event.agent) continue;
-    if (classifyCaller(ctx, state) !== "supervisor") continue;
+    if (handover?.phase !== "committed" || !toOwner || toOwner.agent !== event.agent) continue;
     const launch = toOwner.launchState;
     if (launch !== "pending") {
       return block(
@@ -77,14 +59,10 @@ function gateFreshOwnerLaunch(
       });
     } catch (error) {
       return block(
-        `Fresh owner launch of implementation "${implementationId}" refused: ${error instanceof Error ? error.message : String(error)}`,
+        `Fresh owner launch of implementation "${implementationId}" refused: ${errorMessage(error)}`,
       );
     }
     return "claimed";
   }
   return null;
-}
-
-function block(reason: string): BlockResult {
-  return { block: true, reason };
 }

@@ -13,9 +13,9 @@ import { recordOwnerExit } from "./exit-diagnostics.ts";
 import { fence } from "./fence.ts";
 import { claimSupervisorSpawn } from "./launch.ts";
 import { recordWorkerLifecycle } from "./lifecycle.ts";
-import { managedCommitSessionStart, managedTriggerTurnEnd } from "./managed-trigger.ts";
+import { managedTriggerTurnEnd } from "./managed-trigger.ts";
 import { recordRelayResult, recordStopDelivery, recordStopSending } from "./relay-result.ts";
-import { startRuntimeErrorNotices } from "./runtime-error.ts";
+import { startSupervisorPoll } from "./supervisor-poll.ts";
 
 export type HookHandler<K extends ExtensionEventName> = (
   event: ExtensionEvents[K],
@@ -30,7 +30,7 @@ export type HookTable = { [K in ExtensionEventName]: HookHandler<K>[] };
  * wins and later handlers are skipped. Slices append one entry each.
  */
 export const hooks: HookTable = {
-  session_start: [completeEstablishment, contextSessionStart, startRuntimeErrorNotices, managedCommitSessionStart],
+  session_start: [completeEstablishment, contextSessionStart, startSupervisorPoll],
   session_shutdown: [contextSessionShutdown],
   turn_end: [contextTurnEnd, managedTriggerTurnEnd],
   agent_end: [contextAgentEnd],
