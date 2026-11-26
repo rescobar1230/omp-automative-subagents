@@ -14,6 +14,7 @@ import {
   cancelHandover,
   ensureEvent,
   establishImplementation,
+  inspectShutdownProjection,
   ownerFromInput,
   readImplementation,
   recordRuntimeError,
@@ -173,5 +174,24 @@ describe("supervisor poller", () => {
     main.tick();
     assert.equal(eventState(h, "result:Orch.W:stopped"), "pending", "a stop keeps the result pending");
     assert.equal(readImplementation(h.coordinationDir, IMPL)!.revision, before, "a fenced tick writes nothing");
+  });
+
+  test("a fenced tick refreshes a stale shutdown manifest projection from the registry (pi tick parity)", () => {
+    establish(h, main, owner);
+    requestStop({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+      isSubagentProcess: false,
+    });
+    assert.equal(inspectShutdownProjection(readImplementation(h.coordinationDir, IMPL)!).freshness, "current");
+    // A later registry mutation that does not rewrite the projection (here a recorded result).
+    pendingResult(h, "result:Orch.W:late");
+    assert.equal(inspectShutdownProjection(readImplementation(h.coordinationDir, IMPL)!).freshness, "stale");
+    main.tick();
+    const after = readImplementation(h.coordinationDir, IMPL)!;
+    assert.equal(inspectShutdownProjection(after).freshness, "current", "the tick rewrites the derived manifest");
+    assert.equal(eventState(h, "result:Orch.W:late"), "pending", "the refresh delivers nothing while stopped");
   });
 });
