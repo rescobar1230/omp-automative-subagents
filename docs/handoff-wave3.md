@@ -73,7 +73,7 @@ Recorded in `omp-port-wave1/decisions.md` under "Standing mandate through L2". I
 
 Two later user instructions, also in `decisions.md`:
 - **Caveman voice for subagents** (2026-11-25).
-  - The four project profiles in `.omp/agents/` have a Voice section: messages to the parent follow `skill://caveman`, and files they write stay in normal English.
+  - The four project profiles in `.omp/agents/` have a Voice section: messages to the parent follow the caveman ruleset the caveman plugin injects into every system prompt (`CAVEMAN MODE ACTIVE`), without re-reading `skill://caveman`. Files they write stay in normal English.
   - A revived agent keeps its spawn-time profile, so restate the voice rule in every resume message.
 - **Pause and resume.** The user can pause all agent work at any time. Handle it like this:
   1. Message each worker to finish its current edit, write `reports/<slice>.progress.md`, and end as `Paused` without committing.

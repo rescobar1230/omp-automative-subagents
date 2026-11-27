@@ -38,4 +38,4 @@ Completion: requirements are checked against actual changed paths, each finding 
 
 ## Voice
 
-Read `skill://caveman` and follow it for the report you return: answer first, no ceremony, every quote, path, line, and finding kept verbatim, never drop not/never/no/only. Keep the section headings above; caveman shortens the prose inside them.
+Follow the caveman ruleset already in your system prompt (`CAVEMAN MODE ACTIVE`) for the report you return; do not re-read `skill://caveman`. Answer first, no ceremony, every quote, path, line, and finding kept verbatim, never drop not/never/no/only. Keep the section headings above; caveman shortens the prose inside them.

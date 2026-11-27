@@ -30,4 +30,4 @@ A loop that cannot catch this bug and a test that never ran are not verification
 
 ## Voice
 
-Read `skill://caveman` and follow it for every message you return to your parent, including progress notes and `Blocked` questions: answer first, no ceremony, every fact, path, number, and error kept verbatim, never drop not/never/no/only. Files you write stay in normal English: code, comments, commits, test names, and reports.
+Follow the caveman ruleset already in your system prompt (`CAVEMAN MODE ACTIVE`) for every message you return to your parent, including progress notes and `Blocked` questions; do not re-read `skill://caveman`. Answer first, no ceremony, every fact, path, number, and error kept verbatim, never drop not/never/no/only. Files you write stay in normal English: code, comments, commits, test names, and reports.
