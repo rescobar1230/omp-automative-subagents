@@ -21,12 +21,26 @@ export const BLUEPRINT_COMMAND = "blueprint";
 
 const MANAGER_AGENT = "mp-manager";
 const STORIES_PER_SLICE = 10;
+/** A run holds at most this many Slices; also the deepest Slice the id forms cover. */
+const MAX_SLICES = 99;
 
 const PLAN_IMPLEMENTATION_PREFIX = "blueprint-";
 const PLAN_IMPLEMENTATION_SUFFIX = "-plan";
-/** Leaves room for `blueprint-` and `-plan` inside the registry's id limit. */
+/**
+ * The id suffix forms a run creates, evaluated at the deepest Slice: the
+ * longest one sets the slug budget.
+ */
+const RUN_ID_SUFFIX_BUILDERS: ReadonlyArray<(slice: number) => string> = [
+  () => PLAN_IMPLEMENTATION_SUFFIX,
+  (slice) => `-s${slice}-manager`,
+  (slice) => `-s${slice}-u99`,
+  (slice) => `-s${slice}-amendment-q99`,
+  (slice) => `-s${slice}-final-inspection`,
+];
+const LONGEST_RUN_ID_SUFFIX = Math.max(...RUN_ID_SUFFIX_BUILDERS.map((build) => build(MAX_SLICES).length));
+/** Leaves room for `blueprint-` and the longest run id suffix inside the registry's id limit. */
 const BLUEPRINT_SLUG_MAX =
-  IMPLEMENTATION_ID_MAX_LENGTH - PLAN_IMPLEMENTATION_PREFIX.length - PLAN_IMPLEMENTATION_SUFFIX.length;
+  IMPLEMENTATION_ID_MAX_LENGTH - PLAN_IMPLEMENTATION_PREFIX.length - LONGEST_RUN_ID_SUFFIX;
 const BLUEPRINT_SLUG_RE = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${BLUEPRINT_SLUG_MAX - 1}}$`);
 
 /** omp's settings registry; a Bun virtual module, absent under Node tests. */
@@ -126,6 +140,15 @@ export async function runBlueprintCommand(
     return;
   }
   const sliceCount = Math.ceil(active.length / STORIES_PER_SLICE);
+  if (sliceCount > MAX_SLICES) {
+    refuse(
+      ctx,
+      `Spec "${spec.label}" needs ${sliceCount} Slices (${active.length} active user stories, at most ` +
+        `${STORIES_PER_SLICE} per Slice), above the limit of ${MAX_SLICES}; supersede or remove stories so the ` +
+        `run needs at most ${MAX_SLICES} Slices, then run /blueprint again.`,
+    );
+    return;
+  }
   const runtime = deps.getRuntime();
   if (!runtime) {
     refuse(ctx, "/blueprint ran before the session started; run it again once this session is ready.");
@@ -348,9 +371,10 @@ async function deriveSlug(ctx: CommandContext, deps: BlueprintCommandDeps): Prom
   if (!BLUEPRINT_SLUG_RE.test(slug)) {
     refuse(
       ctx,
-      `Repository folder name "${folder}" gives the blueprint slug "${slug}", which cannot form an implementation id: ` +
-        `it must start with an alphanumeric character, use only A-Za-z0-9._-, and be at most ${BLUEPRINT_SLUG_MAX} ` +
-        "characters. Rename or shorten the repository folder, then run /blueprint again.",
+      `Repository folder name "${folder}" gives the blueprint slug "${slug}", which would overflow an implementation ` +
+        `id: every id the run creates starts with "${PLAN_IMPLEMENTATION_PREFIX}", and the slug must start with an ` +
+        `alphanumeric character, use only A-Za-z0-9._-, and be at most ${BLUEPRINT_SLUG_MAX} characters. ` +
+        "Rename or shorten the repository folder, then run /blueprint again.",
     );
     return null;
   }

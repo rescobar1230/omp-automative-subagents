@@ -146,8 +146,8 @@ describe("/blueprint command", () => {
     assert.equal(state.details?.code, "not-found");
   });
 
-  test("refuses when the derived slug breaks the implementation-id rule", async () => {
-    const folder = "a".repeat(50);
+  test("refuses a slug that would overflow an id the run creates", async () => {
+    const folder = "a".repeat(34);
     setRepo(h, folder);
 
     await main.callCommand("blueprint", SPEC);
@@ -155,7 +155,8 @@ describe("/blueprint command", () => {
     assert.equal(main.notifications.length, 1, "exactly one refusal notice");
     assert.equal(main.notifications[0].level, "error");
     assert.match(main.notifications[0].message, /slug/i);
-    assert.match(main.notifications[0].message, /49/);
+    assert.match(main.notifications[0].message, /at most 33/);
+    assert.match(main.notifications[0].message, /Rename or shorten/);
     assert.equal(main.userMessages.length, 0);
     assert.ok(
       main.execCalls.every((call) => call.command !== "gh"),
@@ -299,6 +300,21 @@ describe("/blueprint command", () => {
     assert.match(main.userMessages[0].content, /Required Slices \(Managers\): 2/);
   });
 
+  test("refuses a Spec that needs more than 99 Slices", async () => {
+    setRepo(h, "my-repo");
+    writeSpec(h, specWithStories(numberedStories(991)));
+
+    await main.callCommand("blueprint", SPEC);
+
+    assert.equal(main.notifications.length, 1, "exactly one refusal notice");
+    assert.equal(main.notifications[0].level, "error");
+    assert.match(main.notifications[0].message, /100 Slices/);
+    assert.match(main.notifications[0].message, /99/);
+    assert.equal(main.userMessages.length, 0, "no Supervisor prompt is sent");
+    const state = await statusOf(main, "blueprint-my-repo-plan");
+    assert.equal(state.details?.code, "not-found", "nothing was established");
+  });
+
   test("excludes a struck-through story without counting it", async () => {
     setRepo(h, "my-repo");
     const stories = numberedStories(11);
@@ -363,8 +379,8 @@ describe("/blueprint command", () => {
     assert.match(task.task, /Required Slices \(Managers\): 2/);
   });
 
-  test("accepts a 49-character slug and carries the optional ref repository", async () => {
-    const folder = "b".repeat(49);
+  test("accepts a 33-character slug and carries the optional ref repository", async () => {
+    const folder = "b".repeat(33);
     setRepo(h, folder);
     writeSpec(h, specWithStories(numberedStories(10)));
 
@@ -374,7 +390,7 @@ describe("/blueprint command", () => {
     assert.match(task.task, /Ref repository: owner\/repo/);
     assert.match(main.userMessages[0].content, /owner\/repo/);
     const state = await statusOf(main, `blueprint-${folder}-plan`);
-    assert.equal(state.details?.status, "ok", "a 49-character slug is accepted");
+    assert.equal(state.details?.status, "ok", "a 33-character slug is accepted");
   });
 
   test("accepts task.maxRecursionDepth -1 as unlimited", async () => {
