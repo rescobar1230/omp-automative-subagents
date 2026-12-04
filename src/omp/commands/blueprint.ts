@@ -78,7 +78,7 @@ export async function defaultReadMaxRecursionDepth(pi: ExtensionAPI): Promise<nu
     // package, which the catch below reads as unreadable.
     const registry = await import("@oh-my-pi/pi-coding-agent/config/registry");
     const value = registry.lookup("task.maxRecursionDepth")?.get(settings);
-    return typeof value === "number" ? value : null;
+    return Number.isInteger(value) ? (value as number) : null;
   } catch {
     return null;
   }
