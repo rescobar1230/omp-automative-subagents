@@ -24,13 +24,14 @@ import {
   CoordinationError,
   coordinationPaths,
   establishImplementation,
+  listImplementationIds,
   ownerFromInput,
   readImplementation,
   reserveManagedEstablishment,
   type ImplementationState,
 } from "../../core/coordination.ts";
 import { classifyCaller } from "../caller.ts";
-import { findCommittedLaunch, listImplementationIds } from "../registry.ts";
+import { findCommittedLaunch } from "../registry.ts";
 import { errorMessage } from "../results.ts";
 import type { Runtime } from "../extension.ts";
 import type { BeforeSubagentSpawnEvent, ExtensionContext, SessionStartEvent, ToolResult } from "../host.ts";

@@ -1195,7 +1195,7 @@ describe("shutdown accounting survives reload, migration, and concurrent evidenc
         implementationId: IMPLEMENTATION,
       });
       assert.equal(reconciled.changed, true, "reconciliation creates the missing accounting");
-      assert.equal(reconciled.state.version, 6);
+      assert.equal(reconciled.state.version, 7);
       assert.equal(reconciled.state.execution.state, "stop_requested");
       assert.equal(reconciled.state.execution.stop!.requestedAt, stoppedAt);
       const manifest = readShutdownManifest(root);

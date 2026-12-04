@@ -1038,7 +1038,7 @@ describe("candidate-bound verification through the managed tool (#7)", () => {
     assert.equal(commits(), "1");
 
     const persisted = read(f.h);
-    assert.equal(persisted.version, 6);
+    assert.equal(persisted.version, 7);
     assert.equal(persisted.verification?.records.length, 1);
     assert.equal(persisted.verification?.records[0].candidate.identity, identity);
     const snapshotDir = join(snapshotsDir, identity.slice("sha256:".length));

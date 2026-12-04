@@ -1765,7 +1765,7 @@ describe("mandate persistence and legacy migration (#5)", () => {
       delete v4.mandate;
       writeFileSync(statePath(root), JSON.stringify(v4, null, 2), "utf8");
       const migratedV4 = read(root);
-      assert.equal(migratedV4.version, 6, "the supported v4 schema is upgraded in memory");
+      assert.equal(migratedV4.version, 7, "the supported v4 schema is upgraded in memory");
       assert.equal(migratedV4.mandate, null, "legacy v4 registries carry no inferred mandate");
 
       // v3 (shutdown accounting, no verification/mandate) is likewise supported.
@@ -1775,7 +1775,7 @@ describe("mandate persistence and legacy migration (#5)", () => {
       delete v3.verification;
       writeFileSync(statePath(root), JSON.stringify(v3, null, 2), "utf8");
       const migratedV3 = read(root);
-      assert.equal(migratedV3.version, 6, "the supported v3 schema is upgraded in memory");
+      assert.equal(migratedV3.version, 7, "the supported v3 schema is upgraded in memory");
       assert.equal(migratedV3.mandate, null, "legacy v3 registries carry no inferred mandate");
 
       const evaluation = coordination.evaluateMandate(migratedV3);
@@ -1803,7 +1803,7 @@ describe("mandate persistence and legacy migration (#5)", () => {
       assert.equal(coordination.evaluateMandate(recorded.state).status, "unreconciled");
       assert.equal(
         JSON.parse(readFileSync(statePath(root), "utf8")).version,
-        6,
+        7,
         "the next durable mutation persists the upgraded schema",
       );
 

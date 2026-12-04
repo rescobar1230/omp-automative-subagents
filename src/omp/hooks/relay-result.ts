@@ -11,10 +11,14 @@
  *
  * Owner stop delivery: the supervisor relays the `stop` instruction with its
  * own `write agent://<owner agent id>`. At `tool_call`, while a durable stop
- * exists and no delivery is recorded yet, core `recordStopShutdown` records
- * `sending` with the owner's session file as target; the matching
- * `tool_result` records `delivered` or `failed`. Core keeps the first
- * evidence, so this happens at most once per stop, and core
+ * exists and no delivery is recorded yet, only content exactly equal to the
+ * stop message issued by the `stop` action is claimed; core `recordStopShutdown`
+ * records `sending` with the owner's session file as target. The message is
+ * rebuilt from the stop record's `issuedWorkerPaths` snapshot, so a worker that
+ * finishes or starts between the stop and this write cannot change which write
+ * counts; records written before the snapshot fall back to the live running
+ * workers. The matching `tool_result` records `delivered` or `failed`. Core
+ * keeps the first evidence, so this happens at most once per stop, and core
  * `expectedOwnerExit` can then explain a post-stop owner exit.
  *
  * The pending maps are module memory of the sending session (the tool_call
@@ -22,12 +26,13 @@
  * stays `sending` in the registry, which core reports as unresolved and never
  * replays.
  */
-import { recordStopShutdown, recordWorkerShutdown } from "../../core/coordination.ts";
+import { recordStopShutdown, recordWorkerShutdown, runningWorkerPaths } from "../../core/coordination.ts";
 import { ownerAgentTarget } from "../caller.ts";
-import type { ToolResultEvent } from "../host.ts";
 import { findCallerImplementation, supervisedImplementations } from "../registry.ts";
 import { errorMessage } from "../results.ts";
+import { stopMessage } from "../stop-message.ts";
 import type { HookHandler } from "./index.ts";
+import { errorText, watchToolDelivery } from "./tool-delivery.ts";
 
 export interface RelayClaim {
   implementationId: string;
@@ -42,66 +47,67 @@ export function noteRelayClaim(toolCallId: string, claim: RelayClaim): void {
   claims.set(toolCallId, claim);
 }
 
-function errorText(event: ToolResultEvent): string {
-  const text = event.content
-    .map((part) => part.text ?? "")
-    .join("\n")
-    .trim();
-  return text || "the relay write failed without an error message";
-}
-
 interface StopSend {
   implementationId: string;
   targetSessionFile: string;
 }
 
-const stopSends = new Map<string, StopSend>();
-
-/**
- * Supervisor `tool_call`: a `write agent://<owner agent id>` for an
- * implementation it supervises, with a durable stop and no shutdown evidence
- * yet, is the stop delivery. `sending` is persisted before the write runs.
- */
-export const recordStopSending: HookHandler<"tool_call"> = (event, ctx, runtime) => {
-  const path = event.input.path;
-  if (ctx.agent.kind !== "main" || event.toolName !== "write" || typeof path !== "string" || !path.startsWith("agent://")) return;
-  try {
-    for (const state of supervisedImplementations(ctx, runtime.coordinationDir, "stop delivery")) {
-      const owner = state.owner;
-      if (!owner || !state.execution.stop || state.execution.shutdown) continue;
-      if (ownerAgentTarget(owner) !== path) continue;
+const stopDelivery = watchToolDelivery<StopSend>({
+  logTag: "stop delivery",
+  delivery: {
+    /**
+     * Supervisor `tool_call`: a `write agent://<owner agent id>` for an
+     * implementation it supervises, with a durable stop and no shutdown
+     * evidence yet, is the stop delivery only when its content is exactly the
+     * stop message the action issued. `sending` is persisted before the write
+     * runs.
+     */
+    claim(event, ctx, runtime) {
+      const path = event.input.path;
+      const content = event.input.content;
+      if (
+        ctx.agent.kind !== "main" ||
+        event.toolName !== "write" ||
+        typeof path !== "string" ||
+        !path.startsWith("agent://") ||
+        typeof content !== "string"
+      ) {
+        return null;
+      }
+      for (const state of supervisedImplementations(ctx, runtime.coordinationDir, "stop delivery")) {
+        const owner = state.owner;
+        const stop = state.execution.stop;
+        if (!owner || !stop || state.execution.shutdown) continue;
+        if (ownerAgentTarget(owner) !== path) continue;
+        // Compare against the message issued at stop time. The snapshot keeps
+        // the claim stable when a worker finishes or starts before this write.
+        const issuedPaths = stop.issuedWorkerPaths ?? runningWorkerPaths(state);
+        if (content !== stopMessage(state, issuedPaths)) continue;
+        recordStopShutdown({
+          coordinationDir: runtime.coordinationDir,
+          implementationId: state.implementationId,
+          state: "sending",
+          targetSessionFile: owner.sessionFile,
+        });
+        return { implementationId: state.implementationId, targetSessionFile: owner.sessionFile };
+      }
+      return null;
+    },
+    /** Supervisor `tool_result` of that same write: `delivered`, or `failed` with the error text. */
+    complete(claim, delivered, error, runtime) {
       recordStopShutdown({
         coordinationDir: runtime.coordinationDir,
-        implementationId: state.implementationId,
-        state: "sending",
-        targetSessionFile: owner.sessionFile,
+        implementationId: claim.implementationId,
+        state: delivered ? "delivered" : "failed",
+        targetSessionFile: claim.targetSessionFile,
+        ...(error ? { error } : {}),
       });
-      stopSends.set(event.toolCallId, { implementationId: state.implementationId, targetSessionFile: owner.sessionFile });
-      return;
-    }
-  } catch (error) {
-    // The write itself is the supervisor's; missing evidence leaves the exit unexplained, never blocked.
-    console.error(`[omp-automative-subagents] stop delivery not recorded: ${errorMessage(error)}`);
-  }
-};
+    },
+  },
+});
 
-/** Supervisor `tool_result` of that same write: `delivered`, or `failed` with the error text. */
-export const recordStopDelivery: HookHandler<"tool_result"> = (event, _ctx, runtime) => {
-  const send = stopSends.get(event.toolCallId);
-  if (!send) return;
-  stopSends.delete(event.toolCallId);
-  try {
-    recordStopShutdown({
-      coordinationDir: runtime.coordinationDir,
-      implementationId: send.implementationId,
-      state: event.isError ? "failed" : "delivered",
-      targetSessionFile: send.targetSessionFile,
-      ...(event.isError ? { error: errorText(event) } : {}),
-    });
-  } catch (error) {
-    console.error(`[omp-automative-subagents] stop delivery outcome not recorded: ${errorMessage(error)}`);
-  }
-};
+export const recordStopSending = stopDelivery.sending;
+export const recordStopDelivery = stopDelivery.outcome;
 
 export const recordRelayResult: HookHandler<"tool_result"> = (event, ctx, runtime) => {
   const claim = claims.get(event.toolCallId);

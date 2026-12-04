@@ -705,13 +705,13 @@ describe("serialized persistence fails closed", () => {
 
       // The next durable mutation persists the upgraded schema.
       const stopped = stopRegistry(root, { reason: "migrated stop" });
-      assert.equal(stopped.state.version, 6, "the in-memory registry is upgraded");
+      assert.equal(stopped.state.version, 7, "the in-memory registry is upgraded");
       const persisted = JSON.parse(readFileSync(statePath, "utf8"));
-      assert.equal(persisted.version, 6, "the upgrade is persisted");
+      assert.equal(persisted.version, 7, "the upgrade is persisted");
       assert.equal(persisted.execution.state, "stopped", "no workers exist, so worker accounting is complete");
       assert.ok(persisted.revision >= 1, "the upgrade establishes the monotonic revision");
       assert.equal(persisted.execution.stop.reason, "migrated stop");
-      assert.equal(read(root).version, 6);
+      assert.equal(read(root).version, 7);
 
       // Rotation kept the previous schema as the recoverable backup; only the
       // current file is upgraded.
@@ -719,11 +719,97 @@ describe("serialized persistence fails closed", () => {
 
       // The previous runtime's v1-only reader fails closed on the upgrade; it
       // never rewrites or silently strips execution authority.
-      assert.throws(() => previousRuntimeV1Reader(persisted), /unsupported state version 6/);
-      assert.throws(() => previousRuntimeV1Reader(readFileSync(statePath, "utf8")), /unsupported state version 6/);
+      assert.throws(() => previousRuntimeV1Reader(persisted), /unsupported state version 7/);
+      assert.throws(() => previousRuntimeV1Reader(readFileSync(statePath, "utf8")), /unsupported state version 7/);
       // The #2-era runtime stops at version 2, so it cannot silently drop the
       // v3 shutdown accounting, v4 verification, or v5 mandate fields.
-      assert.throws(() => previousRuntimeV2Reader(persisted), /unsupported state version 6/);
+      assert.throws(() => previousRuntimeV2Reader(persisted), /unsupported state version 7/);
+    });
+  });
+
+  it("upgrades a version-6 registry with no requests and persists the empty list", async () => {
+    await withRoot(async (root) => {
+      establishRegistry(root);
+      const statePath = join(coordDir(root), "implementations", IMPLEMENTATION, "state.json");
+      // A registry written before owner requests existed.
+      const v6 = JSON.parse(readFileSync(statePath, "utf8"));
+      v6.version = 6;
+      delete v6.requests;
+      writeFileSync(statePath, JSON.stringify(v6, null, 2), "utf8");
+
+      const migrated = read(root);
+      assert.equal(migrated.version, 7, "the supported v6 schema is upgraded in memory");
+      assert.deepEqual(migrated.requests, [], "an absent requests field means no requests");
+
+      stopRegistry(root, { reason: "persist the requests upgrade" });
+      const persisted = JSON.parse(readFileSync(statePath, "utf8"));
+      assert.equal(persisted.version, 7, "the next durable mutation persists the upgraded schema");
+      assert.deepEqual(persisted.requests, [], "the upgraded registry records the field");
+    });
+  });
+
+  it("never prunes resolved relays, and keeps pending requests", async () => {
+    await withRoot(async (root) => {
+      establishRegistry(root);
+      establishRegistry(root, {
+        implementationId: "impl-two",
+        owner: makeOwner(root, 1, { sessionFile: join(root, "sessions", "target.jsonl") }),
+      });
+      const owner = read(root).owner!;
+      const expectedOwner = { sessionFile: owner.sessionFile, runtimeId: owner.runtimeId };
+      const relayIds: string[] = [];
+      for (let index = 0; index < 129; index += 1) {
+        relayIds.push(
+          coordination.fileRequest({
+            coordinationDir: coordDir(root),
+            implementationId: IMPLEMENTATION,
+            generation: owner.generation,
+            expectedOwner,
+            kind: "relay",
+            targetImplementationId: "impl-two",
+            body: `relay ${index}`,
+          }).id,
+        );
+      }
+      for (const requestId of relayIds) {
+        coordination.acknowledgeRequest({
+          coordinationDir: coordDir(root),
+          implementationId: IMPLEMENTATION,
+          requestId,
+          outcome: "declined",
+          reason: "test decline",
+        });
+      }
+      const pendingId = coordination.fileRequest({
+        coordinationDir: coordDir(root),
+        implementationId: IMPLEMENTATION,
+        generation: owner.generation,
+        expectedOwner,
+        kind: "relay",
+        targetImplementationId: "impl-two",
+        body: "pending relay stays listed",
+      }).id;
+
+      const persisted = read(root);
+      const persistedRelays = persisted.requests.filter((request) => request.kind === "relay");
+      assert.equal(persistedRelays.length, 130, "resolved and pending relays stay listed");
+      assert.equal(
+        persistedRelays.filter((request) => request.state !== "pending").length,
+        129,
+        "every resolved relay stays listed",
+      );
+      assert.equal(persistedRelays.find((request) => request.id === pendingId)?.state, "pending");
+      const statusView = coordination.requestsForImplementation(coordDir(root), IMPLEMENTATION);
+      assert.equal(
+        statusView.requests.filter((request) => request.kind === "relay" && request.state !== "pending").length,
+        129,
+        "the status view lists every resolved relayed message",
+      );
+      assert.equal(
+        statusView.requests.find((request) => request.id === pendingId)?.state,
+        "pending",
+        "the status view lists the pending request",
+      );
     });
   });
 
@@ -768,7 +854,7 @@ describe("serialized persistence fails closed", () => {
         implementationId: IMPLEMENTATION,
         confirm: true,
       });
-      assert.equal(restored.version, 6, "recovery persists the upgraded schema");
+      assert.equal(restored.version, 7, "recovery persists the upgraded schema");
       assert.equal(restored.execution.state, "stopped");
       assert.equal(restored.execution.stop!.requestedAt, requestedAt);
       assert.equal(restored.execution.stop!.reason, "legacy durable stop");
@@ -777,8 +863,8 @@ describe("serialized persistence fails closed", () => {
       assert.equal(restored.owner!.status, "active", "unrelated ownership evidence is restored");
 
       const persisted = JSON.parse(readFileSync(statePath, "utf8"));
-      assert.equal(persisted.version, 6);
-      assert.throws(() => previousRuntimeV1Reader(persisted), /unsupported state version 6/);
+      assert.equal(persisted.version, 7);
+      assert.throws(() => previousRuntimeV1Reader(persisted), /unsupported state version 7/);
       // The preserved fence is still effective after the recovery/reload path.
       assert.equal(read(root).execution.state, "stopped");
       assert.equal(persisted.shutdown.scope, "worker-accounting", "worker accounting survives migration/recovery");
