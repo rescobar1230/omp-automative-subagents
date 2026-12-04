@@ -210,9 +210,21 @@ describe("run-wide supervisor stop", () => {
     }
   });
 
-  test("does not fence a longer hyphenated slug that starts with the run slug", async () => {
-    const inRun = ["blueprint-foo-plan", "blueprint-foo-s2-manager", "blueprint-foo-s2-u03"];
-    const otherRun = ["blueprint-foo-bar-plan", "blueprint-foo-bar-s1-u01"];
+  test("fences every run id form and leaves longer slugs untouched", async () => {
+    const inRun = [
+      "blueprint-foo-plan",
+      "blueprint-foo-s1-amendment-q1",
+      "blueprint-foo-s1-final-inspection",
+      "blueprint-foo-s1-manager",
+      "blueprint-foo-s2-u03",
+    ];
+    const otherRun = [
+      "blueprint-foo-bar-plan",
+      "blueprint-foo-bar-s1-manager",
+      "blueprint-foo-bar-s1-u01",
+      "blueprint-foo-bar-s1-amendment-q1",
+      "blueprint-foo-bar-s1-final-inspection",
+    ];
     for (const implementationId of [...inRun, ...otherRun]) {
       establish(h, main, implementationId, `Owner-${implementationId.slice(10)}`, join(h.root, `${implementationId}.jsonl`));
     }
@@ -224,8 +236,32 @@ describe("run-wide supervisor stop", () => {
       implementations.map((entry) => entry.implementation),
       inRun,
     );
+    for (const implementationId of inRun) {
+      const current = registry(h, implementationId);
+      assert.equal(current.execution.state, "stopped", implementationId);
+      assert.equal(current.execution.stop?.reason, "halt", implementationId);
+    }
     for (const implementationId of otherRun) {
       assert.equal(registry(h, implementationId).execution.stop, null, `${implementationId} belongs to slug foo-bar`);
+    }
+  });
+
+  test("stops implementations whose ids fit the 64-character limit", async () => {
+    const managerSlug = "a".repeat(43);
+    const planSlug = "b".repeat(49);
+    const managerId = `blueprint-${managerSlug}-s1-manager`;
+    const planId = `blueprint-${planSlug}-plan`;
+    establish(h, main, managerId, "ManagerOwner", join(h.root, "ManagerOwner.jsonl"));
+    establish(h, main, planId, "PlanOwner", join(h.root, "PlanOwner.jsonl"));
+
+    for (const slug of [managerSlug, planSlug]) {
+      const stopped = await main.callTool("subagent_handover", { action: "stop", run: slug, reason: "halt" });
+      assert.ok(!stopped.isError, text(stopped));
+    }
+    for (const implementationId of [managerId, planId]) {
+      const current = registry(h, implementationId);
+      assert.equal(current.execution.state, "stopped", implementationId);
+      assert.equal(current.execution.stop?.reason, "halt", implementationId);
     }
   });
 
@@ -406,6 +442,15 @@ describe("run-wide stop refusals", () => {
     const mixedCase = await main.callTool("subagent_handover", { action: "stop", run: "MVP_v2" });
     assert.ok(!mixedCase.isError, text(mixedCase));
     assert.equal(registry(h, "blueprint-MVP_v2-plan").execution.stop?.requestedAt !== undefined, true);
+
+    // 49 characters is the longest slug whose shortest run id (blueprint-<slug>-plan) fits 64.
+    const maxSlug = await main.callTool("subagent_handover", { action: "stop", run: "a".repeat(49) });
+    assert.equal(maxSlug.isError, true);
+    assert.equal(maxSlug.details?.code, "not-found");
+    const oversizedSlug = await main.callTool("subagent_handover", { action: "stop", run: "a".repeat(50) });
+    assert.equal(oversizedSlug.isError, true);
+    assert.equal(oversizedSlug.details?.code, "invalid");
+    assert.match(text(oversizedSlug), /49/);
 
     // A slug is never a literal id prefix: this names blueprint-blueprint-foo.
     const literalId = await main.callTool("subagent_handover", { action: "stop", run: "blueprint-foo" });

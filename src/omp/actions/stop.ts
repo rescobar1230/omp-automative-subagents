@@ -24,21 +24,51 @@ export interface StopInstruction {
 const IMPLEMENTATION_ID_LENGTH = 64;
 
 /**
+ * The fixed id suffixes of a Blueprint run (Blueprint #36):
+ * `blueprint-<slug>-<suffix>`. `<N>` stands for one or more digits. This list
+ * drives the run matcher, the shortest-suffix slug bound, and their docs.
+ */
+export const RUN_ID_SUFFIX_FORMS = [
+  "plan",
+  "s<N>-manager",
+  "s<N>-u<NN>",
+  "s<N>-amendment-q<N>",
+  "s<N>-final-inspection",
+] as const;
+
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** The shortest concrete suffix (`-plan`, including its hyphen). */
+const SHORTEST_RUN_ID_SUFFIX = `-${RUN_ID_SUFFIX_FORMS.map((form) => form.replace(/<N+>/g, "1")).reduce(
+  (shortest, form) => (form.length < shortest.length ? form : shortest),
+)}`;
+
+/** A slug cannot exceed the length whose shortest run id still fits. */
+const MAX_RUN_SLUG_LENGTH = IMPLEMENTATION_ID_LENGTH - "blueprint-".length - SHORTEST_RUN_ID_SUFFIX.length;
+
+const RUN_ID_SUFFIX_PATTERN = RUN_ID_SUFFIX_FORMS.map((form) =>
+  escapeRegExp(form).replace(/<N+>/g, "\\d+"),
+).join("|");
+
+/**
  * A slug must start alphanumeric and use only implementation-id characters
- * (core `IMPLEMENTATION_ID_RE`), and the fixed suffixes of its run ids must fit
- * the 64-character implementation-id limit.
+ * (core `IMPLEMENTATION_ID_RE`). At least one run id must fit the
+ * 64-character implementation-id limit, so the slug is bounded by the shortest
+ * suffix in `RUN_ID_SUFFIX_FORMS` (`-plan`).
  */
 function assertRunSlug(run: unknown): asserts run is string {
   if (typeof run !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(run)) {
     throw new CoordinationError(
       "invalid",
-      "subagent_handover stop `run` must be a Blueprint slug: 1-64 characters of A-Z a-z 0-9 . _ - (must start alphanumeric).",
+      "subagent_handover stop `run` must be a Blueprint slug: A-Z a-z 0-9 . _ - (must start alphanumeric).",
     );
   }
-  if (`blueprint-${run}-s1-manager`.length > IMPLEMENTATION_ID_LENGTH) {
+  if (run.length > MAX_RUN_SLUG_LENGTH) {
     throw new CoordinationError(
       "invalid",
-      `subagent_handover stop \`run\` is too long: its implementation ids would exceed ${IMPLEMENTATION_ID_LENGTH} characters.`,
+      `subagent_handover stop \`run\` is too long: a slug of at most ${MAX_RUN_SLUG_LENGTH} characters is needed ` +
+        `for its shortest implementation id (blueprint-<slug>${SHORTEST_RUN_ID_SUFFIX}) to fit ` +
+        `${IMPLEMENTATION_ID_LENGTH} characters.`,
     );
   }
 }
@@ -195,10 +225,10 @@ function stopOne(
 /**
  * Run-wide stop (Blueprint #36, E3): one supervisor call applies the
  * per-implementation stop to every implementation of the run. Matching is the
- * spec's exact id scheme, `blueprint-<slug>-plan`, `blueprint-<slug>-s<N>-manager`,
- * and `blueprint-<slug>-s<N>-u<NN>`; a longer slug that merely starts with the
- * same text belongs to another run. The whole call is refused before any write
- * when a matching implementation is not supervised by this session.
+ * exact id scheme `blueprint-<slug>-<suffix>` for every entry of
+ * `RUN_ID_SUFFIX_FORMS`; a longer slug that merely starts with the same text
+ * belongs to another run. The whole call is refused before any write when a
+ * matching implementation is not supervised by this session.
  */
 async function stopRun(
   params: Record<string, unknown>,
@@ -213,7 +243,7 @@ async function stopRun(
   assertRunSlug(run);
   const prefix = `blueprint-${run}`;
   const escaped = run.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const runId = new RegExp(`^blueprint-${escaped}-(?:plan|s\\d+-manager|s\\d+-u\\d+)$`);
+  const runId = new RegExp(`^blueprint-${escaped}-(?:${RUN_ID_SUFFIX_PATTERN})$`);
   const implementationIds = listImplementationIds(coordinationDir).filter((id) => runId.test(id));
   if (!implementationIds.length) {
     throw new CoordinationError("not-found", `No managed implementations match run "${run}"; nothing was changed.`);
