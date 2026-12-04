@@ -16,6 +16,7 @@ import {
   beginHandover,
   establishImplementation,
   finishWorker,
+  markOwnerExited,
   ownerFromInput,
   readImplementation,
   registerWorker,
@@ -238,6 +239,46 @@ describe("durable supervisor stop", () => {
     await main.fire("tool_call", again);
     await main.fire("tool_result", { ...again, content: [{ type: "text", text: "sent" }], isError: false });
     assert.deepEqual(registry(h).execution.shutdown, failed, "at most one delivery record per stop");
+  });
+
+  test("records the issued stop write after its running worker finishes before the send", async () => {
+    establish(h, main, owner.agentId, owner.sessionFile);
+    const worker = registerRunningWorker(h, "Orch.LateWorker");
+    const stopped = await main.callTool("subagent_handover", {
+      action: "stop",
+      implementation: IMPL,
+      reason: "late worker finish",
+    });
+    assert.ok(!stopped.isError, text(stopped));
+    const instruction = stopped.details?.instruction as Instruction;
+    assert.ok(instruction.content.includes("agent://Orch.LateWorker"), "the running worker is named at stop time");
+
+    // The worker finishes before the supervisor sends the exact issued message.
+    // A live rebuild would now say "No running workers are registered."
+    finish(h, worker);
+    assert.equal(registry(h).execution.state, "stopped", "the late finish completes accounting");
+
+    const write = { toolName: "write", input: { path: instruction.path, content: instruction.content } };
+    await main.fire("tool_call", { ...write, toolCallId: "tc-late-stop" });
+    const sending = registry(h).execution.shutdown;
+    assert.equal(sending?.state, "sending", "the issued message stays the stop delivery after worker state changed");
+    assert.equal(sending?.targetSessionFile, owner.sessionFile);
+    await main.fire("tool_result", {
+      ...write,
+      toolCallId: "tc-late-stop",
+      content: [{ type: "text", text: "sent" }],
+      isError: false,
+    });
+    assert.equal(registry(h).execution.shutdown?.state, "delivered");
+
+    markOwnerExited({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      generation: 1,
+      sessionFile: owner.sessionFile,
+      diagnostics: { source: "lifecycle", reason: "lifecycle-aborted" },
+    });
+    assert.equal(registry(h).owner?.exitDiagnostics?.expected, true, "the delivered stop explains the owner exit");
   });
 });
 

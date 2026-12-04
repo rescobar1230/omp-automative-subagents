@@ -1,7 +1,5 @@
-import { readdirSync } from "node:fs";
-import { join } from "node:path";
-
 import {
+  listImplementationIds,
   readImplementation,
   type HandoverRecord,
   type ImplementationState,
@@ -50,19 +48,6 @@ export function findCallerImplementation(
     if (retired) return { state, caller: "retired-owner", retiredLease: retired };
   }
   return null;
-}
-
-/**
- * Every implementation id under `<coordinationDir>/implementations`, sorted.
- * A missing directory means no implementations; any other error rethrows.
- */
-export function listImplementationIds(coordinationDir: string): string[] {
-  try {
-    return readdirSync(join(coordinationDir, "implementations")).sort();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
 }
 
 /**

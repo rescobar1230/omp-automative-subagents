@@ -977,7 +977,7 @@ describe("milestone and acceptance reporting through the continuation view (#8)"
     recordReview(f, candidate, "spec", "pass");
     const acceptance = recordAcceptance(f, candidate);
     const persisted = read(f.h);
-    assert.equal(persisted.version, 6, "the registry schema is unchanged");
+    assert.equal(persisted.version, 7, "the registry schema is unchanged");
     assert.equal(persisted.verification?.version, 1);
     assert.equal(persisted.verification?.records.length, 4);
 

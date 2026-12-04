@@ -15,6 +15,7 @@ import { claimSupervisorSpawn } from "./launch.ts";
 import { recordWorkerLifecycle } from "./lifecycle.ts";
 import { managedTriggerTurnEnd } from "./managed-trigger.ts";
 import { recordRelayResult, recordStopDelivery, recordStopSending } from "./relay-result.ts";
+import { recordRequestDeliveryResult, recordRequestSending } from "./requests.ts";
 import { startSupervisorPoll } from "./supervisor-poll.ts";
 
 export type HookHandler<K extends ExtensionEventName> = (
@@ -35,8 +36,8 @@ export const hooks: HookTable = {
   turn_end: [contextTurnEnd, managedTriggerTurnEnd],
   agent_end: [contextAgentEnd],
   // fence first: a blocked call never records a stop delivery attempt.
-  tool_call: [fence, recordStopSending],
-  tool_result: [recordRelayResult, recordStopDelivery],
+  tool_call: [fence, recordStopSending, recordRequestSending],
+  tool_result: [recordRelayResult, recordStopDelivery, recordRequestDeliveryResult],
   // claimSupervisorSpawn acts only in main sessions, gateWorkerSpawn only in the current owner.
   before_subagent_spawn: [claimSupervisorSpawn, gateWorkerSpawn],
 };

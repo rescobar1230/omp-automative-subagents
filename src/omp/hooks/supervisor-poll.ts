@@ -40,8 +40,10 @@ import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, TimerHandle } from "../host.ts";
 import { supervisedImplementations } from "../registry.ts";
 import { errorMessage } from "../results.ts";
+import { sessionKey } from "../session-key.ts";
 import type { HookHandler } from "./index.ts";
 import { advanceAutomaticHandover } from "./managed-trigger.ts";
+import { surfacePendingRequests } from "./requests.ts";
 import { checkRuntimeError } from "./runtime-error.ts";
 
 export const SUPERVISOR_POLL_MS = 3_000;
@@ -58,6 +60,7 @@ export type SupervisorCheck = (state: ImplementationState, poll: SupervisorPoll)
 
 const CHECKS: ReadonlyArray<[name: string, check: SupervisorCheck]> = [
   ["runtime-error notice", checkRuntimeError],
+  ["owner request delivery", surfacePendingRequests],
   ["automatic handover", advanceAutomaticHandover],
   ["result delivery", markResultsDelivered],
   ["shutdown manifest refresh", refreshShutdownManifest],
@@ -74,14 +77,6 @@ function refreshShutdownManifest(state: ImplementationState): void {
       `[omp-automative-subagents] shutdown manifest for ${state.implementationId} not written: ${projectionError}`,
     );
   }
-}
-
-/**
- * A stable per-session key: the session file (unique per session; the main
- * agent id is not, S6), or the session id for an unpersisted session.
- */
-export function sessionKey(ctx: ExtensionContext): string {
-  return ctx.sessionManager.getSessionFile() ?? `session:${ctx.sessionManager.getSessionId()}`;
 }
 
 const timers = new Map<string, { ctx: ExtensionContext; handle: TimerHandle }>();

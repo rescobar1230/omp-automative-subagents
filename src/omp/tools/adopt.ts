@@ -18,6 +18,7 @@ import {
   CoordinationError,
   adoptGeneration,
   clearRuntimeError,
+  listImplementationIds,
   mutateImplementation,
   readImplementation,
   recordRuntimeError,
@@ -36,7 +37,6 @@ import { coordinationErrorResult } from "../actions/continuation.ts";
 import type { ActionHandler } from "../actions/index.ts";
 import { markResultsDelivered } from "../delivery.ts";
 import type { ExtensionContext } from "../host.ts";
-import { listImplementationIds } from "../registry.ts";
 import { errorMessage } from "../results.ts";
 
 function forbidden(message: string): CoordinationError {

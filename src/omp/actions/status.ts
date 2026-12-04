@@ -11,8 +11,10 @@ import { resolve } from "node:path";
 import {
   CoordinationError,
   readImplementation,
+  requestsForImplementation,
   type ImplementationState,
   type OwnerStatus,
+  type RequestsForImplementation,
 } from "../../core/coordination.ts";
 import {
   projectStatus,
@@ -72,11 +74,17 @@ export async function status(
     assertMayInspect(ctx, state);
     const snapshot = projectStatus(state);
     const continuation = buildContinuation(state, typeof params.worktree === "string" ? params.worktree : null);
+    const requests = requestsForImplementation(runtime.coordinationDir, implementationId);
     return {
       content: [
-        { type: "text", text: `${handoverStatusText(snapshot, ownerLaunchText(state))}\n\n${continuationStatusText(continuation)}` },
+        {
+          type: "text",
+          text:
+            `${handoverStatusText(snapshot, ownerLaunchText(state))}\n${requestsStatusText(requests)}\n\n` +
+            `${continuationStatusText(continuation)}`,
+        },
       ],
-      details: { status: "ok", ...snapshot, continuation },
+      details: { status: "ok", ...snapshot, continuation, requests: requests.requests },
     };
   } catch (error) {
     return coordinationErrorResult(error);
@@ -106,6 +114,34 @@ function formatOwnerExitDiagnostics(diagnostics: OwnerExitDiagnosticsProjection 
     `last run ${text(diagnostics?.lastRunId)}`,
     `message ${text(diagnostics?.message)}`,
   ].join(", ");
+}
+
+/**
+ * Every request that concerns this implementation: the ones it filed, and
+ * relays another implementation filed against it. Relays live in their filing
+ * owner's registry; this view collects the cross-registry relays addressed to
+ * the target, so the target's owner restart loses none of them. Bodies are
+ * bounded so status stays readable.
+ */
+function requestsStatusText(view: RequestsForImplementation): string {
+  if (view.requests.length === 0 && view.skipped.length === 0) return "Requests: none";
+  const lines = ["Requests:"];
+  for (const request of view.requests) {
+    const scope =
+      request.kind === "relay"
+        ? `relay ${request.sourceImplementationId} -> ${request.targetImplementationId}`
+        : `slice-ready ${request.sourceImplementationId}`;
+    const decline = request.declineReason ? ` (${request.declineReason})` : "";
+    const delivery = request.delivery
+      ? ` [delivery ${request.delivery.state}${request.delivery.error ? `: ${request.delivery.error}` : ""}]`
+      : "";
+    const body = request.body.length > 500 ? `${request.body.slice(0, 500)}…` : request.body;
+    lines.push(`- ${request.id} ${scope}: ${request.state}${decline}${delivery} body=${JSON.stringify(body)}`);
+  }
+  if (view.skipped.length > 0) {
+    lines.push(`Unreadable registries skipped: ${view.skipped.join(", ")}`);
+  }
+  return lines.join("\n");
 }
 
 function handoverStatusText(status: ImplementationStatus, launch: string): string {

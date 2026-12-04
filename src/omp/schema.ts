@@ -161,6 +161,18 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
     expected_digest: string("Reconcile only: exact baseline digest observed in status/continuation."),
     expected_mandate_revision: number("Restart only: exact renewed baseline revision the supervisor observed after the stop."),
     expected_mandate_digest: string("Restart only: exact renewed baseline digest the supervisor observed after the stop."),
+    request_kind: oneOf(
+      ["relay", "slice-ready"],
+      "For action=request, exact current owner: relay (target implementation id + body) or slice-ready (Blueprint issue reference).",
+    ),
+    target: string("For request_kind=relay: the target implementation id; the message is recorded against it, not a session."),
+    body: string("For request_kind=relay: the exact message body the supervisor must relay once."),
+    issue: string("For request_kind=slice-ready: the Blueprint issue reference reported ready."),
+    request_id: string("For action=request, supervisor: the pending request id being acknowledged."),
+    outcome: oneOf(
+      ["delivered", "declined"],
+      "For action=request, supervisor: the recorded outcome. A relay delivery is recorded from the supervisor's write, never acknowledged here.",
+    ),
   },
   required: ["action"],
   additionalProperties: true,

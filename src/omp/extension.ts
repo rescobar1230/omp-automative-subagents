@@ -150,7 +150,7 @@ function register(pi: ExtensionAPI, coordinationDir: string, automaticHandoverAg
     name: "subagent_handover",
     label: "Subagent handover",
     description:
-      "Managed-owner coordination (supervisor; the exact current owner may only call status and scope-free reconcile): " +
+      "Managed-owner coordination (supervisor; the exact current owner may call status, scope-free reconcile, and request): " +
       `${ACTIONS.join(", ")}.`,
     parameters: SUBAGENT_HANDOVER_PARAMETERS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {

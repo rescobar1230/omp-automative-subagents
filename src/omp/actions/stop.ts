@@ -1,17 +1,18 @@
 import {
   CoordinationError,
   readImplementation,
+  listImplementationIds,
   reconcileShutdown,
   requestStop,
-  type ImplementationState,
+  runningWorkerPaths,
   type ShutdownEvidenceInput,
 } from "../../core/coordination.ts";
 import { projectStatus, type ImplementationStatus } from "../../core/projection.ts";
 import { classifyCaller, ownerAgentTarget } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
-import { listImplementationIds } from "../registry.ts";
 import { coordinationErrorResult } from "./continuation.ts";
+import { stopMessage } from "../stop-message.ts";
 import type { ActionHandler } from "./index.ts";
 
 /** The one `write` the supervisor issues to deliver a stop (brief invariant 4). */
@@ -71,27 +72,6 @@ function assertRunSlug(run: unknown): asserts run is string {
         `${IMPLEMENTATION_ID_LENGTH} characters.`,
     );
   }
-}
-
-/**
- * The fixed owner message. omp has no pane send: the supervisor relays it with
- * `write agent://<owner>`, and the owner relays the stop to each running worker
- * (B1 allows one `write agent://<worker>` per run while fenced).
- */
-function stopMessage(state: ImplementationState, workerPaths: string[]): string {
-  const stop = state.execution.stop!;
-  const workers = workerPaths.length
-    ? `Tell each running worker to stop and preserve its work, exactly once each: ${workerPaths
-        .map((path) => `write ${path}`)
-        .join(", ")}. A worker shutdown is not a new task.`
-    : "No running workers are registered.";
-  return (
-    `STOP REQUESTED for implementation "${state.implementationId}" by supervisor ${stop.supervisorSessionId} ` +
-    `at ${new Date(stop.requestedAt).toISOString()}` +
-    (stop.reason ? `. Reason: ${stop.reason}` : "") +
-    `. Durable stop intent is recorded: no new dispatch, worker resume, integration, or handover progression is authorized. ` +
-    `${workers} Preserve dirty files and unintegrated work; do not clean up, retry, or start new work. Then end your turn.`
-  );
 }
 
 /** Core validates these bounded, supervisor-supplied references. */
@@ -158,9 +138,8 @@ function stopOne(
   });
 
   // Only a newly created stop issues the instruction; a repeat never does.
-  const workerPaths = Object.values(stopped.state.workers)
-    .filter((worker) => worker.status === "running")
-    .map((worker) => `agent://${worker.workerId}`);
+  // Build it from the stop record's snapshot, never the live worker set.
+  const workerPaths = stopped.state.execution.stop?.issuedWorkerPaths ?? runningWorkerPaths(stopped.state);
   const owner = stopped.state.owner;
   const instruction: StopInstruction | null =
     stopped.created && owner

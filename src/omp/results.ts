@@ -12,6 +12,11 @@ export function errorResult(text: string): ToolResult {
   return { content: [{ type: "text", text }], isError: true };
 }
 
+/** A tool refusal carrying its stable error code in `details`. */
+export function refusal(code: string, message: string): ToolResult {
+  return { content: [{ type: "text", text: message }], details: { error: message, code }, isError: true };
+}
+
 /** A hook's block decision with the reason the model sees. */
 export function block(reason: string): BlockResult {
   return { block: true, reason };
