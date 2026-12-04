@@ -50,9 +50,6 @@ const BLUEPRINT_SLUG_MAX =
   IMPLEMENTATION_ID_MAX_LENGTH - PLAN_IMPLEMENTATION_PREFIX.length - LONGEST_RUN_ID_SUFFIX;
 const BLUEPRINT_SLUG_RE = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${BLUEPRINT_SLUG_MAX - 1}}$`);
 
-/** omp's settings registry; a Bun virtual module, absent under Node tests. */
-const SETTINGS_REGISTRY = "@oh-my-pi/pi-coding-agent/config/registry";
-
 /** The policy documents every Supervisor prompt makes the session load. */
 const SUPERVISOR_POLICY_FILES = [
   "/home/rigo/.omp/agent/skills/to-blueprint/SKILL.md",
@@ -75,14 +72,12 @@ export async function defaultReadMaxRecursionDepth(pi: ExtensionAPI): Promise<nu
   try {
     const settings = pi.pi.settings;
     if (settings === undefined || settings === null) return null;
-    // Runtime-selected on purpose: this module is a Bun virtual module in omp
-    // and does not exist under Node, so a static import would break every test.
-    const specifier: string = SETTINGS_REGISTRY;
-    const registry = (await import(specifier)) as {
-      lookup?: (key: string) => { get(settings: unknown): unknown } | undefined;
-    };
-    const setting = registry.lookup?.("task.maxRecursionDepth");
-    const value = setting?.get(settings);
+    // omp serves this subpath as a virtual module and resolves it only for a
+    // literal specifier; a computed one escapes its loader and never resolves.
+    // It stays a dynamic import because Node (the test runner) has no such
+    // package, which the catch below reads as unreadable.
+    const registry = await import("@oh-my-pi/pi-coding-agent/config/registry");
+    const value = registry.lookup("task.maxRecursionDepth")?.get(settings);
     return typeof value === "number" ? value : null;
   } catch {
     return null;
