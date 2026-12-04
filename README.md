@@ -22,13 +22,7 @@ extensions:
 
 For a single run, use `omp -e /home/rigo/projects/omp-automative-subagents` instead.
 
-Set a compaction trigger for the owner agent above the 127,000-token handover threshold. Otherwise omp compacts the owner before the managed handover can fire:
-
-```yaml
-task:
-  agentCompactionThresholdOverrides:
-    mp-orchestrator: 160000
-```
+omp's default compaction trigger sits far above the 127,000-token handover threshold (690,000 tokens on 1M-context models), so the managed handover fires first without any per-agent compaction override. Leave `task.agentCompactionThresholdOverrides` unset for the owner agent: an override below the default only makes omp compact the owner earlier.
 
 ## Tools
 
