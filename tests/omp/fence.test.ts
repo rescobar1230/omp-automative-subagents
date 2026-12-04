@@ -19,6 +19,7 @@ import {
   registerWorker,
   requestStop,
   resultEventId,
+  setMandateBaseline,
   updateWorker,
   type ImplementationState,
   type WorkerRecord,
@@ -125,6 +126,11 @@ function xd(tool: string, args: unknown) {
   return { path: `xd://${tool}`, content: JSON.stringify(args) };
 }
 
+/** omp runs extension tools as bash tool commands: `<tool> -j '<json>'`. */
+function bashCommand(tool: string, args: unknown) {
+  return { command: `${tool} -j '${JSON.stringify(args)}'` };
+}
+
 let callCount = 0;
 function call(session: FakeSession, toolName: string, input: Record<string, unknown> = {}) {
   callCount += 1;
@@ -192,6 +198,34 @@ describe("owner fence under a durable stop (hand 3992, tool_call part)", () => {
     assert.equal(await call(owner, "write", xd("subagent_handover", { action: "status", implementation: IMPL })), undefined);
   });
 
+  test("exact-owner status and subagent_ready run as single bash tool commands", async () => {
+    assert.equal(await call(owner, "bash", bashCommand("subagent_handover", { action: "status", implementation: IMPL })), undefined);
+    assert.equal(await call(owner, "bash", bashCommand("subagent_ready", { handover_id: "h", generation: 1 })), undefined);
+  });
+
+  test("a bash tool command with a mutating action is blocked by the stop", async () => {
+    const result = await call(owner, "bash", bashCommand("subagent_handover", { action: "record", implementation: IMPL }));
+    assert.equal(result?.block, true);
+    assert.match(result?.reason ?? "", /stop/i);
+  });
+
+  test("a bash command that chains anything onto a tool command stays a bash call", async () => {
+    const status = bashCommand("subagent_handover", { action: "status", implementation: IMPL }).command;
+    for (const command of [
+      `${status}; touch x`,
+      `${status} && touch x`,
+      `${status} | tee x`,
+      `${status} > x`,
+      `${status}\ntouch x`,
+      `touch x; ${status}`,
+      `subagent_handover -j "$(touch x)"`,
+      `subagent_handover -j '{"action":"status","implementation":"${IMPL}"}' extra`,
+    ]) {
+      const result = await call(owner, "bash", { command });
+      assert.equal(result?.block, true, command);
+    }
+  });
+
   test("status for another implementation does not take the exact-owner exception", async () => {
     const result = await call(owner, "subagent_handover", { action: "status", implementation: "impl-other" });
     assert.equal(result?.block, true);
@@ -246,6 +280,68 @@ describe("owner fence without a stop", () => {
     const result = await call(owner, "read", { path: "notes.md" });
     assert.equal(result?.block, true);
     assert.match(result?.reason ?? "", /registry unreadable/i);
+  });
+});
+
+describe("owner fence before mandate reconciliation", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let owner: FakeSession;
+  let digest: string;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    owner = await h.addSession({ id: "Orch", kind: "sub", parent: main });
+    establish(h, main, owner);
+    digest = setMandateBaseline({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+      packet: {
+        brief_ref: "brief.md",
+        frontier_ref: "frontier",
+        frontier_contract_ids: ["c1"],
+        contracts: [{ id: "c1", revision: "r1" }],
+        decisions: [],
+        unresolved_choices: [],
+        integrated: [],
+        candidates: [],
+        worker_assignments: [],
+        next_actions: ["work"],
+        exclusions: [],
+      },
+    }).baseline.digest;
+  });
+  afterEach(() => h.dispose());
+
+  test("the exact owner can status and reconcile through bash tool commands", async () => {
+    assert.equal(await call(owner, "bash", bashCommand("subagent_handover", { action: "status", implementation: IMPL })), undefined);
+    const reconcile = { action: "reconcile", implementation: IMPL, expected_revision: 1, expected_digest: digest };
+    assert.equal(await call(owner, "bash", bashCommand("subagent_handover", reconcile)), undefined);
+    assert.equal(await call(owner, "bash", { command: `subagent_handover --json '${JSON.stringify(reconcile)}'` }), undefined);
+  });
+
+  test("ordinary bash stays fenced until reconciliation", async () => {
+    const result = await call(owner, "bash", { command: "git status" });
+    assert.equal(result?.block, true);
+    assert.match(result?.reason ?? "", /unreconciled/i);
+  });
+
+  test("reconcile with extra scope keys through bash does not take the exception", async () => {
+    const result = await call(
+      owner,
+      "bash",
+      bashCommand("subagent_handover", {
+        action: "reconcile",
+        implementation: IMPL,
+        expected_revision: 1,
+        expected_digest: digest,
+        scope: "widen",
+      }),
+    );
+    assert.equal(result?.block, true);
   });
 });
 

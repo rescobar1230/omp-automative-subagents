@@ -28,29 +28,54 @@ const RECONCILE_INPUT_KEYS: Record<string, true> = {
 const AGENT_TARGET = /^agent:\/\/([^/?#]+)$/;
 const PROC_KILL_TARGET = /^proc:\/\/([^/?#]+)\/kill$/;
 
+/** Extension tools omp also runs as bash tool commands (`<tool> -j '<json>'`). */
+const BASH_TOOL_COMMANDS: Record<string, true> = { subagent_handover: true, subagent_ready: true, subagent_adopt: true };
+
+/**
+ * Exactly one bash tool command with one single-quoted JSON argument, so the
+ * shell expands nothing. Chaining, redirects, substitutions, newlines and extra
+ * words fail to match, and such a command stays a `bash` call.
+ */
+const BASH_TOOL_COMMAND = /^\s*([a-z_]+)\s+(?:-j|--json)\s+'([^']*)'\s*$/;
+
 /**
  * The call the fence decides on. `write xd://<tool>` is a call of `<tool>`
  * with the `content` JSON as its input (invariant 6, S1); `input` is null when
  * that content does not parse to an object, and such a call counts as mutating.
+ * A bash command that is exactly one extension tool command is a call of that
+ * tool with its JSON argument as input; any other bash command is `bash`.
  */
 interface EffectiveCall {
   toolName: string;
   input: Record<string, unknown> | null;
 }
 
+function parseObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+  } catch {}
+  return null;
+}
+
+function bashToolCommand(command: unknown): EffectiveCall | undefined {
+  if (typeof command !== "string") return undefined;
+  const match = BASH_TOOL_COMMAND.exec(command);
+  if (!match || !Object.hasOwn(BASH_TOOL_COMMANDS, match[1])) return undefined;
+  const input = parseObject(match[2]);
+  return input ? { toolName: match[1], input } : undefined;
+}
+
 function effectiveCall(event: ToolCallEvent): EffectiveCall {
+  if (event.toolName === "bash") {
+    return bashToolCommand(event.input.command) ?? { toolName: "bash", input: event.input };
+  }
   const path = event.input.path;
   if (event.toolName !== "write" || typeof path !== "string" || !path.startsWith("xd://")) {
     return { toolName: event.toolName, input: event.input };
   }
   const toolName = path.slice("xd://".length).replace(/\/+$/, "");
-  try {
-    const parsed: unknown = JSON.parse(String(event.input.content));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return { toolName, input: parsed as Record<string, unknown> };
-    }
-  } catch {}
-  return { toolName, input: null };
+  return { toolName, input: parseObject(String(event.input.content)) };
 }
 
 /** The tool name passed to core `canDispatch`. */
