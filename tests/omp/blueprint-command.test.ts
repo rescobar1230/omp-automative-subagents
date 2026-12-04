@@ -71,6 +71,18 @@ function numberedStories(count: number): string[] {
   return Array.from({ length: count }, (_, index) => `${index + 1}. As a user, story ${index + 1}.`);
 }
 
+/** The supervisor's `task` spawn as omp delivers it: the hook, then the child's session. */
+async function spawnOwner(
+  h: Harness,
+  supervisor: FakeSession,
+  id: string,
+  agentName: string,
+): Promise<FakeSession> {
+  const blocked = await supervisor.fire("before_subagent_spawn", { agent: agentName });
+  assert.equal(blocked, undefined, "establish never blocks a spawn");
+  return h.addSession({ id, kind: "sub", parent: supervisor, agentName });
+}
+
 /** The exact `task` call the Supervisor prompt tells it to issue. */
 function supervisorTask(session: FakeSession): { agent: string; task: string } {
   const prompt = session.userMessages[0]?.content ?? "";
@@ -80,7 +92,8 @@ function supervisorTask(session: FakeSession): { agent: string; task: string } {
 }
 
 interface BlueprintStatusDetails {
-  owner?: unknown;
+  owner?: { generation: number; status: string; sessionFile: string } | null;
+  execution?: { state: string };
   pendingOwner?: { agent: string; generation: number } | null;
 }
 
@@ -275,17 +288,143 @@ describe("/blueprint command", () => {
     assert.equal(second.details?.code, "not-found", "no other implementation was established");
   });
 
-  test("surfaces an existing implementation as one refusal and sends no second prompt", async () => {
+  test("resumes a live run instead of establishing a second implementation", async () => {
     setRepo(h, "my-repo");
     writeSpec(h, specWithStories(numberedStories(10)));
     await main.callCommand("blueprint", SPEC);
 
     await main.callCommand("blueprint", SPEC);
 
-    assert.equal(main.notifications.length, 2, "the first run's notice plus one refusal");
-    assert.equal(main.notifications[1].level, "error");
-    assert.match(main.notifications[1].message, /already managed/i);
-    assert.equal(main.userMessages.length, 1, "the second run sends no prompt");
+    assert.deepEqual(
+      main.notifications.map((notice) => notice.level),
+      ["info", "info"],
+      "the first run's notice plus one informational resume notice, never a refusal",
+    );
+    assert.match(main.notifications[1].message, /blueprint-my-repo/);
+    assert.match(main.notifications[1].message, /1 registered implementation/);
+    assert.equal(main.userMessages.length, 2, "the second run sends one resume prompt");
+    const resume = main.userMessages[1].content;
+    assert.match(resume, /blueprint-my-repo-plan/);
+    assert.match(resume, /Supervisor/);
+    assert.doesNotMatch(resume, /^task \{/m, "the resume prompt issues no establish call");
+
+    const state = await statusOf(main, "blueprint-my-repo-plan");
+    assert.equal(state.details?.status, "ok");
+    assert.equal(statusDetails(state).owner, null);
+    assert.deepEqual(
+      statusDetails(state).pendingOwner,
+      { agent: "mp-manager", generation: 1 },
+      "the original reservation is untouched",
+    );
+    const second = await statusOf(main, "blueprint-my-repo-s1-manager");
+    assert.equal(second.details?.code, "not-found", "no other implementation was established");
+  });
+
+  test("resumes a run whose Manager owner is live without replacing it", async () => {
+    setRepo(h, "my-repo");
+    writeSpec(h, specWithStories(numberedStories(10)));
+    await main.callCommand("blueprint", SPEC);
+    const manager = await spawnOwner(h, main, "Manager", "mp-manager");
+
+    await main.callCommand("blueprint", SPEC);
+
+    assert.deepEqual(
+      main.notifications.map((notice) => notice.level),
+      ["info", "info"],
+    );
+    const resume = main.userMessages[1].content;
+    assert.match(resume, /blueprint-my-repo-plan: owner generation 1, active/);
+    assert.doesNotMatch(resume, /^task \{/m, "the resume prompt issues no establish call");
+
+    const after = await statusOf(main, "blueprint-my-repo-plan");
+    assert.equal(statusDetails(after).owner?.generation, 1, "the live owner generation is unchanged");
+    assert.equal(statusDetails(after).owner?.sessionFile, manager.sessionFile);
+    assert.equal((await statusOf(main, "blueprint-my-repo-s1-manager")).details?.code, "not-found");
+  });
+
+  test("reports a stopped Manager without restarting or re-establishing it", async () => {
+    setRepo(h, "my-repo");
+    writeSpec(h, specWithStories(numberedStories(10)));
+    await main.callCommand("blueprint", SPEC);
+    await spawnOwner(h, main, "Manager", "mp-manager");
+    const stopped = await main.callTool("subagent_handover", {
+      action: "stop",
+      implementation: "blueprint-my-repo-plan",
+      reason: "user asked to stop",
+    });
+    assert.equal(stopped.details?.status, "stop-requested", stopped.content[0]?.text ?? "");
+
+    await main.callCommand("blueprint", SPEC);
+
+    assert.deepEqual(
+      main.notifications.map((notice) => notice.level),
+      ["info", "info"],
+    );
+    const resume = main.userMessages[1].content;
+    assert.match(resume, /blueprint-my-repo-plan: owner generation 1, active; execution stopped/);
+    assert.doesNotMatch(resume, /^task \{/m, "the resume prompt issues no establish call");
+
+    const after = await statusOf(main, "blueprint-my-repo-plan");
+    assert.equal(statusDetails(after).execution?.state, "stopped", "the stop is not lifted");
+    assert.equal(statusDetails(after).owner?.generation, 1, "the stopped owner was not replaced");
+    assert.equal((await statusOf(main, "blueprint-my-repo-s1-manager")).details?.code, "not-found");
+  });
+
+  test("resumes a later-stage run whose only implementation is a Foreman", async () => {
+    setRepo(h, "my-repo");
+    writeSpec(h, specWithStories(numberedStories(10)));
+    const established = await main.callTool("subagent_handover", {
+      action: "establish",
+      implementation: "blueprint-my-repo-s1-u01",
+      agent: "mp-orchestrator",
+      task: "own the first Foreman implementation",
+    });
+    assert.equal(established.details?.status, "reserved");
+    const foreman = await spawnOwner(h, main, "Foreman", "mp-orchestrator");
+
+    await main.callCommand("blueprint", SPEC);
+
+    assert.equal(main.notifications.length, 1);
+    assert.equal(main.notifications[0].level, "info");
+    assert.equal(main.userMessages.length, 1, "one resume prompt");
+    const resume = main.userMessages[0].content;
+    assert.match(resume, /blueprint-my-repo-s1-u01: owner generation 1, active/);
+    assert.doesNotMatch(resume, /^task \{/m, "the resume prompt issues no establish call");
+
+    assert.equal(
+      (await statusOf(main, "blueprint-my-repo-plan")).details?.code,
+      "not-found",
+      "a later-stage run never restarts at Slice planning",
+    );
+    assert.equal(statusDetails(await statusOf(main, "blueprint-my-repo-s1-u01")).owner?.sessionFile, foreman.sessionFile);
+  });
+
+  test("starts a fresh run when only another slug's implementation exists", async () => {
+    setRepo(h, "my-repo");
+    writeSpec(h, specWithStories(numberedStories(10)));
+    const other = await main.callTool("subagent_handover", {
+      action: "establish",
+      implementation: "blueprint-my-repo2-plan",
+      agent: "mp-manager",
+      task: "own the other run",
+    });
+    assert.equal(other.details?.status, "reserved");
+
+    await main.callCommand("blueprint", SPEC);
+
+    assert.equal(main.notifications.length, 1);
+    assert.equal(main.notifications[0].level, "info");
+    assert.equal(main.userMessages.length, 1, "the start prompt, not a resume prompt");
+    const task = supervisorTask(main);
+    assert.equal(task.agent, "mp-manager");
+    assert.deepEqual(statusDetails(await statusOf(main, "blueprint-my-repo-plan")).pendingOwner, {
+      agent: "mp-manager",
+      generation: 1,
+    });
+    assert.deepEqual(statusDetails(await statusOf(main, "blueprint-my-repo2-plan")).pendingOwner, {
+      agent: "mp-manager",
+      generation: 1,
+    });
   });
 
   test("requires two Managers for 11 active stories", async () => {

@@ -52,6 +52,16 @@ const RUN_ID_SUFFIX_PATTERN = RUN_ID_SUFFIX_FORMS.map((form) =>
 ).join("|");
 
 /**
+ * The exact id matcher for one Blueprint run: `blueprint-<run>-<suffix>` for
+ * every entry of `RUN_ID_SUFFIX_FORMS`. A longer slug that merely starts with
+ * the same text belongs to another run. Shared by `stop` and `/blueprint` so
+ * both agree on what a run's implementations are.
+ */
+export function blueprintRunMatcher(run: string): RegExp {
+  return new RegExp(`^blueprint-${escapeRegExp(run)}-(?:${RUN_ID_SUFFIX_PATTERN})$`);
+}
+
+/**
  * A slug must start alphanumeric and use only implementation-id characters
  * (core `IMPLEMENTATION_ID_RE`). At least one run id must fit the
  * 64-character implementation-id limit, so the slug is bounded by the shortest
@@ -221,8 +231,7 @@ async function stopRun(
   const run = params.run;
   assertRunSlug(run);
   const prefix = `blueprint-${run}`;
-  const escaped = run.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const runId = new RegExp(`^blueprint-${escaped}-(?:${RUN_ID_SUFFIX_PATTERN})$`);
+  const runId = blueprintRunMatcher(run);
   const implementationIds = listImplementationIds(coordinationDir).filter((id) => runId.test(id));
   if (!implementationIds.length) {
     throw new CoordinationError("not-found", `No managed implementations match run "${run}"; nothing was changed.`);

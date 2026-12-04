@@ -10,9 +10,16 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 
-import { IMPLEMENTATION_ID_MAX_LENGTH } from "../../core/coordination.ts";
+import {
+  IMPLEMENTATION_ID_MAX_LENGTH,
+  listImplementationIds,
+  readImplementation,
+  type ImplementationState,
+} from "../../core/coordination.ts";
 
-import { establish } from "../actions/establish.ts";
+import { establish, readPendingEstablishment } from "../actions/establish.ts";
+import { blueprintRunMatcher } from "../actions/stop.ts";
+import { classifyCaller } from "../caller.ts";
 import type { CommandContext, ExtensionAPI } from "../host.ts";
 import type { Runtime } from "../extension.ts";
 import { errorMessage } from "../results.ts";
@@ -45,6 +52,14 @@ const BLUEPRINT_SLUG_RE = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${BLUEPRINT_S
 
 /** omp's settings registry; a Bun virtual module, absent under Node tests. */
 const SETTINGS_REGISTRY = "@oh-my-pi/pi-coding-agent/config/registry";
+
+/** The policy documents every Supervisor prompt makes the session load. */
+const SUPERVISOR_POLICY_FILES = [
+  "/home/rigo/.omp/agent/skills/to-blueprint/SKILL.md",
+  "/home/rigo/.omp/agent/blueprint/PROTOCOL.md",
+  "/home/rigo/.omp/agent/skills/matt-pocock-delegation/SKILL.md",
+  "/home/rigo/.omp/agent/skills/matt-pocock-delegation/HANDOVER.md",
+];
 
 export interface BlueprintCommandDeps {
   pi: ExtensionAPI;
@@ -154,6 +169,22 @@ export async function runBlueprintCommand(
     refuse(ctx, "/blueprint ran before the session started; run it again once this session is ready.");
     return;
   }
+  const sizing: Sizing = { spec, ref, active, superseded, sliceCount };
+  const runName = `${PLAN_IMPLEMENTATION_PREFIX}${slug}`;
+  const registered = registeredRunImplementations(runtime.coordinationDir, slug);
+  if (registered.length > 0) {
+    // A run that already has implementations resumes: nothing new is
+    // established, and the Supervisor reconciles the listed state first.
+    ctx.ui.notify(
+      `Blueprint run "${runName}" already has ${registered.length} registered implementation(s); nothing new was ` +
+        "established. The resume prompt lists them with their registry state for reconciliation.",
+      "info",
+    );
+    deps.pi.sendUserMessage(
+      resumePrompt({ runName, coordinationDir: runtime.coordinationDir, registered, sizing, ctx }),
+    );
+    return;
+  }
   const implementation = `${PLAN_IMPLEMENTATION_PREFIX}${slug}${PLAN_IMPLEMENTATION_SUFFIX}`;
   const coordinationDir = join(runtime.coordinationDir, implementation);
   const brief = managerBrief({ implementation, spec, ref, active, superseded, sliceCount, coordinationDir });
@@ -217,19 +248,94 @@ function summaryNotice(
   );
 }
 
+/** One registered implementation of the run; an unreadable registry stays listed. */
+type RunImplementation =
+  | { implementationId: string; state: ImplementationState }
+  | { implementationId: string; error: string };
+
+/**
+ * The run's registered implementations in sorted id order, matched by the
+ * exact matcher `stop` uses. A registry that fails to read is listed as
+ * unreadable rather than silently skipped.
+ */
+function registeredRunImplementations(coordinationDir: string, slug: string): RunImplementation[] {
+  const matcher = blueprintRunMatcher(slug);
+  return listImplementationIds(coordinationDir)
+    .filter((implementationId) => matcher.test(implementationId))
+    .map((implementationId): RunImplementation => {
+      try {
+        const state = readImplementation(coordinationDir, implementationId);
+        return state
+          ? { implementationId, state }
+          : { implementationId, error: "the registry is missing" };
+      } catch (error) {
+        return { implementationId, error: errorMessage(error) };
+      }
+    });
+}
+
+/** One resume-prompt line: registry state, execution state, supervision. */
+function describeRunImplementation(
+  entry: RunImplementation,
+  ctx: CommandContext,
+  coordinationDir: string,
+): string {
+  if ("error" in entry) {
+    return `${entry.implementationId}: registry unreadable (${entry.error}); execution unknown; supervised by this session: unknown`;
+  }
+  const state = entry.state;
+  const pending = state.owner
+    ? null
+    : readPendingEstablishment(coordinationDir, state.implementationId, state.generationHighWater);
+  const owner = state.owner
+    ? `owner generation ${state.owner.generation}, ${state.owner.status}`
+    : pending
+      ? `reserved for agent "${pending.agent}" generation ${pending.generation}`
+      : "no owner and no open reservation";
+  const supervised = classifyCaller(ctx, state) === "supervisor" ? "yes" : "no";
+  return `${state.implementationId}: ${owner}; execution ${state.execution.state}; supervised by this session: ${supervised}`;
+}
+
+/** The Supervisor role and policy load both prompts open with. */
+function supervisorHeader(params: { runName: string; resumed: boolean }): string[] {
+  return [
+    `You are the Supervisor of the ${params.resumed ? "resumed " : ""}managed Blueprint run "${params.runName}". ` +
+      "Your only jobs are routing, user Approvals, integration, and pushing; you do no planning.",
+    "",
+    "Load these before acting:",
+    ...SUPERVISOR_POLICY_FILES.map((path) => `- ${path}`),
+  ];
+}
+
+function resumePrompt(params: {
+  runName: string;
+  coordinationDir: string;
+  registered: RunImplementation[];
+  sizing: Sizing;
+  ctx: CommandContext;
+}): string {
+  return [
+    ...supervisorHeader({ runName: params.runName, resumed: true }),
+    "",
+    ...sizingLines(params.sizing),
+    "",
+    `This run already has ${params.registered.length} registered implementation(s), listed with their registry ` +
+      "state; nothing new was established:",
+    ...params.registered.map((entry) => `- ${describeRunImplementation(entry, params.ctx, params.coordinationDir)}`),
+    "",
+    "Before any new establishment: run `subagent_handover` action=status for every implementation listed above, " +
+      "then reconcile from the GitHub labels and git. Never establish an implementation id already listed. Never " +
+      "restart a stopped or exited implementation without the user's decision. Ask the user about every " +
+      "implementation this session does not supervise.",
+  ].join("\n");
+}
+
 function supervisorPrompt(
   sizing: Sizing & { implementation: string; generation: number; brief: string },
 ): string {
   const taskCall = { agent: MANAGER_AGENT, task: sizing.brief };
   return [
-    `You are the Supervisor of the managed Blueprint run "${sizing.implementation}". Your only jobs are routing, ` +
-      "user Approvals, integration, and pushing; you do no planning.",
-    "",
-    "Load these before acting:",
-    "- /home/rigo/.omp/agent/skills/to-blueprint/SKILL.md",
-    "- /home/rigo/.omp/agent/blueprint/PROTOCOL.md",
-    "- /home/rigo/.omp/agent/skills/matt-pocock-delegation/SKILL.md",
-    "- /home/rigo/.omp/agent/skills/matt-pocock-delegation/HANDOVER.md",
+    ...supervisorHeader({ runName: sizing.implementation, resumed: false }),
     "",
     ...sizingLines(sizing),
     "",
