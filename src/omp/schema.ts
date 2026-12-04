@@ -25,7 +25,11 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
   type: "object",
   properties: {
     action: oneOf(ACTIONS, "The handover action to run."),
-    implementation: string("Managed implementation identity."),
+    implementation: string("Managed implementation identity (for action=stop: one implementation, unless `run` is given)."),
+    run: string(
+      "For action=stop: Blueprint run slug. Stops the run's implementations (blueprint-<slug>-plan, " +
+        "-s<N>-manager, -s<N>-u<NN>); other slugs are untouched.",
+    ),
     agent: string("For action=establish: the agent definition the managed owner runs (for example mp-orchestrator)."),
     task: string("For action=establish: the approved brief handed to the managed owner."),
     handover_id: string("Handover id; defaults to the current handover."),
