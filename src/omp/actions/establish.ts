@@ -89,6 +89,31 @@ function readReservation(coordinationDir: string, implementationId: string): Res
   return parsed as Reservation;
 }
 
+/** An ownerless implementation's open reservation, as status may name it. */
+export interface PendingEstablishment {
+  agent: string;
+  generation: number;
+}
+
+/**
+ * The reservation that will own an ownerless implementation at its current
+ * generation, if one exists. A corrupt reservation reads as absent here: status
+ * must not fail because of a record it only displays.
+ */
+export function readPendingEstablishment(
+  coordinationDir: string,
+  implementationId: string,
+  generation: number,
+): PendingEstablishment | null {
+  try {
+    const reservation = readReservation(coordinationDir, implementationId);
+    if (!reservation || reservation.generation !== generation) return null;
+    return { agent: reservation.agent, generation: reservation.generation };
+  } catch {
+    return null;
+  }
+}
+
 /** Ownerless reservations of this supervisor, with their records. */
 function* openReservations(
   coordinationDir: string,

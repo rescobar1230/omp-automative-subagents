@@ -198,6 +198,7 @@ async function productionTurn(agentName: string, env: string | undefined, tokens
   };
   const pi: ExtensionAPI = {
     registerTool() {},
+    registerCommand() {},
     on(event, handler) {
       const list = handlers.get(event) ?? [];
       list.push(handler as (event: unknown, ctx: ExtensionContext) => unknown);
@@ -210,6 +211,10 @@ async function productionTurn(agentName: string, env: string | undefined, tokens
     sendMessage(message, options) {
       sent.push({ message, options });
     },
+    sendUserMessage() {},
+    getActiveTools: () => [],
+    exec: async () => ({ stdout: "", stderr: "", code: 0, killed: false }),
+    pi: { settings: {} },
   };
 
   const previousHome = process.env.HOME;

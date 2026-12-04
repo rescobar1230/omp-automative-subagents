@@ -25,6 +25,7 @@ import { classifyCaller } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
 import { buildContinuation, continuationStatusText, coordinationErrorResult, ownerLaunchText } from "./continuation.ts";
+import { readPendingEstablishment, type PendingEstablishment } from "./establish.ts";
 
 /** Owner lease states with exact durable identity; exited/paused leases have none. */
 const LIVE_OWNER_STATUSES: Record<OwnerStatus, boolean> = {
@@ -73,6 +74,9 @@ export async function status(
     }
     assertMayInspect(ctx, state);
     const snapshot = projectStatus(state);
+    const pendingOwner = state.owner
+      ? null
+      : readPendingEstablishment(runtime.coordinationDir, state.implementationId, state.generationHighWater);
     const continuation = buildContinuation(state, typeof params.worktree === "string" ? params.worktree : null);
     const requests = requestsForImplementation(runtime.coordinationDir, implementationId);
     return {
@@ -80,11 +84,11 @@ export async function status(
         {
           type: "text",
           text:
-            `${handoverStatusText(snapshot, ownerLaunchText(state))}\n${requestsStatusText(requests)}\n\n` +
+            `${handoverStatusText(snapshot, ownerLaunchText(state), pendingOwner)}\n${requestsStatusText(requests)}\n\n` +
             `${continuationStatusText(continuation)}`,
         },
       ],
-      details: { status: "ok", ...snapshot, continuation, requests: requests.requests },
+      details: { status: "ok", ...snapshot, pendingOwner, continuation, requests: requests.requests },
     };
   } catch (error) {
     return coordinationErrorResult(error);
@@ -144,10 +148,16 @@ function requestsStatusText(view: RequestsForImplementation): string {
   return lines.join("\n");
 }
 
-function handoverStatusText(status: ImplementationStatus, launch: string): string {
+function handoverStatusText(
+  status: ImplementationStatus,
+  launch: string,
+  pendingOwner: PendingEstablishment | null,
+): string {
   const owner = status.owner
     ? `generation ${status.owner.generation}, ${status.owner.status}, session ${status.owner.sessionFile}`
-    : "none";
+    : pendingOwner
+      ? `none (reserved for agent "${pendingOwner.agent}", generation ${pendingOwner.generation})`
+      : "none";
   const execution = status.execution;
   const shutdown = execution.shutdown
     ? `; shutdown message ${execution.shutdown.state}${execution.shutdown.error ? ` (${execution.shutdown.error})` : ""}`

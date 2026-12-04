@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { defaultCoordinationDir } from "../core/coordination.ts";
 import type { OwnerIdentity } from "../core/owner-identity.ts";
 import { ACTIONS, actions, ownerTools, type Action, type ActionHandler, type OwnerTool } from "./actions/index.ts";
+import { defaultReadMaxRecursionDepth, registerBlueprintCommand } from "./commands/blueprint.ts";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -85,6 +86,8 @@ export interface ExtensionOptions {
   coordinationDir?: string;
   /** Overrides the automatic-handover allowlist (defaults to the exported constant). */
   automaticHandoverAgents?: readonly string[];
+  /** How `/blueprint` reads `task.maxRecursionDepth`; defaults to the omp settings registry. */
+  readMaxRecursionDepth?: (pi: ExtensionAPI) => Promise<number | null>;
 }
 
 export default function extension(pi: ExtensionAPI): void {
@@ -98,10 +101,17 @@ export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionA
   // createExtension call (including the test harness) uses the constant unless
   // the caller supplies its own allowlist.
   const automaticHandoverAgents = options.automaticHandoverAgents ?? DEFAULT_AUTOMATIC_HANDOVER_AGENTS;
-  return (pi) => register(pi, options.coordinationDir ?? defaultCoordinationDir(), automaticHandoverAgents);
+  const readMaxRecursionDepth = options.readMaxRecursionDepth ?? defaultReadMaxRecursionDepth;
+  return (pi) =>
+    register(pi, options.coordinationDir ?? defaultCoordinationDir(), automaticHandoverAgents, readMaxRecursionDepth);
 }
 
-function register(pi: ExtensionAPI, coordinationDir: string, automaticHandoverAgents: readonly string[]): void {
+function register(
+  pi: ExtensionAPI,
+  coordinationDir: string,
+  automaticHandoverAgents: readonly string[],
+  readMaxRecursionDepth: (pi: ExtensionAPI) => Promise<number | null>,
+): void {
   let runtime: Runtime | null = null;
   // Bus handlers get no ctx; lifecycle handlers run with the receiving session's.
   let sessionCtx: ExtensionContext | null = null;
@@ -182,4 +192,10 @@ function register(pi: ExtensionAPI, coordinationDir: string, automaticHandoverAg
       execute: (_toolCallId, params, _signal, _onUpdate, ctx) => dispatch(name, ownerTools[name])(params, ctx),
     });
   }
+
+  registerBlueprintCommand(pi, {
+    pi,
+    getRuntime: () => runtime,
+    readMaxRecursionDepth: () => readMaxRecursionDepth(pi),
+  });
 }

@@ -85,7 +85,11 @@ const SUPPORTED_STATE_VERSIONS: readonly number[] = [1, 2, 3, 4, 5, 6, STATE_VER
 function isSupportedStateVersion(value: unknown): value is number {
   return typeof value === "number" && SUPPORTED_STATE_VERSIONS.includes(value);
 }
-const IMPLEMENTATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** Longest implementation identity the registry accepts. */
+export const IMPLEMENTATION_ID_MAX_LENGTH = 64;
+const IMPLEMENTATION_ID_RE = new RegExp(
+  `^[A-Za-z0-9][A-Za-z0-9._-]{0,${IMPLEMENTATION_ID_MAX_LENGTH - 1}}$`,
+);
 const LOCK_STALE_MS = 30_000;
 const LOCK_RETRY_MS = 25;
 const LOCK_RETRY_ATTEMPTS = 40; // ~1s of serialized contention before giving up
@@ -335,7 +339,7 @@ export function assertImplementationId(id: unknown): string {
   if (typeof id !== "string" || !IMPLEMENTATION_ID_RE.test(id)) {
     throw new CoordinationError(
       "invalid",
-      `Invalid implementation identity ${JSON.stringify(id)}. Use 1-64 characters of A-Z a-z 0-9 . _ - (must start alphanumeric).`,
+      `Invalid implementation identity ${JSON.stringify(id)}. Use 1-${IMPLEMENTATION_ID_MAX_LENGTH} characters of A-Z a-z 0-9 . _ - (must start alphanumeric).`,
       { recoverable: false },
     );
   }

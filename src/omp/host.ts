@@ -197,13 +197,61 @@ export interface SendMessageOptions {
   triggerTurn?: boolean;
 }
 
+export interface SendUserMessageOptions {
+  deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+  attribution?: "user" | "agent";
+}
+
+// ── Commands ────────────────────────────────────────────────────────────────
+
+/** `ctx.ui` on a slash-command context (omp://extensions.md). */
+export interface CommandUi {
+  notify(message: string, level: "info" | "warning" | "error"): void;
+}
+
+/** `createCommandContext`: the session context plus `ui` (omp://extensions.md). */
+export interface CommandContext extends ExtensionContext {
+  ui: CommandUi;
+}
+
+export interface CommandOptions {
+  description?: string;
+  handler(args: string, ctx: CommandContext): void | Promise<void>;
+}
+
+// ── Process execution and host module ───────────────────────────────────────
+
+export interface ExecOptions {
+  cwd?: string;
+  signal?: AbortSignal;
+  timeout?: number;
+}
+
+export interface ExecResult {
+  stdout: string;
+  stderr: string;
+  code: number;
+  killed: boolean;
+}
+
+/** The host module exposed as `pi.pi`; the settings scope is `.settings`. */
+export interface HostPiModule {
+  settings: unknown;
+}
+
 // ── Extension API ───────────────────────────────────────────────────────────
 
 export interface ExtensionAPI {
   registerTool(tool: ToolDefinition): void;
+  registerCommand(name: string, options: CommandOptions): void;
   on<K extends ExtensionEventName>(event: K, handler: ExtensionHandler<K>): void;
   events: EventBus;
   sendMessage(message: CustomMessage, options?: SendMessageOptions): void;
+  sendUserMessage(content: string, options?: SendUserMessageOptions): void;
+  /** Names of the tools active in this session. */
+  getActiveTools(): string[];
+  exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>;
+  readonly pi: HostPiModule;
 }
 
 export type ExtensionFactory = (pi: ExtensionAPI) => void;
