@@ -446,4 +446,17 @@ describe("automatic handover threshold setting", () => {
     const unset = await productionTurn("mp-orchestrator", undefined, 50_000);
     assert.equal(unset.state.handover, null, "50,000 tokens stays below the default threshold");
   });
+
+  test("the harness never inherits an ambient OMP_HANDOVER_THRESHOLD_TOKENS", async () => {
+    const previous = process.env.OMP_HANDOVER_THRESHOLD_TOKENS;
+    process.env.OMP_HANDOVER_THRESHOLD_TOKENS = "40000";
+    try {
+      const { h, owner } = await start("mp-orchestrator");
+      await turnAt(owner, usage(50_000));
+      assert.equal(current(h).handover, null, "createExtension without the option keeps 127,000");
+    } finally {
+      if (previous === undefined) delete process.env.OMP_HANDOVER_THRESHOLD_TOKENS;
+      else process.env.OMP_HANDOVER_THRESHOLD_TOKENS = previous;
+    }
+  });
 });

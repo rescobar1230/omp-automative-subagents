@@ -120,8 +120,8 @@ export default function extension(pi: ExtensionAPI): void {
 
 export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionAPI) => void {
   // Only the production default export reads the environment; a direct
-  // createExtension call (including the test harness) uses the constant unless
-  // the caller supplies its own allowlist.
+  // createExtension call (including the test harness) uses the constants unless
+  // the caller supplies its own allowlist or threshold.
   const automaticHandoverAgents = options.automaticHandoverAgents ?? DEFAULT_AUTOMATIC_HANDOVER_AGENTS;
   const handoverThresholdTokens = options.handoverThresholdTokens ?? CONTEXT_HANDOVER_TOKENS;
   const readMaxRecursionDepth = options.readMaxRecursionDepth ?? defaultReadMaxRecursionDepth;

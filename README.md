@@ -5,7 +5,7 @@ omp port of the managed-orchestration extension from [`rescobar1230/pi-automativ
 - a mandate the owner must reconcile before it may dispatch;
 - a durable stop that fences the owner's tools and accounts for every worker;
 - an explicit restart against a renewed mandate;
-- a handover from a tired owner to a fresh one (prepare → ready → commit → adopt), which also fires automatically when an allowlisted owner's context reaches 127,000 tokens;
+- a handover from a tired owner to a fresh one (prepare → ready → commit → adopt), which also fires automatically when an allowlisted owner's context reaches 127,000 tokens (by default);
 - candidate-bound check, review and acceptance evidence;
 - context-pressure warnings from each subagent to its direct parent;
 - owner-to-supervisor `request`s (`relay` between Managers, `slice-ready`) and a run-wide `stop` for a Blueprint run;
@@ -24,7 +24,7 @@ extensions:
 
 For a single run, use `omp -e /home/rigo/projects/omp-automative-subagents` instead.
 
-omp's default compaction trigger sits far above the 127,000-token handover threshold (690,000 tokens on 1M-context models), so the managed handover fires first without any per-agent compaction override. Leave `task.agentCompactionThresholdOverrides` unset for the owner agent: an override below the default only makes omp compact the owner earlier.
+omp's default compaction trigger sits far above the default 127,000-token handover threshold (690,000 tokens on 1M-context models), so the managed handover fires first without any per-agent compaction override. Leave `task.agentCompactionThresholdOverrides` unset for the owner agent: an override below the default only makes omp compact the owner earlier.
 
 Automatic handover applies only to the owner agents named in `OMP_AUTOMATIC_HANDOVER_AGENTS` (comma-separated). Unset means `mp-orchestrator`; empty turns it off for every agent. `mp-manager` never gets it, even if listed.
 
