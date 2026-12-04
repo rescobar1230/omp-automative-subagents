@@ -5,9 +5,11 @@ omp port of the managed-orchestration extension from [`rescobar1230/pi-automativ
 - a mandate the owner must reconcile before it may dispatch;
 - a durable stop that fences the owner's tools and accounts for every worker;
 - an explicit restart against a renewed mandate;
-- a handover from a tired owner to a fresh one (prepare → ready → commit → adopt), which also fires automatically when the owner's context reaches 127,000 tokens;
+- a handover from a tired owner to a fresh one (prepare → ready → commit → adopt), which also fires automatically when an allowlisted owner's context reaches 127,000 tokens;
 - candidate-bound check, review and acceptance evidence;
-- context-pressure warnings from each subagent to its direct parent.
+- context-pressure warnings from each subagent to its direct parent;
+- owner-to-supervisor `request`s (`relay` between Managers, `slice-ready`) and a run-wide `stop` for a Blueprint run;
+- the `/blueprint <spec> [ref: <owner>/<repo>]` command, which starts a managed Blueprint run or resumes one that already has registered implementations.
 
 State lives in a file registry under `~/.omp/agent/coordination/implementations/<id>/`, so it survives reloads and restarts. The design and every difference from pi are in [`docs/port-plan.md`](docs/port-plan.md). The live rehearsal against real omp is recorded in [`docs/verification/`](docs/verification/).
 
@@ -24,13 +26,17 @@ For a single run, use `omp -e /home/rigo/projects/omp-automative-subagents` inst
 
 omp's default compaction trigger sits far above the 127,000-token handover threshold (690,000 tokens on 1M-context models), so the managed handover fires first without any per-agent compaction override. Leave `task.agentCompactionThresholdOverrides` unset for the owner agent: an override below the default only makes omp compact the owner earlier.
 
+Automatic handover applies only to the owner agents named in `OMP_AUTOMATIC_HANDOVER_AGENTS` (comma-separated). Unset means `mp-orchestrator`; empty turns it off for every agent. `mp-manager` never gets it, even if listed.
+
+`/blueprint` needs `task.maxRecursionDepth` of at least 2 and a `GH_TOKEN` that `gh api user` accepts.
+
 ## Tools
 
-omp shows extension tools to the model as `xd://` devices: call one by writing its JSON arguments to `xd://<tool>`.
+omp exposes extension tools as bash tool commands: call each one as a single bare bash command, `subagent_handover -j '<json>'`. A chained, piped or redirected command is treated as plain `bash` and fenced as such.
 
 | Tool | Caller | Purpose |
 | --- | --- | --- |
-| `subagent_handover` | supervisor (owner: `status` and `reconcile` only) | `action` is one of `establish`, `status`, `mandate`, `reconcile`, `record`, `stop`, `restart`, `prepare`, `commit`, `cancel` or `recover`. Every action takes `implementation`. |
+| `subagent_handover` | supervisor (owner: `status`, `reconcile` and `request` only) | `action` is one of `establish`, `status`, `mandate`, `reconcile`, `record`, `stop`, `restart`, `prepare`, `commit`, `cancel`, `recover` or `request`. Every action takes `implementation`, except `stop` with `run` (stops every implementation of one Blueprint run). |
 | `subagent_ready` | current owner, during a prepared handover | writes the generation-tied checkpoint and acknowledges readiness |
 | `subagent_adopt` | fresh owner, first call | claims the single-use launch token from its task text and adopts the handover |
 
