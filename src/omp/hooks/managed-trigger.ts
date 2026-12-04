@@ -9,6 +9,13 @@
  * intent, scoped to its own exact identity (`expectedOwner`), and then steers
  * itself to checkpoint and call `subagent_ready`.
  *
+ * The automatic path is allowlisted by the durable owner lease's `agent` field
+ * against `runtime.automaticHandoverAgents` (default `["mp-orchestrator"]`).
+ * Both halves read that same durable value, so the owner and the supervisor
+ * agree. An owner with no recorded agent fails closed. Non-allowlisted owners
+ * (notably `mp-manager`) never prepare and the poll never commits for them;
+ * manual `prepare`/`commit` stays unchanged for every agent.
+ *
  * Trigger-once is durable: core refuses a second automatic trigger for the same
  * owner generation, so a reload or a later turn never re-prepares or re-sends.
  * Supervisor, worker, retired and unmanaged sessions never trigger.
@@ -33,10 +40,21 @@ import { commitPreparedHandover } from "../actions/commit.ts";
 import { ownerQuiescence } from "../quiescence.ts";
 import { findCallerImplementation } from "../registry.ts";
 import { errorMessage, SUBAGENT_HANDOVER_NOTICE } from "../results.ts";
+import type { Runtime } from "../extension.ts";
 import type { HookHandler } from "./index.ts";
 import type { SupervisorCheck } from "./supervisor-poll.ts";
 
 export const SUBAGENT_HANDOVER_REQUEST = "subagent_handover_request";
+
+/**
+ * Fail closed: only a known durable owner-lease agent on the configured
+ * allowlist takes the automatic path. Both halves call this one predicate.
+ * `mp-manager` is excluded even when a setting names it.
+ */
+function isAutomaticHandoverAgent(agent: string | null | undefined, runtime: Runtime): agent is string {
+  if (agent === "mp-manager") return false;
+  return typeof agent === "string" && runtime.automaticHandoverAgents.includes(agent);
+}
 
 export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runtime) => {
   const sessionFile = ctx.sessionManager.getSessionFile();
@@ -53,6 +71,9 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
   const owner = state.owner;
   // Cheap pre-checks mirror pi; core re-checks every one of them under the lock.
   if (!owner || owner.status !== "active" || isExecutionFenced(state)) return;
+  // The lease agent is durable and identical in both sessions; a null agent is
+  // unknown and therefore not allowlisted (fail closed).
+  if (!isAutomaticHandoverAgent(owner.agent, runtime)) return;
   if (state.handover && !isTerminalHandoverPhase(state.handover.phase)) return;
   if (state.contextHandover?.generation === owner.generation) return;
 
@@ -141,6 +162,10 @@ export const advanceAutomaticHandover: SupervisorCheck = (state, { ctx, runtime,
   const intent = state.contextHandover;
   // Only the handover the durable intent names takes the automatic path.
   if (!handover || !intent || intent.handoverId !== handover.id) return;
+  // The poll commits only for an allowlisted durable owner agent (the same
+  // value the owner half read); a stale intent cannot widen that rule and a
+  // null agent fails closed.
+  if (!isAutomaticHandoverAgent(state.owner?.agent, runtime)) return;
   const implementation = state.implementationId;
   const notify = (kind: string, signature: string, content: string, details: Record<string, unknown> = {}) => {
     const noticeKey = `${key}:${implementation}:${kind}`;

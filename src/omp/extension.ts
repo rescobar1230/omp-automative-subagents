@@ -18,6 +18,32 @@ import { hooks, lifecycle, type HookHandler } from "./hooks/index.ts";
 import { errorMessage, errorResult } from "./results.ts";
 import { SUBAGENT_ADOPT_PARAMETERS, SUBAGENT_HANDOVER_PARAMETERS, SUBAGENT_READY_PARAMETERS } from "./schema.ts";
 
+/**
+ * Owner agents whose own `turn_end` may prepare an automatic context handover
+ * and whose prepared automatic handover the supervisor poll may commit. Any
+ * other owner (notably `mp-manager`) never takes the automatic path; manual
+ * `prepare`/`commit` stays available to the supervisor for every agent.
+ */
+export const DEFAULT_AUTOMATIC_HANDOVER_AGENTS: readonly string[] = ["mp-orchestrator"];
+
+/**
+ * Parse the automatic-handover allowlist from the environment:
+ * `OMP_AUTOMATIC_HANDOVER_AGENTS`, comma-separated, trimmed, empty entries
+ * dropped. Unset keeps the default; set but empty turns automatic handover off
+ * for every agent. omp subagents are worker threads of one process, so the
+ * supervisor and every owner session read the same variable.
+ */
+export function automaticHandoverAgentsFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): readonly string[] {
+  const raw = env.OMP_AUTOMATIC_HANDOVER_AGENTS;
+  if (raw === undefined) return DEFAULT_AUTOMATIC_HANDOVER_AGENTS;
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
 /** This session's identity; `sessionFile` is null for unpersisted sessions. */
 export type RuntimeIdentity = Omit<OwnerIdentity, "sessionFile"> & { sessionFile: string | null };
 
@@ -25,6 +51,8 @@ export type RuntimeIdentity = Omit<OwnerIdentity, "sessionFile"> & { sessionFile
 export interface Runtime {
   identity: RuntimeIdentity;
   coordinationDir: string;
+  /** Durable owner-lease `agent` values honoring the automatic path. */
+  automaticHandoverAgents: readonly string[];
   now: () => number;
   /** This session's `pi.sendMessage`; hooks deliver messages into their own session only. */
   sendMessage: ExtensionAPI["sendMessage"];
@@ -55,17 +83,25 @@ async function runHooks<K extends ExtensionEventName>(
 export interface ExtensionOptions {
   /** Registry root; defaults to `defaultCoordinationDir()` (tests pass a temp dir). */
   coordinationDir?: string;
+  /** Overrides the automatic-handover allowlist (defaults to the exported constant). */
+  automaticHandoverAgents?: readonly string[];
 }
 
 export default function extension(pi: ExtensionAPI): void {
-  createExtension()(pi);
+  // The production entry is the only reader of the user setting. Options
+  // passed to createExtension still win; the harness passes its own.
+  createExtension({ automaticHandoverAgents: automaticHandoverAgentsFromEnv() })(pi);
 }
 
 export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionAPI) => void {
-  return (pi) => register(pi, options.coordinationDir ?? defaultCoordinationDir());
+  // Only the production default export reads the environment; a direct
+  // createExtension call (including the test harness) uses the constant unless
+  // the caller supplies its own allowlist.
+  const automaticHandoverAgents = options.automaticHandoverAgents ?? DEFAULT_AUTOMATIC_HANDOVER_AGENTS;
+  return (pi) => register(pi, options.coordinationDir ?? defaultCoordinationDir(), automaticHandoverAgents);
 }
 
-function register(pi: ExtensionAPI, coordinationDir: string): void {
+function register(pi: ExtensionAPI, coordinationDir: string, automaticHandoverAgents: readonly string[]): void {
   let runtime: Runtime | null = null;
   // Bus handlers get no ctx; lifecycle handlers run with the receiving session's.
   let sessionCtx: ExtensionContext | null = null;
@@ -89,6 +125,7 @@ function register(pi: ExtensionAPI, coordinationDir: string): void {
         runtimeId: randomUUID(),
       },
       coordinationDir,
+      automaticHandoverAgents,
       now: Date.now,
       sendMessage: (message, options) => pi.sendMessage(message, options),
     };
