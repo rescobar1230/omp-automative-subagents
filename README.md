@@ -28,6 +28,8 @@ omp's default compaction trigger sits far above the 127,000-token handover thres
 
 Automatic handover applies only to the owner agents named in `OMP_AUTOMATIC_HANDOVER_AGENTS` (comma-separated). Unset means `mp-orchestrator`; empty turns it off for every agent. `mp-manager` never gets it, even if listed.
 
+`OMP_HANDOVER_THRESHOLD_TOKENS` (a positive integer) lowers or raises the 127,000-token trigger, for example to force a handover in a rehearsal. Unset or invalid keeps 127,000.
+
 `/blueprint` needs `task.maxRecursionDepth` of at least 2 and a `GH_TOKEN` that `gh api user` accepts.
 
 ## Tools

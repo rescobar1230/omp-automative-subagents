@@ -4,7 +4,8 @@
  *
  * Owner half: the owner's own session samples `ctx.getContextUsage()` at
  * `turn_end`. When core `evaluateManagedHandoverThreshold` says the live
- * reading is at or above `CONTEXT_HANDOVER_TOKENS`, the owner prepares the
+ * reading is at or above `runtime.handoverThresholdTokens` (default
+ * `CONTEXT_HANDOVER_TOKENS`), the owner prepares the
  * handover through core `beginHandover` with the durable `contextTrigger`
  * intent, scoped to its own exact identity (`expectedOwner`), and then steers
  * itself to checkpoint and call `subagent_ready`.
@@ -28,7 +29,7 @@
  * Every notice goes into the supervisor's own session, deduplicated per
  * session, and a commit is attempted at most once per handover per session.
  */
-import { CONTEXT_HANDOVER_TOKENS, evaluateManagedHandoverThreshold, resolveContextSample } from "../../core/context-policy.ts";
+import { evaluateManagedHandoverThreshold, resolveContextSample } from "../../core/context-policy.ts";
 import {
   beginHandover,
   contextHandoverTargets,
@@ -81,11 +82,15 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
   // does not declare it, so narrow it structurally (as context.ts does).
   const model = "model" in ctx && ctx.model && typeof ctx.model === "object" ? ctx.model : undefined;
   const reading = resolveContextSample({ getContextUsage: () => ctx.getContextUsage(), model }, runtime.now());
-  const decision = evaluateManagedHandoverThreshold({ reading, now: runtime.now() });
+  const decision = evaluateManagedHandoverThreshold({
+    reading,
+    now: runtime.now(),
+    thresholdTokens: runtime.handoverThresholdTokens,
+  });
   if (!decision.trigger || decision.tokens == null || !reading) return;
 
   const tokens = decision.tokens.toLocaleString("en-US");
-  const threshold = CONTEXT_HANDOVER_TOKENS.toLocaleString("en-US");
+  const threshold = runtime.handoverThresholdTokens.toLocaleString("en-US");
   let prepared;
   try {
     prepared = beginHandover({
@@ -136,7 +141,7 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
           toGeneration: handover.toGeneration,
           checkpointPath: handover.checkpointPath,
           tokens: decision.tokens,
-          threshold: CONTEXT_HANDOVER_TOKENS,
+          threshold: runtime.handoverThresholdTokens,
         },
       },
       { deliverAs: "steer", triggerTurn: true },
@@ -205,10 +210,10 @@ export const advanceAutomaticHandover: SupervisorCheck = (state, { ctx, runtime,
     handover.id,
     `Automatic managed handover started for implementation "${implementation}": the owner's estimated current ` +
       `context reached ${intent.tokens.toLocaleString("en-US")} tokens (threshold ` +
-      `${CONTEXT_HANDOVER_TOKENS.toLocaleString("en-US")}). Generation ${handover.fromGeneration} was asked to save ` +
+      `${runtime.handoverThresholdTokens.toLocaleString("en-US")}). Generation ${handover.fromGeneration} was asked to save ` +
       `a durable checkpoint at ${handover.checkpointPath}. This session commits generation ${handover.toGeneration} ` +
       `only after that generation-tied subagent_ready acknowledgement, observed quiescence, and zero running workers.`,
-    { generation: handover.fromGeneration, tokens: intent.tokens, threshold: CONTEXT_HANDOVER_TOKENS },
+    { generation: handover.fromGeneration, tokens: intent.tokens, threshold: runtime.handoverThresholdTokens },
   );
 
   // The exact CURRENT owner is the authority, not the journal snapshot: a

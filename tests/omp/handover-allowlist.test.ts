@@ -26,6 +26,7 @@ import { launchPath } from "../../src/omp/actions/commit.ts";
 import extension, {
   automaticHandoverAgentsFromEnv,
   DEFAULT_AUTOMATIC_HANDOVER_AGENTS,
+  handoverThresholdTokensFromEnv,
 } from "../../src/omp/extension.ts";
 import type {
   ContextUsage,
@@ -153,7 +154,12 @@ interface ProductionRun {
  * its default coordination dir is a temp dir. This is the only place the
  * environment setting is read; a broken default export turns these tests red.
  */
-async function productionTurn(agentName: string, env: string | undefined, tokens: number): Promise<ProductionRun> {
+async function productionTurn(
+  agentName: string,
+  env: string | undefined,
+  tokens: number,
+  thresholdEnv?: string,
+): Promise<ProductionRun> {
   const root = mkdtempSync(join(tmpdir(), "omp-production-entry-"));
   const sessionDir = join(root, "Main");
   mkdirSync(sessionDir, { recursive: true });
@@ -219,16 +225,21 @@ async function productionTurn(agentName: string, env: string | undefined, tokens
 
   const previousHome = process.env.HOME;
   const previousEnv = process.env.OMP_AUTOMATIC_HANDOVER_AGENTS;
+  const previousThreshold = process.env.OMP_HANDOVER_THRESHOLD_TOKENS;
   try {
     process.env.HOME = root;
     if (env === undefined) delete process.env.OMP_AUTOMATIC_HANDOVER_AGENTS;
     else process.env.OMP_AUTOMATIC_HANDOVER_AGENTS = env;
+    if (thresholdEnv === undefined) delete process.env.OMP_HANDOVER_THRESHOLD_TOKENS;
+    else process.env.OMP_HANDOVER_THRESHOLD_TOKENS = thresholdEnv;
     extension(pi);
   } finally {
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
     if (previousEnv === undefined) delete process.env.OMP_AUTOMATIC_HANDOVER_AGENTS;
     else process.env.OMP_AUTOMATIC_HANDOVER_AGENTS = previousEnv;
+    if (previousThreshold === undefined) delete process.env.OMP_HANDOVER_THRESHOLD_TOKENS;
+    else process.env.OMP_HANDOVER_THRESHOLD_TOKENS = previousThreshold;
   }
 
   async function fire<K extends ExtensionEventName>(event: K, payload: ExtensionEvents[K]): Promise<void> {
@@ -398,3 +409,41 @@ describe("automatic handover allowlist setting", () => {
   });
 });
 
+describe("automatic handover threshold setting", () => {
+  test("unset, empty, or invalid values keep 127,000; a positive integer overrides it", () => {
+    assert.equal(handoverThresholdTokensFromEnv({}), 127_000);
+    for (const bad of ["", " ", "0", "-5", "abc", "1.5", "4e4", "40000tokens"]) {
+      assert.equal(handoverThresholdTokensFromEnv({ OMP_HANDOVER_THRESHOLD_TOKENS: bad }), 127_000, bad);
+    }
+    assert.equal(handoverThresholdTokensFromEnv({ OMP_HANDOVER_THRESHOLD_TOKENS: "40000" }), 40_000);
+    assert.equal(handoverThresholdTokensFromEnv({ OMP_HANDOVER_THRESHOLD_TOKENS: " 40000 " }), 40_000);
+  });
+
+  test("a lowered threshold prepares at that value and names it in the checkpoint request", async () => {
+    const { h, owner } = await start("mp-orchestrator", { handoverThresholdTokens: 40_000 });
+
+    await turnAt(owner, usage(39_999));
+    assert.equal(current(h).handover, null, "below the lowered threshold nothing is prepared");
+
+    await turnAt(owner, usage(40_000));
+    assert.equal(current(h).handover?.phase, "prepared");
+    const [request] = requests(owner);
+    assert.match(String(request?.message.content), /threshold 40,000/);
+  });
+
+  test("the lowered threshold still never applies to mp-manager", async () => {
+    const { h, owner } = await start("mp-manager", {
+      automaticHandoverAgents: ["mp-manager"],
+      handoverThresholdTokens: 40_000,
+    });
+    await turnAt(owner, usage(90_000));
+    assert.equal(current(h).handover, null);
+  });
+
+  test("the production entry reads OMP_HANDOVER_THRESHOLD_TOKENS", async () => {
+    const lowered = await productionTurn("mp-orchestrator", undefined, 50_000, "40000");
+    assert.equal(lowered.state.handover?.phase, "prepared", "50,000 tokens crosses the lowered threshold");
+    const unset = await productionTurn("mp-orchestrator", undefined, 50_000);
+    assert.equal(unset.state.handover, null, "50,000 tokens stays below the default threshold");
+  });
+});

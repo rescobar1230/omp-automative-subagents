@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import { CONTEXT_HANDOVER_TOKENS } from "../core/context-policy.ts";
 import { defaultCoordinationDir } from "../core/coordination.ts";
 import type { OwnerIdentity } from "../core/owner-identity.ts";
 import { ACTIONS, actions, ownerTools, type Action, type ActionHandler, type OwnerTool } from "./actions/index.ts";
@@ -45,6 +46,20 @@ export function automaticHandoverAgentsFromEnv(
     .filter((entry) => entry.length > 0);
 }
 
+/**
+ * Parse the automatic-handover threshold from the environment:
+ * `OMP_HANDOVER_THRESHOLD_TOKENS`, a positive decimal integer of current
+ * context tokens. Unset, empty, or anything else keeps `CONTEXT_HANDOVER_TOKENS`
+ * (127,000). It exists so a live rehearsal can force a handover early; it never
+ * widens the allowlist.
+ */
+export function handoverThresholdTokensFromEnv(env: Record<string, string | undefined> = process.env): number {
+  const raw = env.OMP_HANDOVER_THRESHOLD_TOKENS?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return CONTEXT_HANDOVER_TOKENS;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : CONTEXT_HANDOVER_TOKENS;
+}
+
 /** This session's identity; `sessionFile` is null for unpersisted sessions. */
 export type RuntimeIdentity = Omit<OwnerIdentity, "sessionFile"> & { sessionFile: string | null };
 
@@ -54,6 +69,8 @@ export interface Runtime {
   coordinationDir: string;
   /** Durable owner-lease `agent` values honoring the automatic path. */
   automaticHandoverAgents: readonly string[];
+  /** Current context tokens at which an allowlisted owner prepares an automatic handover. */
+  handoverThresholdTokens: number;
   now: () => number;
   /** This session's `pi.sendMessage`; hooks deliver messages into their own session only. */
   sendMessage: ExtensionAPI["sendMessage"];
@@ -86,6 +103,8 @@ export interface ExtensionOptions {
   coordinationDir?: string;
   /** Overrides the automatic-handover allowlist (defaults to the exported constant). */
   automaticHandoverAgents?: readonly string[];
+  /** Overrides the automatic-handover threshold (defaults to `CONTEXT_HANDOVER_TOKENS`). */
+  handoverThresholdTokens?: number;
   /** How `/blueprint` reads `task.maxRecursionDepth`; defaults to the omp settings registry. */
   readMaxRecursionDepth?: (pi: ExtensionAPI) => Promise<number | null>;
 }
@@ -93,7 +112,10 @@ export interface ExtensionOptions {
 export default function extension(pi: ExtensionAPI): void {
   // The production entry is the only reader of the user setting. Options
   // passed to createExtension still win; the harness passes its own.
-  createExtension({ automaticHandoverAgents: automaticHandoverAgentsFromEnv() })(pi);
+  createExtension({
+    automaticHandoverAgents: automaticHandoverAgentsFromEnv(),
+    handoverThresholdTokens: handoverThresholdTokensFromEnv(),
+  })(pi);
 }
 
 export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionAPI) => void {
@@ -101,15 +123,23 @@ export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionA
   // createExtension call (including the test harness) uses the constant unless
   // the caller supplies its own allowlist.
   const automaticHandoverAgents = options.automaticHandoverAgents ?? DEFAULT_AUTOMATIC_HANDOVER_AGENTS;
+  const handoverThresholdTokens = options.handoverThresholdTokens ?? CONTEXT_HANDOVER_TOKENS;
   const readMaxRecursionDepth = options.readMaxRecursionDepth ?? defaultReadMaxRecursionDepth;
   return (pi) =>
-    register(pi, options.coordinationDir ?? defaultCoordinationDir(), automaticHandoverAgents, readMaxRecursionDepth);
+    register(
+      pi,
+      options.coordinationDir ?? defaultCoordinationDir(),
+      automaticHandoverAgents,
+      handoverThresholdTokens,
+      readMaxRecursionDepth,
+    );
 }
 
 function register(
   pi: ExtensionAPI,
   coordinationDir: string,
   automaticHandoverAgents: readonly string[],
+  handoverThresholdTokens: number,
   readMaxRecursionDepth: (pi: ExtensionAPI) => Promise<number | null>,
 ): void {
   let runtime: Runtime | null = null;
@@ -136,6 +166,7 @@ function register(
       },
       coordinationDir,
       automaticHandoverAgents,
+      handoverThresholdTokens,
       now: Date.now,
       sendMessage: (message, options) => pi.sendMessage(message, options),
     };

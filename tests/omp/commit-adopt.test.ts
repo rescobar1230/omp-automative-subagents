@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 
 import { getSubagentActivityFile, writeSubagentActivityFile } from "../../src/core/activity.ts";
+import { CONTEXT_HANDOVER_TOKENS } from "../../src/core/context-policy.ts";
 import {
   beginHandover,
   beginOwnerReplacement,
@@ -304,6 +305,7 @@ describe("commit (hand 433, 2024, 3992 commit/cancel/reload)", () => {
       identity: { agentId: main.agentId, sessionFile: main.sessionFile, runtimeId: "rt-main" },
       coordinationDir: h.coordinationDir,
       automaticHandoverAgents: DEFAULT_AUTOMATIC_HANDOVER_AGENTS,
+      handoverThresholdTokens: CONTEXT_HANDOVER_TOKENS,
       now: Date.now,
       sendMessage: () => {},
     };

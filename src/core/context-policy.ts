@@ -254,6 +254,8 @@ export interface ManagedHandoverThresholdDecision {
 export function evaluateManagedHandoverThreshold(params: {
   reading: ContextUsageReading | null | undefined;
   now: number;
+  /** Defaults to `CONTEXT_HANDOVER_TOKENS`; a rehearsal may lower it. */
+  thresholdTokens?: number;
 }): ManagedHandoverThresholdDecision {
   if (params.reading == null) return { trigger: false, reason: "unsupported", tokens: null };
   const reading = validateContextUsageReading(params.reading);
@@ -262,7 +264,7 @@ export function evaluateManagedHandoverThreshold(params: {
   if (isContextUsageStale(reading, params.now)) {
     return { trigger: false, reason: "stale", tokens: reading.tokens };
   }
-  if (reading.tokens < CONTEXT_HANDOVER_TOKENS) {
+  if (reading.tokens < (params.thresholdTokens ?? CONTEXT_HANDOVER_TOKENS)) {
     return { trigger: false, reason: "below-threshold", tokens: reading.tokens };
   }
   return { trigger: true, reason: "eligible", tokens: reading.tokens };

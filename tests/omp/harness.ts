@@ -128,6 +128,8 @@ export interface FakeSession {
 export interface HarnessOptions {
   /** Overrides the automatic-handover allowlist (createExtension defaults to its constant). */
   automaticHandoverAgents?: readonly string[];
+  /** Overrides the automatic-handover threshold in tokens (createExtension defaults to 127,000). */
+  handoverThresholdTokens?: number;
   /** What the injected `task.maxRecursionDepth` reader returns; null = unreadable. */
   maxRecursionDepth?: number | null;
 }
@@ -153,6 +155,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
   const extensionOptions = {
     coordinationDir,
     automaticHandoverAgents: options.automaticHandoverAgents,
+    handoverThresholdTokens: options.handoverThresholdTokens,
     readMaxRecursionDepth: async () => maxRecursionDepth,
   };
   const workerThreadFactory = await loadWorkerThreadFactory();
