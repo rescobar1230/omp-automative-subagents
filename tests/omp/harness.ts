@@ -90,6 +90,11 @@ export interface FakeSession {
   setContextUsage(usage: ContextUsage | undefined): void;
 }
 
+export interface HarnessOptions {
+  /** Overrides the automatic-handover allowlist (createExtension defaults to its constant). */
+  automaticHandoverAgents?: readonly string[];
+}
+
 export interface Harness {
   readonly root: string;
   readonly coordinationDir: string;
@@ -99,13 +104,17 @@ export interface Harness {
   dispose(): void;
 }
 
-export async function createHarness(): Promise<Harness> {
+export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   const root = mkdtempSync(join(tmpdir(), "omp-port-harness-"));
   const coordinationDir = join(root, "coordination");
+  const extensionOptions = {
+    coordinationDir,
+    automaticHandoverAgents: options.automaticHandoverAgents,
+  };
   const workerThreadFactory = await loadWorkerThreadFactory();
   const modules: Record<1 | 2, ExtensionFactory> = {
-    1: createExtension({ coordinationDir }),
-    2: workerThreadFactory({ coordinationDir }),
+    1: createExtension(extensionOptions),
+    2: workerThreadFactory(extensionOptions),
   };
   const lifecycleIndex = new Map<string, number>();
 

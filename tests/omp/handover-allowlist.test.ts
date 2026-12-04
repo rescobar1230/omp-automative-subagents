@@ -1,0 +1,395 @@
+/**
+ * E1 (#34): only allowlisted owner agents take the automatic context-threshold
+ * handover. Seam: the `tests/omp/harness.ts` fake host. The owner session's
+ * `fire("turn_end")` observes the owner half; the supervisor's `tick()`
+ * observes the poll's automatic commit. Registry preconditions are built
+ * through `src/core`, never through sibling actions, and the manual
+ * `subagent_handover` commit is exercised only to prove it stays unchanged.
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, describe, test } from "node:test";
+
+import { getSubagentActivityFile } from "../../src/core/activity.ts";
+import {
+  beginHandover,
+  coordinationPaths,
+  establishImplementation,
+  ownerFromInput,
+  readImplementation,
+  recordReadyAck,
+  type ImplementationState,
+} from "../../src/core/coordination.ts";
+import { launchPath } from "../../src/omp/actions/commit.ts";
+import extension, {
+  automaticHandoverAgentsFromEnv,
+  DEFAULT_AUTOMATIC_HANDOVER_AGENTS,
+} from "../../src/omp/extension.ts";
+import type {
+  ContextUsage,
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionEventName,
+  ExtensionEvents,
+} from "../../src/omp/host.ts";
+import {
+  createHarness,
+  type FakeSession,
+  type Harness,
+  type HarnessOptions,
+  type SentMessage,
+} from "./harness.ts";
+
+const IMPL = "impl-1";
+const WINDOW = 200_000;
+const REQUEST = "subagent_handover_request";
+const NOTICE = "subagent_handover";
+const NOW = 1_700_000_000_000;
+
+const harnesses: Harness[] = [];
+
+afterEach(() => {
+  for (const h of harnesses.splice(0)) h.dispose();
+});
+
+interface Fixture {
+  h: Harness;
+  supervisor: FakeSession;
+  owner: FakeSession;
+}
+
+async function start(agentName: string, options?: HarnessOptions): Promise<Fixture> {
+  const h = await createHarness(options);
+  harnesses.push(h);
+  const supervisor = await h.addSession({ id: "Main", kind: "main" });
+  const owner = await h.addSession({ id: "Orch", kind: "sub", parent: supervisor, agentName });
+  establishImplementation({
+    coordinationDir: h.coordinationDir,
+    implementationId: IMPL,
+    supervisorSessionId: supervisor.sessionId,
+    supervisorSessionFile: supervisor.sessionFile,
+    owner: ownerFromInput(leaseInput(owner, agentName, 1), NOW),
+  });
+  return { h, supervisor, owner };
+}
+
+/** Invariant 2 owner identity: runtimeId and surface are the omp agent id. */
+function leaseInput(session: FakeSession, agent: string | null, generation: number) {
+  return {
+    generation,
+    name: session.agentName,
+    agent,
+    runtimeId: session.agentId,
+    surface: session.agentId,
+    sessionFile: session.sessionFile,
+    sessionId: session.sessionId,
+    // The P2 path (invariant 7): the owner's own recorder writes it.
+    activityFile: getSubagentActivityFile(dirname(session.sessionFile), session.agentId),
+    contextStateFile: null,
+    task: "brief",
+    loadout: null,
+    ownerIdentity: { agentId: session.agentId, sessionFile: session.sessionFile, runtimeId: `rt-${session.agentId}` },
+  };
+}
+
+function usage(tokens: number | null): ContextUsage {
+  return { tokens, contextWindow: WINDOW, percent: tokens == null ? null : (tokens / WINDOW) * 100 };
+}
+
+async function turnAt(session: FakeSession, value: ContextUsage): Promise<void> {
+  session.setContextUsage(value);
+  await session.fire("turn_end", {});
+}
+
+function current(h: Harness): ImplementationState {
+  const state = readImplementation(h.coordinationDir, IMPL);
+  assert.ok(state);
+  return state;
+}
+
+const requests = (session: FakeSession) => session.sent.filter((entry) => entry.message.customType === REQUEST);
+const commitNotices = (session: FakeSession) =>
+  session.sent.filter(
+    (entry) =>
+      entry.message.customType === NOTICE &&
+      /committed after the checkpoint acknowledgement/i.test(String(entry.message.content)),
+  );
+function launchExists(h: Harness): boolean {
+  try {
+    readFileSync(launchPath(h.coordinationDir, IMPL), "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function acknowledge(h: Harness, state: ImplementationState): void {
+  recordReadyAck({
+    coordinationDir: h.coordinationDir,
+    implementationId: IMPL,
+    generation: state.handover!.fromGeneration,
+    handoverId: state.handover!.id,
+    checkpoint: "# Checkpoint\n\n- stage: test",
+  });
+}
+
+/** Raw on-disk rewrite, simulating a tampered or partially restored registry. */
+function tamper(h: Harness, mutate: (raw: ImplementationState) => void): void {
+  const path = coordinationPaths(h.coordinationDir, IMPL).statePath;
+  const raw = JSON.parse(readFileSync(path, "utf8")) as ImplementationState;
+  mutate(raw);
+  writeFileSync(path, JSON.stringify(raw, null, 2), "utf8");
+}
+
+interface ProductionRun {
+  state: ImplementationState;
+  sent: SentMessage[];
+}
+
+/**
+ * Drive the production default export with a fake `pi` and an isolated HOME, so
+ * its default coordination dir is a temp dir. This is the only place the
+ * environment setting is read; a broken default export turns these tests red.
+ */
+async function productionTurn(agentName: string, env: string | undefined, tokens: number): Promise<ProductionRun> {
+  const root = mkdtempSync(join(tmpdir(), "omp-production-entry-"));
+  const sessionDir = join(root, "Main");
+  mkdirSync(sessionDir, { recursive: true });
+  const supervisorSessionFile = join(sessionDir, "Main.jsonl");
+  const sessionFile = join(sessionDir, "Orch.jsonl");
+  writeFileSync(supervisorSessionFile, "");
+  writeFileSync(sessionFile, "");
+  const coordinationDir = join(root, ".omp", "agent", "coordination");
+  establishImplementation({
+    coordinationDir,
+    implementationId: "impl-prod",
+    supervisorSessionId: "Main",
+    supervisorSessionFile,
+    owner: ownerFromInput(
+      {
+        generation: 1,
+        name: "Orch",
+        agent: agentName,
+        runtimeId: "Orch",
+        surface: "Orch",
+        sessionFile,
+        sessionId: "Orch",
+        activityFile: getSubagentActivityFile(sessionDir, "Orch"),
+        contextStateFile: null,
+        task: "brief",
+        loadout: null,
+        ownerIdentity: { agentId: "Orch", sessionFile, runtimeId: "rt-Orch" },
+      },
+      NOW,
+    ),
+  });
+
+  const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+  const sent: SentMessage[] = [];
+  const ctx: ExtensionContext = {
+    cwd: root,
+    agent: { kind: "sub", id: "Orch", name: agentName, depth: 1 },
+    sessionManager: { getSessionId: () => "Orch", getSessionFile: () => sessionFile },
+    getContextUsage: () => usage(tokens),
+    setInterval: () => 0,
+    clearTimer: () => {},
+  };
+  const pi: ExtensionAPI = {
+    registerTool() {},
+    on(event, handler) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler as (event: unknown, ctx: ExtensionContext) => unknown);
+      handlers.set(event, list);
+    },
+    events: {
+      on: () => undefined,
+      emit: () => {},
+    },
+    sendMessage(message, options) {
+      sent.push({ message, options });
+    },
+  };
+
+  const previousHome = process.env.HOME;
+  const previousEnv = process.env.OMP_AUTOMATIC_HANDOVER_AGENTS;
+  try {
+    process.env.HOME = root;
+    if (env === undefined) delete process.env.OMP_AUTOMATIC_HANDOVER_AGENTS;
+    else process.env.OMP_AUTOMATIC_HANDOVER_AGENTS = env;
+    extension(pi);
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousEnv === undefined) delete process.env.OMP_AUTOMATIC_HANDOVER_AGENTS;
+    else process.env.OMP_AUTOMATIC_HANDOVER_AGENTS = previousEnv;
+  }
+
+  async function fire<K extends ExtensionEventName>(event: K, payload: ExtensionEvents[K]): Promise<void> {
+    for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
+  }
+  await fire("session_start", {});
+  await fire("turn_end", {});
+
+  const state = readImplementation(coordinationDir, "impl-prod");
+  assert.ok(state);
+  rmSync(root, { recursive: true, force: true });
+  return { state, sent };
+}
+
+describe("automatic handover allowlist", () => {
+  test("default allowlist: an mp-orchestrator owner at 127,000 tokens prepares and the poll commits", async () => {
+    const { h, supervisor, owner } = await start("mp-orchestrator");
+
+    await turnAt(owner, usage(126_999));
+    assert.equal(current(h).handover, null, "below the threshold nothing is prepared");
+
+    await turnAt(owner, usage(127_000));
+    const prepared = current(h);
+    assert.equal(prepared.handover?.phase, "prepared");
+    assert.equal(prepared.owner?.agent, "mp-orchestrator");
+    assert.equal(requests(owner).length, 1, "the owner self-steers one checkpoint request");
+
+    acknowledge(h, prepared);
+    await owner.fire("agent_end", {});
+    supervisor.tick();
+
+    const committed = current(h);
+    assert.equal(committed.handover?.phase, "committed");
+    assert.equal(committed.owner?.generation, 2);
+    assert.equal(commitNotices(supervisor).length, 1);
+  });
+
+  test("an mp-manager owner never prepares an automatic handover at a large reading", async () => {
+    const { h, owner } = await start("mp-manager");
+
+    await turnAt(owner, usage(190_000));
+    const state = current(h);
+    assert.equal(state.handover, null, "a non-allowlisted owner is never fenced automatically");
+    assert.equal(state.contextHandover, null, "no automatic intent is recorded");
+    assert.equal(state.owner?.status, "active");
+    assert.equal(requests(owner).length, 0);
+  });
+
+  test("an allowlist that names mp-manager still never prepares for an mp-manager owner", async () => {
+    const { h, owner } = await start("mp-manager", { automaticHandoverAgents: ["mp-manager"] });
+
+    await turnAt(owner, usage(190_000));
+    const state = current(h);
+    assert.equal(state.handover, null, "mp-manager is excluded even when the setting names it");
+    assert.equal(state.contextHandover, null);
+    assert.equal(requests(owner).length, 0);
+  });
+
+  test("the poll never commits a prepared automatic intent for an mp-manager owner; manual commit stays", async () => {
+    const { h, supervisor, owner } = await start("mp-manager", { automaticHandoverAgents: ["mp-manager"] });
+
+    // A realistic mismatch: the durable intent exists (as a stale or restored
+    // registry entry would) while the live owner is mp-manager, which is
+    // excluded even when the setting names it. Core writes the intent; only
+    // the poll's named-agent exclusion can refuse the commit.
+    const prepared = beginHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: supervisor.sessionId,
+      isSubagentProcess: false,
+      expectedOwner: { generation: 1, sessionFile: owner.sessionFile, runtimeId: owner.agentId },
+      contextTrigger: { tokens: 131_000, contextWindow: WINDOW, observedAt: NOW, sessionId: owner.sessionId },
+    });
+    assert.equal(prepared.handover?.phase, "prepared");
+    assert.equal(prepared.contextHandover?.handoverId, prepared.handover?.id);
+
+    acknowledge(h, prepared);
+    await owner.fire("agent_end", {});
+    supervisor.tick();
+    supervisor.tick();
+
+    const state = current(h);
+    assert.equal(state.handover?.phase, "prepared", "the poll never commits for an excluded owner");
+    assert.equal(state.owner?.generation, 1);
+    assert.equal(launchExists(h), false);
+    assert.equal(commitNotices(supervisor).length, 0);
+
+    const committed = await supervisor.callTool("subagent_handover", { action: "commit", implementation: IMPL });
+    assert.equal(committed.details?.status, "committed", committed.content.map((part) => part.text).join("\n"));
+  });
+
+  test("an allowlist without mp-orchestrator stops an mp-orchestrator owner triggering", async () => {
+    const { h, owner } = await start("mp-orchestrator", { automaticHandoverAgents: ["mp-worker"] });
+
+    await turnAt(owner, usage(190_000));
+    const state = current(h);
+    assert.equal(state.handover, null, "an owner removed from the allowlist no longer triggers");
+    assert.equal(state.contextHandover, null);
+    assert.equal(requests(owner).length, 0);
+  });
+
+  test("a lease without an owner agent fails closed", async () => {
+    const { h, owner } = await start("mp-orchestrator");
+    tamper(h, (raw) => {
+      raw.owner!.agent = null;
+    });
+
+    await turnAt(owner, usage(190_000));
+    const state = current(h);
+    assert.equal(state.handover, null, "an unknown owner agent is not allowlisted");
+    assert.equal(state.contextHandover, null);
+    assert.equal(requests(owner).length, 0);
+  });
+
+  test("the harness never inherits the ambient environment; createExtension defaults to the constant", async () => {
+    const previous = process.env.OMP_AUTOMATIC_HANDOVER_AGENTS;
+    process.env.OMP_AUTOMATIC_HANDOVER_AGENTS = "mp-worker";
+    try {
+      const { h, owner } = await start("mp-orchestrator");
+      await turnAt(owner, usage(127_000));
+      const state = current(h);
+      assert.equal(state.handover?.phase, "prepared", "createExtension without the option uses the default allowlist");
+      assert.equal(requests(owner).length, 1);
+    } finally {
+      if (previous === undefined) delete process.env.OMP_AUTOMATIC_HANDOVER_AGENTS;
+      else process.env.OMP_AUTOMATIC_HANDOVER_AGENTS = previous;
+    }
+  });
+});
+
+describe("automatic handover production entry", () => {
+  test("the default export reads OMP_AUTOMATIC_HANDOVER_AGENTS and honors it", async () => {
+    const { state, sent } = await productionTurn("mp-orchestrator", "mp-worker", 190_000);
+    assert.equal(state.handover, null, "the production entry applied the environment allowlist");
+    assert.equal(state.contextHandover, null);
+    assert.equal(sent.filter((entry) => entry.message.customType === REQUEST).length, 0);
+  });
+
+  test("the production entry excludes mp-manager even when the environment names it", async () => {
+    const { state, sent } = await productionTurn("mp-manager", "mp-manager", 190_000);
+    assert.equal(state.handover, null, "mp-manager is never auto-prepared");
+    assert.equal(state.contextHandover, null);
+    assert.equal(sent.filter((entry) => entry.message.customType === REQUEST).length, 0);
+  });
+});
+
+describe("automatic handover allowlist setting", () => {
+  test("an unset environment keeps the default allowlist", () => {
+    assert.deepEqual([...DEFAULT_AUTOMATIC_HANDOVER_AGENTS], ["mp-orchestrator"]);
+    assert.deepEqual([...automaticHandoverAgentsFromEnv({})], ["mp-orchestrator"]);
+  });
+
+  test("the environment list is comma-separated, trimmed, and drops empty entries", () => {
+    assert.deepEqual(
+      [...automaticHandoverAgentsFromEnv({ OMP_AUTOMATIC_HANDOVER_AGENTS: "mp-orchestrator, mp-foo" })],
+      ["mp-orchestrator", "mp-foo"],
+    );
+    assert.deepEqual(
+      [...automaticHandoverAgentsFromEnv({ OMP_AUTOMATIC_HANDOVER_AGENTS: "  mp-foo ,, mp-orchestrator " })],
+      ["mp-foo", "mp-orchestrator"],
+    );
+  });
+
+  test("an empty environment setting disables automatic handover for every agent", () => {
+    assert.deepEqual([...automaticHandoverAgentsFromEnv({ OMP_AUTOMATIC_HANDOVER_AGENTS: "" })], []);
+    assert.deepEqual([...automaticHandoverAgentsFromEnv({ OMP_AUTOMATIC_HANDOVER_AGENTS: " , " })], []);
+  });
+});
+

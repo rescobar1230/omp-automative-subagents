@@ -39,7 +39,7 @@ import {
   type WorkerRecord,
 } from "../../src/core/coordination.ts";
 import { commitPreparedHandover, launchPath, placeholderRuntimeId, placeholderSessionFile } from "../../src/omp/actions/commit.ts";
-import type { Runtime } from "../../src/omp/extension.ts";
+import { DEFAULT_AUTOMATIC_HANDOVER_AGENTS, type Runtime } from "../../src/omp/extension.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
@@ -303,6 +303,7 @@ describe("commit (hand 433, 2024, 3992 commit/cancel/reload)", () => {
     const runtime: Runtime = {
       identity: { agentId: main.agentId, sessionFile: main.sessionFile, runtimeId: "rt-main" },
       coordinationDir: h.coordinationDir,
+      automaticHandoverAgents: DEFAULT_AUTOMATIC_HANDOVER_AGENTS,
       now: Date.now,
       sendMessage: () => {},
     };
