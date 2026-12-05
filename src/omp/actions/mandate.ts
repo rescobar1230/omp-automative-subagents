@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import {
   CoordinationError,
   readImplementation,
+  reconcileInstruction,
   setMandateBaseline,
   type ImplementationState,
 } from "../../core/coordination.ts";
@@ -130,8 +131,9 @@ export const mandate: ActionHandler = async (params, ctx, runtime) => {
           text:
             `Mandate baseline revision ${recorded.baseline.revision} recorded for implementation "${state.implementationId}" ` +
             `(digest ${recorded.baseline.digest}). Any earlier reconciliation is now stale. ` +
-            `The exact current owner must reconcile this revision before dispatch; adoption, event delivery, read-only ` +
-            `inspection, and shutdown coordination remain available regardless.${conflictText}\n\n` +
+            `The exact current owner must reconcile this revision before dispatch: tell it to ` +
+            `${reconcileInstruction(state.implementationId, recorded.baseline.revision, recorded.baseline.digest)}. ` +
+            `Adoption, event delivery, read-only inspection, and shutdown coordination remain available regardless.${conflictText}\n\n` +
             continuationStatusText(continuation),
         },
       ],

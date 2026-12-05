@@ -336,6 +336,11 @@ describe("owner fence before mandate reconciliation", () => {
     assert.equal(result?.block, true);
     const command = /`(subagent_handover -j '[^']*')`/.exec(result?.reason ?? "")?.[1];
     assert.ok(command, `no runnable command in: ${result?.reason}`);
+    assert.deepEqual(
+      JSON.parse(/'([^']*)'/.exec(command)![1]),
+      { action: "reconcile", implementation: IMPL, expected_revision: 1, expected_digest: digest },
+      "the quoted command carries the current baseline",
+    );
     assert.equal(await call(owner, "bash", { command }), undefined, "the quoted command passes the fence as-is");
   });
 

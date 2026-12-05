@@ -9,7 +9,12 @@
  * supervisor relays, telling the owner it may resume once it reconciles the
  * renewed baseline. Dispatch stays fenced by the mandate gate until then.
  */
-import { CoordinationError, restartExecution, type ImplementationState } from "../../core/coordination.ts";
+import {
+  CoordinationError,
+  reconcileInstruction,
+  restartExecution,
+  type ImplementationState,
+} from "../../core/coordination.ts";
 import { projectStatus } from "../../core/projection.ts";
 import { ownerAgentTarget } from "../caller.ts";
 import { markResultsDelivered } from "../delivery.ts";
@@ -38,9 +43,9 @@ function resumeMessage(state: ImplementationState): string {
     `at ${new Date(authorization.at).toISOString()} (${authorization.authorizationId}). Reason: ${authorization.reason}. ` +
     `The stop requested ${new Date(authorization.priorStop.requestedAt).toISOString()} is superseded; execution is running ` +
     `against renewed mandate revision ${authorization.mandateRevision} (digest ${authorization.mandateDigest}). ` +
-    `You may resume only after you reconcile that exact baseline with subagent_handover action=reconcile ` +
-    `(expected_revision ${authorization.mandateRevision}, expected_digest ${authorization.mandateDigest}); dispatch stays ` +
-    `fenced until then. Do not resume, retry, or re-message workers from before the stop: work only inside the renewed ` +
+    `You may resume only after you reconcile that exact baseline: ` +
+    `${reconcileInstruction(state.implementationId, authorization.mandateRevision, authorization.mandateDigest)}. ` +
+    `Dispatch stays fenced until then. Do not resume, retry, or re-message workers from before the stop: work only inside the renewed ` +
     `mandate, and treat late results of earlier runs as ordinary events.`
   );
 }

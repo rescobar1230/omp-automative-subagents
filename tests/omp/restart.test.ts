@@ -33,6 +33,7 @@ import {
   markOwnerExited,
   ownerFromInput,
   readImplementation,
+  reconcileCommand,
   reconcileMandate,
   recordReadyAck,
   recordStopShutdown,
@@ -361,7 +362,10 @@ describe("fresh restart authorization (#6)", () => {
     assert.match(instruction.content, /RESTART AUTHORIZED for implementation "impl-1"/);
     assert.match(instruction.content, /renewed mandate revision 2/);
     assert.ok(instruction.content.includes(renewed.digest), "the owner gets the exact digest to reconcile");
-    assert.match(instruction.content, /action=reconcile/);
+    assert.ok(
+      instruction.content.includes(`\`${reconcileCommand("impl-1", 2, renewed.digest)}\``),
+      "the owner gets the one bare reconcile command the fence lets through",
+    );
     assert.match(instruction.content, /do not resume, retry, or re-message/i);
     assert.ok(text(restarted).includes("write agent://Orch"), "the text names the exact write");
     assert.ok(text(restarted).includes(instruction.content), "the text carries the exact message");

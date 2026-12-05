@@ -3526,19 +3526,33 @@ export function evaluateMandate(state: ImplementationState): MandateDispatchEval
   };
 }
 
+/**
+ * The one owner reconcile call the fence recognises in omp: a single bare
+ * bash tool command whose JSON names the implementation and the exact
+ * baseline. Ids and digests hold no quote characters, so the single-quoted
+ * JSON needs no escaping.
+ */
+export function reconcileCommand(implementationId: string, revision: number, digest: string): string {
+  const input = { action: "reconcile", implementation: implementationId, expected_revision: revision, expected_digest: digest };
+  return `subagent_handover -j '${JSON.stringify(input)}'`;
+}
+
+/** How every owner-facing message asks for that call. */
+export function reconcileInstruction(implementationId: string, revision: number, digest: string): string {
+  return (
+    "run exactly this, as one bash command with nothing chained, piped or redirected: " +
+    `\`${reconcileCommand(implementationId, revision, digest)}\``
+  );
+}
+
 function mandateFenceMessage(state: ImplementationState, evaluation: MandateDispatchEvaluation): string {
   return (
     `Implementation "${state.implementationId}" has an unreconciled execution mandate (${evaluation.status}). ` +
     `No new dispatch, ordinary worker resume, or implementation mutation is authorized. ` +
     `${evaluation.reasons.join(" ")} ` +
-    (evaluation.baselineRevision != null
-      ? `Reconcile the exact baseline by running exactly this, as one bash command with nothing chained, piped or redirected: ` +
-        `\`subagent_handover -j '${JSON.stringify({
-          action: "reconcile",
-          implementation: state.implementationId,
-          expected_revision: evaluation.baselineRevision,
-          expected_digest: evaluation.baselineDigest,
-        })}'\`. `
+    (evaluation.baselineRevision != null && evaluation.baselineDigest != null
+      ? `To reconcile the exact baseline, ` +
+        `${reconcileInstruction(state.implementationId, evaluation.baselineRevision, evaluation.baselineDigest)}. `
       : "The supervisor must record a structured mandate baseline before work can continue. ") +
     `Read-only inspection, adoption, event preservation/delivery, shutdown coordination, and checkpoint preservation remain available.`
   );
