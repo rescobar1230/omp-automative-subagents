@@ -329,6 +329,16 @@ describe("owner fence before mandate reconciliation", () => {
     assert.match(result?.reason ?? "", /unreconciled/i);
   });
 
+  test("the refusal names the exact reconcile command the fence lets through", async () => {
+    const result = await call(owner, "bash", {
+      command: `subagent_handover -j '{"action":"reconcile","implementation":"${IMPL}"}' 2>&1 | head -40`,
+    });
+    assert.equal(result?.block, true);
+    const command = /`(subagent_handover -j '[^']*')`/.exec(result?.reason ?? "")?.[1];
+    assert.ok(command, `no runnable command in: ${result?.reason}`);
+    assert.equal(await call(owner, "bash", { command }), undefined, "the quoted command passes the fence as-is");
+  });
+
   test("reconcile with extra scope keys through bash does not take the exception", async () => {
     const result = await call(
       owner,

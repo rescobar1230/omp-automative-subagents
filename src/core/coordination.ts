@@ -3532,7 +3532,13 @@ function mandateFenceMessage(state: ImplementationState, evaluation: MandateDisp
     `No new dispatch, ordinary worker resume, or implementation mutation is authorized. ` +
     `${evaluation.reasons.join(" ")} ` +
     (evaluation.baselineRevision != null
-      ? `Reconcile the exact baseline with subagent_handover action=reconcile using expected_revision=${evaluation.baselineRevision} and expected_digest=${evaluation.baselineDigest}. `
+      ? `Reconcile the exact baseline by running exactly this, as one bash command with nothing chained, piped or redirected: ` +
+        `\`subagent_handover -j '${JSON.stringify({
+          action: "reconcile",
+          implementation: state.implementationId,
+          expected_revision: evaluation.baselineRevision,
+          expected_digest: evaluation.baselineDigest,
+        })}'\`. `
       : "The supervisor must record a structured mandate baseline before work can continue. ") +
     `Read-only inspection, adoption, event preservation/delivery, shutdown coordination, and checkpoint preservation remain available.`
   );
