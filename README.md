@@ -9,7 +9,7 @@ omp port of the managed-orchestration extension from [`rescobar1230/pi-automativ
 - candidate-bound check, review and acceptance evidence;
 - context-pressure warnings from each subagent to its direct parent;
 - owner-to-supervisor `request`s (`relay` between Managers, `slice-ready`) and a run-wide `stop` for a Blueprint run;
-- the `/blueprint <spec> [ref: <owner>/<repo>]` command, which starts a managed Blueprint run or resumes one that already has registered implementations.
+- the `/blueprint <spec> [ref: <owner>/<repo>]` command, which starts a managed Blueprint run or resumes one that already has registered implementations. `<spec>` is a file path, an issue number, `<owner>/<repo>#<number>`, or an issue URL.
 
 State lives in a file registry under `~/.omp/agent/coordination/implementations/<id>/`, so it survives reloads and restarts. The design and every difference from pi are in [`docs/port-plan.md`](docs/port-plan.md). The live rehearsal against real omp is recorded in [`docs/verification/`](docs/verification/).
 

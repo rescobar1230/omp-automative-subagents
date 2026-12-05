@@ -413,13 +413,28 @@ interface ResolvedSpec {
   label: string;
 }
 
+/**
+ * `gh issue view` arguments for a Spec issue reference. `gh` accepts a number
+ * or an issue URL but rejects `owner/repo#N`, so that form becomes
+ * `N -R owner/repo`; anything else is passed through unchanged.
+ */
+function issueViewArgs(specArg: string): string[] {
+  const qualified = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(specArg);
+  const target = qualified ? [qualified[2], "-R", qualified[1]] : [specArg];
+  return ["issue", "view", ...target, "--json", "body", "--jq", ".body"];
+}
+
 async function resolveSpec(
   specArg: string,
   ctx: CommandContext,
   deps: BlueprintCommandDeps,
 ): Promise<ResolvedSpec | null> {
   if (!specArg) {
-    refuse(ctx, "Usage: /blueprint <spec> [ref: <owner>/<repo>], where <spec> is a file path or an issue number.");
+    refuse(
+      ctx,
+      "Usage: /blueprint <spec> [ref: <owner>/<repo>], where <spec> is a file path, an issue number, " +
+        "<owner>/<repo>#<number>, or an issue URL.",
+    );
     return null;
   }
   const candidate = resolve(ctx.cwd, specArg);
@@ -431,11 +446,7 @@ async function resolveSpec(
       return null;
     }
   }
-  const result = await deps.pi.exec(
-    "gh",
-    ["issue", "view", specArg, "--json", "body", "--jq", ".body"],
-    { cwd: ctx.cwd },
-  );
+  const result = await deps.pi.exec("gh", issueViewArgs(specArg), { cwd: ctx.cwd });
   if (result.code !== 0) {
     const detail = result.stderr.trim().slice(0, 200);
     refuse(

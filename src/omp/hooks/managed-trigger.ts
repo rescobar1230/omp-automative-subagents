@@ -160,6 +160,12 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
  */
 const lastNotice = new Map<string, string>();
 const commitAttempts = new Set<string>();
+/**
+ * When this module instance loaded. The dedup memory above starts empty in a
+ * new process, so a resumed supervisor would otherwise re-announce every
+ * handover adopted before it started; those are history, shown by `status`.
+ */
+const loadedAt = Date.now();
 
 /** Supervisor poller check: advance one supervised implementation's automatic handover. */
 export const advanceAutomaticHandover: SupervisorCheck = (state, { ctx, runtime, key }) => {
@@ -192,6 +198,7 @@ export const advanceAutomaticHandover: SupervisorCheck = (state, { ctx, runtime,
   };
 
   if (handover.phase === "adopted") {
+    if ((handover.adoptionAck?.adoptedAt ?? 0) < loadedAt) return;
     notify(
       "complete",
       handover.id,

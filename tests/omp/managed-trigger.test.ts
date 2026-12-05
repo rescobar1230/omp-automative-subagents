@@ -505,6 +505,23 @@ describe("automatic context-threshold handover", () => {
     assert.equal(notices(/complete/i).length, 1, "the supervisor reports completion once");
   });
 
+  // Rehearsal D6: a resumed supervisor replayed "complete" for handovers adopted long before.
+  test("does not announce a handover adopted before this supervisor process started", async () => {
+    const ready = await readyAutomatic();
+    supervisor.tick();
+    const token = tokenOf(notices(/committed after the checkpoint acknowledgement/i)[0]?.message.details);
+    await supervisor.fire("before_subagent_spawn", { agent: "mp-orchestrator" });
+    const fresh = await h.addSession({ id: "Fresh", kind: "sub", parent: supervisor, agentName: "mp-orchestrator" });
+    assert.ok(!(await fresh.callTool("subagent_adopt", { token })).isError);
+    assert.equal(current().handover?.id, ready.handover?.id);
+    tamper((raw) => {
+      raw.handover!.adoptionAck!.adoptedAt = 1_700_000_000_000;
+    });
+
+    supervisor.tick();
+    assert.equal(notices(/complete/i).length, 0);
+  });
+
   // hand 3519 (first half)
   test("never resends an uncertain automatic launch and never retries a failed commit", async () => {
     await readyAutomatic(127_500);

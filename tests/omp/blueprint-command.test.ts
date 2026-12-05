@@ -558,4 +558,24 @@ describe("/blueprint command", () => {
     );
     assert.deepEqual(issueCall?.args, ["issue", "view", "42", "--json", "body", "--jq", ".body"]);
   });
+
+  test("reads the Spec from an owner/repo#N reference, which gh issue view cannot take directly", async () => {
+    setRepo(h, "my-repo", { issueBody: specWithStories(numberedStories(10)) });
+
+    await main.callCommand("blueprint", "acme/bm-l1.scratch#7");
+
+    assert.match(supervisorTask(main).task, /Spec: issue acme\/bm-l1\.scratch#7/);
+    const issueCall = main.execCalls.find((call) => call.command === "gh" && call.args[0] === "issue");
+    assert.deepEqual(issueCall?.args, ["issue", "view", "7", "-R", "acme/bm-l1.scratch", "--json", "body", "--jq", ".body"]);
+  });
+
+  test("passes an issue URL to gh unchanged", async () => {
+    setRepo(h, "my-repo", { issueBody: specWithStories(numberedStories(10)) });
+    const url = "https://github.com/acme/widgets/issues/9";
+
+    await main.callCommand("blueprint", url);
+
+    const issueCall = main.execCalls.find((call) => call.command === "gh" && call.args[0] === "issue");
+    assert.deepEqual(issueCall?.args, ["issue", "view", url, "--json", "body", "--jq", ".body"]);
+  });
 });
