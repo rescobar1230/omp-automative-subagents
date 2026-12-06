@@ -167,6 +167,14 @@ describe("fake host harness", () => {
     assert.match(result.content[0]!.text, /frobnicate/);
   });
 
+  test("the removed request action is refused as an invalid parameter", async () => {
+    const s = await h.addSession({ id: "requestS", kind: "main" });
+    const result = await s.callTool("subagent_handover", { action: "request" });
+    assert.equal(result.isError, true);
+    assert.equal(result.details?.code, "invalid");
+    assert.match(result.content[0]!.text, /Unknown subagent_handover action "request"/);
+  });
+
   test("an unimplemented action reports it is not available", async (t) => {
     // Pick an action no slice has registered yet, so this holds as actions land.
     const missing = ACTIONS.find((action) => !actions[action]);

@@ -1,6 +1,6 @@
 /**
- * Shared observation of a supervisor `write` delivery (the stop message and an
- * owner relay request). The `tool_call` persists the durable `sending` boundary
+ * Shared observation of a supervisor `write` delivery (the stop message). The
+ * `tool_call` persists the durable `sending` boundary
  * before the write runs; the matching `tool_result` records `delivered` or
  * `failed` with its error text. Pairing is module memory of the sending session,
  * so a send lost to a reload stays `sending` in the registry and is never

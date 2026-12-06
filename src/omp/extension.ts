@@ -16,7 +16,7 @@ import type {
 } from "./host.ts";
 import { SUBAGENT_LIFECYCLE_CHANNEL } from "./host.ts";
 import { hooks, lifecycle, type HookHandler } from "./hooks/index.ts";
-import { errorMessage, errorResult } from "./results.ts";
+import { errorMessage, errorResult, refusal } from "./results.ts";
 import { SUBAGENT_ADOPT_PARAMETERS, SUBAGENT_HANDOVER_PARAMETERS, SUBAGENT_READY_PARAMETERS } from "./schema.ts";
 
 /**
@@ -186,13 +186,13 @@ function register(
     name: "subagent_handover",
     label: "Subagent handover",
     description:
-      "Managed-owner coordination (supervisor; the exact current owner may call status, scope-free reconcile, and request): " +
+      "Managed-owner coordination (supervisor; the exact current owner may call status and scope-free reconcile): " +
       `${ACTIONS.join(", ")}.`,
     parameters: SUBAGENT_HANDOVER_PARAMETERS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const action = params.action;
       if (typeof action !== "string" || !(ACTIONS as readonly string[]).includes(action)) {
-        return errorResult(`Unknown subagent_handover action ${JSON.stringify(action)}.`);
+        return refusal("invalid", `Unknown subagent_handover action ${JSON.stringify(action)}; nothing was written.`);
       }
       return dispatch(`subagent_handover action "${action}"`, actions[action as Action])(params, ctx);
     },

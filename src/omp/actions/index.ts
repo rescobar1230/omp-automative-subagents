@@ -9,7 +9,6 @@ import { prepare } from "./prepare.ts";
 import { reconcile } from "./reconcile.ts";
 import { record } from "./record.ts";
 import { recover } from "./recover.ts";
-import { request } from "./request.ts";
 import { restart } from "./restart.ts";
 import { status } from "./status.ts";
 import { stop } from "./stop.ts";
@@ -26,7 +25,6 @@ export const ACTIONS = [
   "record",
   "status",
   "recover",
-  "request",
   "restart",
   "stop",
 ] as const;
@@ -52,7 +50,6 @@ export const actions: Partial<Record<Action, ActionHandler>> = {
   reconcile,
   record,
   recover,
-  request,
   restart,
   status,
   stop,

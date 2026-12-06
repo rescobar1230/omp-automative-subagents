@@ -43,7 +43,6 @@ import { errorMessage } from "../results.ts";
 import { sessionKey } from "../session-key.ts";
 import type { HookHandler } from "./index.ts";
 import { advanceAutomaticHandover } from "./managed-trigger.ts";
-import { surfacePendingRequests } from "./requests.ts";
 import { checkRuntimeError } from "./runtime-error.ts";
 
 export const SUPERVISOR_POLL_MS = 3_000;
@@ -60,7 +59,6 @@ export type SupervisorCheck = (state: ImplementationState, poll: SupervisorPoll)
 
 const CHECKS: ReadonlyArray<[name: string, check: SupervisorCheck]> = [
   ["runtime-error notice", checkRuntimeError],
-  ["owner request delivery", surfacePendingRequests],
   ["automatic handover", advanceAutomaticHandover],
   ["result delivery", markResultsDelivered],
   ["shutdown manifest refresh", refreshShutdownManifest],

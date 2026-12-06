@@ -727,89 +727,25 @@ describe("serialized persistence fails closed", () => {
     });
   });
 
-  it("upgrades a version-6 registry with no requests and persists the empty list", async () => {
+  it("ignores a leftover requests key when reading and mutating the current registry", async () => {
     await withRoot(async (root) => {
       establishRegistry(root);
       const statePath = join(coordDir(root), "implementations", IMPLEMENTATION, "state.json");
-      // A registry written before owner requests existed.
-      const v6 = JSON.parse(readFileSync(statePath, "utf8"));
-      v6.version = 6;
-      delete v6.requests;
-      writeFileSync(statePath, JSON.stringify(v6, null, 2), "utf8");
+      // A registry written while the removed owner-request feature existed.
+      const withRequests = JSON.parse(readFileSync(statePath, "utf8"));
+      withRequests.requests = [{ id: "request-legacy", kind: "relay", body: "removed feature" }];
+      writeFileSync(statePath, JSON.stringify(withRequests, null, 2), "utf8");
 
-      const migrated = read(root);
-      assert.equal(migrated.version, 7, "the supported v6 schema is upgraded in memory");
-      assert.deepEqual(migrated.requests, [], "an absent requests field means no requests");
+      const loaded = read(root);
+      assert.equal(loaded.version, 7, "the leftover key does not change the schema version");
+      assert.equal("requests" in loaded, false, "an unknown requests key is ignored on read");
+      assert.equal(loaded.owner?.generation, 1, "the known fields read normally");
 
-      stopRegistry(root, { reason: "persist the requests upgrade" });
+      const stopped = stopRegistry(root, { reason: "persist after a leftover requests key" });
+      assert.equal(stopped.state.execution.state, "stopped", "the mutation applies normally");
       const persisted = JSON.parse(readFileSync(statePath, "utf8"));
-      assert.equal(persisted.version, 7, "the next durable mutation persists the upgraded schema");
-      assert.deepEqual(persisted.requests, [], "the upgraded registry records the field");
-    });
-  });
-
-  it("never prunes resolved relays, and keeps pending requests", async () => {
-    await withRoot(async (root) => {
-      establishRegistry(root);
-      establishRegistry(root, {
-        implementationId: "impl-two",
-        owner: makeOwner(root, 1, { sessionFile: join(root, "sessions", "target.jsonl") }),
-      });
-      const owner = read(root).owner!;
-      const expectedOwner = { sessionFile: owner.sessionFile, runtimeId: owner.runtimeId };
-      const relayIds: string[] = [];
-      for (let index = 0; index < 129; index += 1) {
-        relayIds.push(
-          coordination.fileRequest({
-            coordinationDir: coordDir(root),
-            implementationId: IMPLEMENTATION,
-            generation: owner.generation,
-            expectedOwner,
-            kind: "relay",
-            targetImplementationId: "impl-two",
-            body: `relay ${index}`,
-          }).id,
-        );
-      }
-      for (const requestId of relayIds) {
-        coordination.acknowledgeRequest({
-          coordinationDir: coordDir(root),
-          implementationId: IMPLEMENTATION,
-          requestId,
-          outcome: "declined",
-          reason: "test decline",
-        });
-      }
-      const pendingId = coordination.fileRequest({
-        coordinationDir: coordDir(root),
-        implementationId: IMPLEMENTATION,
-        generation: owner.generation,
-        expectedOwner,
-        kind: "relay",
-        targetImplementationId: "impl-two",
-        body: "pending relay stays listed",
-      }).id;
-
-      const persisted = read(root);
-      const persistedRelays = persisted.requests.filter((request) => request.kind === "relay");
-      assert.equal(persistedRelays.length, 130, "resolved and pending relays stay listed");
-      assert.equal(
-        persistedRelays.filter((request) => request.state !== "pending").length,
-        129,
-        "every resolved relay stays listed",
-      );
-      assert.equal(persistedRelays.find((request) => request.id === pendingId)?.state, "pending");
-      const statusView = coordination.requestsForImplementation(coordDir(root), IMPLEMENTATION);
-      assert.equal(
-        statusView.requests.filter((request) => request.kind === "relay" && request.state !== "pending").length,
-        129,
-        "the status view lists every resolved relayed message",
-      );
-      assert.equal(
-        statusView.requests.find((request) => request.id === pendingId)?.state,
-        "pending",
-        "the status view lists the pending request",
-      );
+      assert.equal(persisted.execution.state, "stopped", "the mutation is persisted");
+      assert.equal("requests" in persisted, false, "the next write drops the ignored key");
     });
   });
 

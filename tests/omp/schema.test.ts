@@ -41,12 +41,6 @@ const READ_BY_HANDLERS: Record<string, string[]> = {
     "expected_digest",
     "expected_mandate_revision",
     "expected_mandate_digest",
-    "request_kind",
-    "target",
-    "body",
-    "issue",
-    "request_id",
-    "outcome",
   ],
   subagent_ready: ["handover_id", "generation", "checkpoint", "summary", "pending_work"],
   subagent_adopt: ["token"],
@@ -75,6 +69,15 @@ describe("tool schemas", () => {
     const action = (s.toolSchema("subagent_handover").properties as Record<string, { enum?: string[] }>).action;
     assert.ok(action?.enum?.includes("establish"));
     assert.ok(action?.enum?.includes("restart"));
+    assert.equal(action?.enum?.includes("request"), false, "the removed request action is not offered");
+  });
+
+  test("subagent_handover declares no removed request parameters", () => {
+    const properties = (s.toolSchema("subagent_handover").properties ?? {}) as Record<string, unknown>;
+    assert.deepEqual(
+      ["request_kind", "target", "body", "issue", "request_id", "outcome"].filter((key) => key in properties),
+      [],
+    );
   });
 
   test("no tool advertises the pi-only coordination_dir parameter (invariant 1)", () => {

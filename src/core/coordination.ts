@@ -64,12 +64,11 @@ import { validateVerificationLedger, type VerificationLedger } from "./verificat
  *   restart authorization and the stop/shutdown evidence it superseded are
  *   never dropped by a later write. Stop records also capture the mandate
  *   revision that was current at stop time.
- * - Version 7 adds durable owner requests (`requests`): relay and slice-ready
- *   messages filed by the exact current owner. Stop records also snapshot the
- *   running-worker addresses named in the issued stop instruction
- *   (`issuedWorkerPaths`), so delivery matching survives a worker that finishes
- *   or starts between the stop and the supervisor's write. An older writer that
- *   could not read this schema fails closed instead of silently dropping them.
+ * - Version 7 adds `issuedWorkerPaths` to stop records: the running-worker
+ *   addresses named in the issued stop instruction, so delivery matching
+ *   survives a worker that finishes or starts between the stop and the
+ *   supervisor's write. An older writer that could not read this schema fails
+ *   closed instead of silently dropping them.
  *
  * Versions 1–6 remain readable and are upgraded on the next durable mutation;
  * version 4 is legacy only for missing `mandate`, and pre-v6 stop records lack
@@ -97,13 +96,6 @@ const MAX_CHECKPOINT_CHARS = 24_000;
 const MAX_DELIVERED_EVENTS = 256;
 const MAX_OWNER_HISTORY = 8;
 const MAX_HANDOVER_HISTORY = 16;
-/**
- * Bounded resolved slice-ready history. Pending requests and every resolved
- * relay are never pruned: status must list every relayed message.
- */
-const MAX_RESOLVED_REQUESTS = 128;
-/** Owner-supplied relay body bound; also the slice-ready issue reference bound. */
-const MAX_REQUEST_BODY_CHARS = 8_000;
 /** Bounded append-only restart authorizations; oldest entries are pruned. */
 const MAX_EXECUTION_HISTORY = 16;
 const MAX_TEXT_CHARS = 2_000;
@@ -517,58 +509,6 @@ export interface ExecutionRecord {
   /** Append-only restart authorizations; survives later stops and restarts. */
   history: ExecutionRestartAuthorization[];
   updatedAt: number;
-}
-
-// ── Owner requests (relay / slice-ready) ─────────────────────────────────────
-
-/** What a managed owner asks its supervisor to do. */
-export type RequestKind = "relay" | "slice-ready";
-/** Durable request state. Terminal states never resurface. */
-export type RequestState = "pending" | "delivered" | "declined";
-/**
- * Delivery evidence for a relay. `sending` is durable proof the supervisor's
- * `write` crossed its call boundary, so a reload never resends it whatever the
- * unknown outcome; `failed` is terminal evidence and never retried. A transport
- * failure is recorded here, never as the supervisor's decline reason.
- */
-export type RequestDeliveryState = "sending" | "delivered" | "failed";
-
-export interface RequestDeliveryRecord {
-  state: RequestDeliveryState;
-  at: number;
-  targetPath: string | null;
-  /** Transport failure text for a `failed` send; distinct from `declineReason`. */
-  error: string | null;
-}
-
-/**
- * One owner-to-supervisor request. The record lives in the filing owner's
- * implementation registry, so it survives owner stop, restart, and reload. A
- * relay names the target *implementation*, never an agent session; its delivery
- * address is resolved from that implementation's current owner.
- */
-export interface RequestRecord {
-  id: string;
-  kind: RequestKind;
-  sourceImplementationId: string;
-  /** Owner generation that filed the request. */
-  generation: number;
-  /** The relay target implementation; null for slice-ready. */
-  targetImplementationId: string | null;
-  /** Relay message body, or the slice-ready Blueprint issue reference. */
-  body: string;
-  state: RequestState;
-  createdAt: number;
-  updatedAt: number;
-  delivery: RequestDeliveryRecord | null;
-  deliveredAt: number | null;
-  declinedAt: number | null;
-  /**
-   * The supervisor's own decline reason. A transport failure is never copied
-   * here; it stays in `delivery.error`, so "declined" and "the write failed"
-   * keep separate evidence.
-   */
-  declineReason: string | null;
 }
 
 // ── Mandate (supervisor scope + fresh-owner reconciliation) ─────────────────
@@ -1093,8 +1033,6 @@ export interface ImplementationState {
   contextHandover: ContextHandoverIntent | null;
   handoverHistory: Array<Pick<HandoverRecord, "id" | "phase" | "fromGeneration" | "toGeneration" | "requestedAt" | "updatedAt">>;
   events: PendingEvent[];
-  /** Durable owner-to-supervisor requests; absent in older registries means none. */
-  requests: RequestRecord[];
   lastError: { code: string; message: string; at: number } | null;
 }
 
@@ -2474,78 +2412,6 @@ function uncoveredRunningWorkers(
   return runningWorkerRuns(state).filter((entry) => !covered.has(`${entry.workerId}\u0000${entry.runId}`));
 }
 
-function validateRequestDelivery(value: unknown): RequestDeliveryRecord | null {
-  if (value == null) return null;
-  if (!isPlainObject(value)) throw corrupt("request delivery must be an object or null");
-  if (!["sending", "delivered", "failed"].includes(String(value.state))) {
-    throw corrupt("request delivery state is invalid");
-  }
-  if (!isFiniteNumber(value.at)) throw corrupt("request delivery timestamp is invalid");
-  if (!isStringOrNull(value.targetPath)) throw corrupt("request delivery targetPath is invalid");
-  if (!isStringOrNull(value.error)) throw corrupt("request delivery error is invalid");
-  return {
-    state: value.state as RequestDeliveryState,
-    at: value.at,
-    targetPath: value.targetPath as string | null,
-    error: value.error as string | null,
-  };
-}
-
-function validateRequestRecord(value: unknown): RequestRecord {
-  if (!isPlainObject(value)) throw corrupt("request record must be an object");
-  if (typeof value.id !== "string" || !value.id.trim()) throw corrupt("request id is invalid");
-  if (value.kind !== "relay" && value.kind !== "slice-ready") throw corrupt(`request ${value.id} kind is invalid`);
-  if (typeof value.sourceImplementationId !== "string" || !IMPLEMENTATION_ID_RE.test(value.sourceImplementationId)) {
-    throw corrupt(`request ${value.id} source implementation is invalid`);
-  }
-  if (!isNonNegativeInteger(value.generation) || value.generation < 1) {
-    throw corrupt(`request ${value.id} generation is invalid`);
-  }
-  if (
-    value.targetImplementationId !== null &&
-    (typeof value.targetImplementationId !== "string" || !IMPLEMENTATION_ID_RE.test(value.targetImplementationId))
-  ) {
-    throw corrupt(`request ${value.id} target implementation is invalid`);
-  }
-  if (value.kind === "relay" && typeof value.targetImplementationId !== "string") {
-    throw corrupt(`request ${value.id} relay target is missing`);
-  }
-  if (value.kind === "slice-ready" && value.targetImplementationId !== null) {
-    throw corrupt(`request ${value.id} slice-ready must not name a target implementation`);
-  }
-  if (typeof value.body !== "string" || !value.body.trim() || value.body.length > MAX_REQUEST_BODY_CHARS) {
-    throw corrupt(`request ${value.id} body is invalid`);
-  }
-  if (!["pending", "delivered", "declined"].includes(String(value.state))) {
-    throw corrupt(`request ${value.id} state is invalid`);
-  }
-  if (!isFiniteNumber(value.createdAt) || !isFiniteNumber(value.updatedAt)) {
-    throw corrupt(`request ${value.id} timestamps are invalid`);
-  }
-  if (!isFiniteNumber(value.deliveredAt) && value.deliveredAt !== null) {
-    throw corrupt(`request ${value.id} deliveredAt is invalid`);
-  }
-  if (!isFiniteNumber(value.declinedAt) && value.declinedAt !== null) {
-    throw corrupt(`request ${value.id} declinedAt is invalid`);
-  }
-  if (!isStringOrNull(value.declineReason)) throw corrupt(`request ${value.id} decline reason is invalid`);
-  return {
-    id: value.id,
-    kind: value.kind,
-    sourceImplementationId: value.sourceImplementationId,
-    generation: value.generation,
-    targetImplementationId: value.targetImplementationId as string | null,
-    body: value.body,
-    state: value.state as RequestState,
-    createdAt: value.createdAt,
-    updatedAt: value.updatedAt,
-    delivery: validateRequestDelivery(value.delivery),
-    deliveredAt: value.deliveredAt as number | null,
-    declinedAt: value.declinedAt as number | null,
-    declineReason: value.declineReason as string | null,
-  };
-}
-
 function validateState(value: unknown): ImplementationState {
   if (!isPlainObject(value)) throw corrupt("state must be an object");
   if (!isSupportedStateVersion(value.version)) {
@@ -2569,13 +2435,6 @@ function validateState(value: unknown): ImplementationState {
   }
   if (!Array.isArray(value.events)) throw corrupt("events must be an array");
   const events = value.events.map(validateEvent).filter((e): e is PendingEvent => e != null);
-  // Owner requests were added in version 7; an absent field means none, so a
-  // version-6 registry still loads and upgrades on its next write.
-  let requests: RequestRecord[] = [];
-  if (value.requests !== undefined) {
-    if (!Array.isArray(value.requests)) throw corrupt("requests must be an array");
-    requests = value.requests.map(validateRequestRecord);
-  }
   if (!Array.isArray(value.previousOwners)) throw corrupt("previousOwners must be an array");
   const previousOwners = value.previousOwners
     .map(validateOwner)
@@ -2696,337 +2555,7 @@ function validateState(value: unknown): ImplementationState {
     contextHandover,
     handoverHistory,
     events,
-    requests,
     lastError,
-  };
-}
-
-// ── Owner request operations ─────────────────────────────────────────────────
-
-function findRequest(state: ImplementationState, requestId: string): RequestRecord {
-  const request = state.requests.find((entry) => entry.id === requestId);
-  if (!request) {
-    throw new CoordinationError(
-      "not-found",
-      `No request "${requestId}" is recorded for implementation "${state.implementationId}".`,
-    );
-  }
-  return request;
-}
-
-/** The exact current owner's identity must match the lease (invariant 2). */
-function assertRequestOwner(
-  state: ImplementationState,
-  generation: number,
-  expectedOwner: { sessionFile: string; runtimeId: string },
-  action: string,
-): void {
-  const owner = state.owner;
-  if (!owner || owner.generation !== generation) {
-    throw new CoordinationError(
-      "stale-generation",
-      `${action} refused: generation ${generation} is not the current owner of "${state.implementationId}".`,
-      { recoverable: false },
-    );
-  }
-  if (resolve(expectedOwner.sessionFile) !== resolve(owner.sessionFile) || expectedOwner.runtimeId !== owner.runtimeId) {
-    throw new CoordinationError(
-      "forbidden",
-      `${action} refused: the session file/runtime identity does not match owner generation ${generation}; ` +
-        "generation labels alone are not authority.",
-      { recoverable: false },
-    );
-  }
-  if (owner.status !== "active") {
-    throw new CoordinationError(
-      "conflict",
-      `${action} refused: owner generation ${generation} is "${owner.status}", not active.`,
-    );
-  }
-}
-
-/**
- * File one durable owner request. The exact current owner only, while execution
- * is running and no handover is prepared or committed. A relay target must be a
- * managed implementation with the same supervisor. The record is stored in the
- * filing owner's registry and names the target implementation, never a
- * session.
- */
-export function fileRequest(params: {
-  coordinationDir: string;
-  implementationId: string;
-  generation: number;
-  expectedOwner: { sessionFile: string; runtimeId: string };
-  kind: RequestKind;
-  targetImplementationId?: string | null;
-  body: string;
-  io?: CoordinationIo;
-}): RequestRecord {
-  const io = params.io ?? nodeCoordinationIo;
-  const implementationId = assertImplementationId(params.implementationId);
-  if (params.kind !== "relay" && params.kind !== "slice-ready") {
-    throw new CoordinationError("invalid", `Unknown request kind "${String(params.kind)}"; nothing was written.`, {
-      recoverable: false,
-    });
-  }
-  const body = boundedText(params.body, "request body", MAX_REQUEST_BODY_CHARS);
-  const target =
-    params.kind === "relay" ? assertImplementationId(params.targetImplementationId ?? "") : null;
-  if (target === implementationId) {
-    throw new CoordinationError("invalid", "A relay target must be a different implementation; nothing was written.", {
-      recoverable: false,
-    });
-  }
-  const targetState = target ? readImplementation(params.coordinationDir, target, io) : null;
-  if (target && !targetState) {
-    throw new CoordinationError(
-      "not-found",
-      `Request refused: no managed implementation "${target}" exists in ${params.coordinationDir}; nothing was written.`,
-      { recoverable: false },
-    );
-  }
-  return mutateImplementation(
-    params.coordinationDir,
-    implementationId,
-    (state) => {
-      if (!state) {
-        throw new CoordinationError("not-found", `No managed implementation "${implementationId}".`);
-      }
-      assertRequestOwner(state, params.generation, params.expectedOwner, "Request");
-      assertExecutionRunning(state, "Request");
-      if (handoverBlocksDelivery(state)) {
-        throw new CoordinationError(
-          "conflict",
-          `Request refused: a handover for "${implementationId}" is ${state.handover?.phase}; file requests only while ` +
-            "the owner is running without an in-flight handover.",
-        );
-      }
-      if (targetState && targetState.supervisorSessionId !== state.supervisorSessionId) {
-        throw new CoordinationError(
-          "forbidden",
-          `Request refused: target implementation "${target}" is supervised by a different session; nothing was written.`,
-          { recoverable: false },
-        );
-      }
-      const now = io.now();
-      const request: RequestRecord = {
-        id: `request-${randomUUID()}`,
-        kind: params.kind,
-        sourceImplementationId: state.implementationId,
-        generation: params.generation,
-        targetImplementationId: target,
-        body,
-        state: "pending",
-        createdAt: now,
-        updatedAt: now,
-        delivery: null,
-        deliveredAt: null,
-        declinedAt: null,
-        declineReason: null,
-      };
-      state.requests.push(request);
-      return request;
-    },
-    { requireExisting: true, io },
-  );
-}
-
-/** Requests the supervisor poll may surface: pending and never sent. */
-export function pendingRequests(state: ImplementationState): RequestRecord[] {
-  return state.requests.filter((request) => request.state === "pending" && request.delivery === null);
-}
-
-/**
- * Record that the supervisor's relay `write` crossed its call boundary. A
- * durable `sending` record is the at-most-once boundary: neither a reload nor
- * an unknown outcome ever resends the relay.
- */
-export function recordRequestSend(params: {
-  coordinationDir: string;
-  implementationId: string;
-  requestId: string;
-  targetPath: string;
-  io?: CoordinationIo;
-}): RequestRecord {
-  const io = params.io ?? nodeCoordinationIo;
-  return mutateImplementation(
-    params.coordinationDir,
-    params.implementationId,
-    (state) => {
-      if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      const request = findRequest(state, params.requestId);
-      if (request.state !== "pending") {
-        throw new CoordinationError(
-          "conflict",
-          `Request ${params.requestId} is ${request.state}; its delivery boundary is closed.`,
-        );
-      }
-      if (request.delivery) {
-        throw new CoordinationError(
-          "conflict",
-          `Request ${params.requestId} already crossed the send boundary (${request.delivery.state}); it is never sent twice.`,
-        );
-      }
-      const now = io.now();
-      request.delivery = { state: "sending", at: now, targetPath: params.targetPath, error: null };
-      request.updatedAt = now;
-      return request;
-    },
-    { requireExisting: true, io },
-  );
-}
-
-/**
- * Record the observed outcome of a relay `write`. A delivered send is terminal
- * `delivered`; a failed send is terminal `declined` with the transport text in
- * `delivery.error`, so a dead send is never left visible as `pending` and is
- * never replayed. A request already declined by the supervisor ignores a late
- * observation: that decision is final.
- */
-export function recordRequestDelivery(params: {
-  coordinationDir: string;
-  implementationId: string;
-  requestId: string;
-  delivered: boolean;
-  error?: string;
-  io?: CoordinationIo;
-}): RequestRecord {
-  const io = params.io ?? nodeCoordinationIo;
-  return mutateImplementation(
-    params.coordinationDir,
-    params.implementationId,
-    (state) => {
-      if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      const request = findRequest(state, params.requestId);
-      // A supervisor decline is terminal even while the send outcome is unknown
-      // (for example after a lost tool result). A late observation never
-      // replaces the recorded decision.
-      if (request.state !== "pending") return { result: request, persist: false };
-      if (!request.delivery || request.delivery.state !== "sending") {
-        throw new CoordinationError(
-          "conflict",
-          `Request ${params.requestId} has no send boundary to complete (${request.delivery?.state ?? "none"}).`,
-        );
-      }
-      const now = io.now();
-      const failure = params.delivered
-        ? null
-        : (optionalText(params.error, "request delivery error") ?? "the relay write failed");
-      request.delivery = {
-        state: params.delivered ? "delivered" : "failed",
-        at: now,
-        targetPath: request.delivery.targetPath,
-        error: failure,
-      };
-      if (params.delivered) {
-        request.state = "delivered";
-        request.deliveredAt = now;
-      } else {
-        // The send is terminal evidence, not a retryable pending: the request
-        // is visible as declined and never resurfaced. The transport text stays
-        // in `delivery.error`; only the supervisor supplies `declineReason`.
-        request.state = "declined";
-        request.declinedAt = now;
-      }
-      request.updatedAt = now;
-      return request;
-    },
-    { requireExisting: true, io },
-  );
-}
-
-/**
- * Supervisor acknowledgement of a request outcome. `slice-ready` is delivered
- * or declined here because it has no external send. A relay is delivered only
- * from the observed write, never by hand; it may be declined at any time,
- * including while its send outcome is unknown after a lost tool result. The
- * unknown send stays durable evidence and a late observation cannot replace the
- * decline. Repeating an acknowledged outcome is a no-op.
- */
-export function acknowledgeRequest(params: {
-  coordinationDir: string;
-  implementationId: string;
-  requestId: string;
-  outcome: "delivered" | "declined";
-  reason?: string;
-  io?: CoordinationIo;
-}): { request: RequestRecord; changed: boolean } {
-  const io = params.io ?? nodeCoordinationIo;
-  if (params.outcome !== "delivered" && params.outcome !== "declined") {
-    throw new CoordinationError("invalid", `Unknown request outcome "${String(params.outcome)}".`, {
-      recoverable: false,
-    });
-  }
-  const reason = params.outcome === "declined" ? optionalText(params.reason, "request decline reason") : null;
-  return mutateImplementation(
-    params.coordinationDir,
-    params.implementationId,
-    (state): { result: { request: RequestRecord; changed: boolean }; persist?: boolean } => {
-      if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      const request = findRequest(state, params.requestId);
-      if (request.state !== "pending") return { result: { request, changed: false }, persist: false };
-      if (params.outcome === "delivered" && request.kind === "relay") {
-        throw new CoordinationError(
-          "conflict",
-          `Request ${params.requestId} is a relay: its delivery is recorded from the supervisor's exact write, ` +
-            "never acknowledged by hand.",
-          { recoverable: false },
-        );
-      }
-      const now = io.now();
-      request.state = params.outcome === "delivered" ? "delivered" : "declined";
-      request.updatedAt = now;
-      if (params.outcome === "delivered") {
-        request.deliveredAt = now;
-      } else {
-        request.declinedAt = now;
-        request.declineReason = reason;
-      }
-      return { result: { request, changed: true }, persist: true };
-    },
-    { requireExisting: true, io },
-  );
-}
-
-export interface RequestsForImplementation {
-  /** Every relay whose source or target is the implementation, plus its slice-ready requests. */
-  requests: RequestRecord[];
-  /** Unreadable other registries skipped while collecting cross-registry relays. */
-  skipped: string[];
-}
-
-/**
- * Read every request that concerns `implementationId`: the ones it filed, and
- * relays another implementation filed against it. Relays live in their filing
- * owner's registry; this view collects the cross-registry relays addressed to
- * the target, so the target's owner restart loses none of them.
- */
-export function requestsForImplementation(
-  coordinationDir: string,
-  implementationId: string,
-  io: CoordinationIo = nodeCoordinationIo,
-): RequestsForImplementation {
-  const requests: RequestRecord[] = [];
-  const skipped: string[] = [];
-  for (const id of listImplementationIds(coordinationDir)) {
-    let state: ImplementationState | null;
-    try {
-      state = readImplementation(coordinationDir, id, io);
-    } catch (error) {
-      // Status stays readable when an unrelated registry is busy or damaged.
-      skipped.push(id);
-      continue;
-    }
-    if (!state) continue;
-    for (const request of state.requests) {
-      const source = request.sourceImplementationId === implementationId;
-      const target = request.kind === "relay" && request.targetImplementationId === implementationId;
-      if (source || target) requests.push(request);
-    }
-  }
-  return {
-    requests: requests.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)),
-    skipped,
   };
 }
 
@@ -3244,16 +2773,6 @@ function writeState(
     .filter((event) => event.state === "delivered" && !isUnresolved(event))
     .slice(-MAX_DELIVERED_EVENTS);
   state.events = [...unresolved, ...resolvedDelivered].sort((a, b) => a.createdAt - b.createdAt);
-  // Pending requests and resolved relays are durability evidence and are never
-  // pruned; only resolved slice-ready history is bounded.
-  const pendingRequests = state.requests.filter((request) => request.state === "pending");
-  const resolvedRelays = state.requests.filter((request) => request.state !== "pending" && request.kind === "relay");
-  const resolvedSliceReady = state.requests
-    .filter((request) => request.state !== "pending" && request.kind === "slice-ready")
-    .slice(-MAX_RESOLVED_REQUESTS);
-  state.requests = [...pendingRequests, ...resolvedRelays, ...resolvedSliceReady].sort(
-    (a, b) => a.createdAt - b.createdAt,
-  );
   state.previousOwners = state.previousOwners.slice(-MAX_OWNER_HISTORY);
   state.handoverHistory = state.handoverHistory.slice(-MAX_HANDOVER_HISTORY);
 
@@ -3882,7 +3401,6 @@ export function establishImplementation(params: {
         contextHandover: null,
         handoverHistory: [],
         events: [],
-        requests: [],
         lastError: null,
       };
       return { result: state, persist: true };
@@ -3935,7 +3453,6 @@ export function reserveManagedEstablishment(params: {
           contextHandover: null,
           handoverHistory: [],
           events: [],
-          requests: [],
           lastError: null,
         };
         return { result: { generation: 1, state }, persist: true };

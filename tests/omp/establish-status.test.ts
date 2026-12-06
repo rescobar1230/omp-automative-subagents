@@ -594,6 +594,22 @@ describe("bounded status text (#4 repair)", () => {
   });
 });
 
+describe("status output", () => {
+  test("has no requests section", async () => {
+    const h = await createHarness();
+    try {
+      const main = await h.addSession({ id: "main", kind: "main" });
+      await establishOwner(h, main);
+      const result = await status(main);
+      assert.ok(!result.details?.error, text(result));
+      assert.doesNotMatch(text(result), /requests/i, "removed owner requests are not reported");
+      assert.equal(result.details?.requests, undefined, "status details carry no requests view");
+    } finally {
+      h.dispose();
+    }
+  });
+});
+
 describe("stop provenance in status text", () => {
   test("renders durable stop provenance, reason, and shutdown evidence", async () => {
     const h = await createHarness();
