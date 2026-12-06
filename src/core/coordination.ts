@@ -85,7 +85,7 @@ function isSupportedStateVersion(value: unknown): value is number {
   return typeof value === "number" && SUPPORTED_STATE_VERSIONS.includes(value);
 }
 /** Longest implementation identity the registry accepts. */
-export const IMPLEMENTATION_ID_MAX_LENGTH = 64;
+const IMPLEMENTATION_ID_MAX_LENGTH = 64;
 const IMPLEMENTATION_ID_RE = new RegExp(
   `^[A-Za-z0-9][A-Za-z0-9._-]{0,${IMPLEMENTATION_ID_MAX_LENGTH - 1}}$`,
 );

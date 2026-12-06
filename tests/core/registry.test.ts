@@ -733,7 +733,7 @@ describe("serialized persistence fails closed", () => {
       const statePath = join(coordDir(root), "implementations", IMPLEMENTATION, "state.json");
       // A registry written while the removed owner-request feature existed.
       const withRequests = JSON.parse(readFileSync(statePath, "utf8"));
-      withRequests.requests = [{ id: "request-legacy", kind: "relay", body: "removed feature" }];
+      withRequests.requests = [{ id: "request-legacy" }];
       writeFileSync(statePath, JSON.stringify(withRequests, null, 2), "utf8");
 
       const loaded = read(root);

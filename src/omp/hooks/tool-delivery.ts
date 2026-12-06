@@ -8,7 +8,7 @@
  */
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolCallEvent, ToolResultEvent } from "../host.ts";
-import { block, errorMessage } from "../results.ts";
+import { errorMessage } from "../results.ts";
 import type { HookHandler } from "./index.ts";
 
 /** The visible failure text of one tool result; never empty. */
@@ -20,12 +20,6 @@ export function errorText(event: ToolResultEvent): string {
   return text || "the relay write failed without an error message";
 }
 
-/**
- * A claim refuses the write itself, with the exact reason the model sees (for
- * example a relay that already crossed its at-most-once send boundary).
- */
-export class DeliveryBlocked extends Error {}
-
 export interface ToolDeliverySpec<Claim> {
   /** Find the pending delivery, persist `sending`, and return the claim paired with its result. */
   claim(event: ToolCallEvent, ctx: ExtensionContext, runtime: Runtime): Claim | null;
@@ -36,14 +30,11 @@ export interface ToolDeliverySpec<Claim> {
 /**
  * Pair one delivery's `tool_call` and `tool_result`; logs carry `logTag`.
  *
- * `onClaimFailure` decides what a failed claim does to the write. The default
- * logs and lets the write proceed (stop delivery). An at-most-once relay sets
- * `"block"`: without a durable `sending` boundary the attempt could be replayed
- * after a reload, so the write must not run.
+ * A failed claim is logged and the write proceeds: the stop delivery is the
+ * supervisor's own write, so missing evidence is never fabricated.
  */
 export function watchToolDelivery<Claim>(params: {
   logTag: string;
-  onClaimFailure?: "log" | "block";
   delivery: ToolDeliverySpec<Claim>;
 }): { sending: HookHandler<"tool_call">; outcome: HookHandler<"tool_result"> } {
   const sends = new Map<string, Claim>();
@@ -52,18 +43,8 @@ export function watchToolDelivery<Claim>(params: {
     try {
       claim = params.delivery.claim(event, ctx, runtime);
     } catch (error) {
-      // A claim can refuse the write itself (at-most-once); that is not a
-      // missing-boundary failure and needs no log entry.
-      if (error instanceof DeliveryBlocked) return block(error.message);
       // The write itself is the supervisor's; missing evidence is logged, never fabricated.
-      const detail = errorMessage(error);
-      console.error(`[omp-automative-subagents] ${params.logTag} not recorded: ${detail}`);
-      if (params.onClaimFailure === "block") {
-        return block(
-          `The send was blocked: its durable send boundary (${params.logTag}) could not be recorded (${detail}). ` +
-            "Nothing was sent; the request is still pending.",
-        );
-      }
+      console.error(`[omp-automative-subagents] ${params.logTag} not recorded: ${errorMessage(error)}`);
       return;
     }
     if (claim) sends.set(event.toolCallId, claim);

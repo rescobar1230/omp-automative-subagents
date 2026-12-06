@@ -16,8 +16,6 @@ import type {
   AgentInfo,
   ContextUsage,
   CustomMessage,
-  ExecOptions,
-  ExecResult,
   ExtensionAPI,
   ExtensionContext,
   ExtensionEventName,
@@ -67,15 +65,6 @@ export interface SentMessage {
   options: SendMessageOptions | undefined;
 }
 
-/** One `pi.exec` call; the harness records it and answers through `ExecHandler`. */
-export interface ExecCall {
-  command: string;
-  args: string[];
-  options: ExecOptions | undefined;
-}
-
-export type ExecHandler = (call: ExecCall) => ExecResult | Promise<ExecResult>;
-
 export interface FakeSession {
   readonly agentId: string;
   readonly agentName: string;
@@ -86,8 +75,6 @@ export interface FakeSession {
   readonly ctx: ExtensionContext;
   readonly pi: ExtensionAPI;
   readonly sent: SentMessage[];
-  /** `pi.exec` calls this session made, in order. */
-  readonly execCalls: ExecCall[];
   toolNames(): string[];
   /** The JSON schema a registered tool advertises to the model. */
   toolSchema(name: string): JsonSchema;
@@ -116,15 +103,12 @@ export interface Harness {
   addSession(options: SessionOptions): Promise<FakeSession>;
   emitLifecycle(child: FakeSession, status: SubagentLifecycleEvent["status"]): void;
   moduleFor(instance: 1 | 2): ExtensionFactory;
-  /** Replace the `pi.exec` answer for every session; null restores the default. */
-  setExec(handler: ExecHandler | null): void;
   dispose(): void;
 }
 
 export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   const root = mkdtempSync(join(tmpdir(), "omp-port-harness-"));
   const coordinationDir = join(root, "coordination");
-  let execHandler: ExecHandler | null = null;
   const extensionOptions = {
     coordinationDir,
     automaticHandoverAgents: options.automaticHandoverAgents,
@@ -150,7 +134,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const tools = new Map<string, ToolDefinition>();
     const intervals: Array<() => void> = [];
     const sent: SentMessage[] = [];
-    const execCalls: ExecCall[] = [];
     let contextUsage: ContextUsage | undefined;
 
     const agent: AgentInfo = {
@@ -182,7 +165,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       registerTool(tool) {
         tools.set(tool.name, tool);
       },
-      registerCommand() {},
       on(event, handler) {
         const list = handlers.get(event) ?? [];
         list.push(handler as AnyHandler);
@@ -201,14 +183,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       sendMessage(message, opts) {
         sent.push({ message, options: opts });
       },
-      sendUserMessage() {},
-      getActiveTools: () => [...tools.keys()],
-      async exec(command, args, options) {
-        const call: ExecCall = { command, args, options };
-        execCalls.push(call);
-        return execHandler ? execHandler(call) : { stdout: "", stderr: "", code: 0, killed: false };
-      },
-      pi: { settings: {} },
     };
 
     async function fire<K extends ExtensionEventName>(
@@ -233,7 +207,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       ctx,
       pi,
       sent,
-      execCalls,
       toolNames: () => [...tools.keys()],
       toolSchema(name) {
         const tool = tools.get(name);
@@ -281,9 +254,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       child.parent.emit(SUBAGENT_LIFECYCLE_CHANNEL, event);
     },
     moduleFor: (instance) => modules[instance],
-    setExec(handler) {
-      execHandler = handler;
-    },
     dispose() {
       rmSync(root, { recursive: true, force: true });
     },

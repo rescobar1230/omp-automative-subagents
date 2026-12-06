@@ -1,5 +1,7 @@
 # L1 managed `/blueprint` rehearsal (issue #43)
 
+> Note: Spec #55 removed the `/blueprint` command, owner requests and run-wide stop exercised below; the dated evidence is unchanged.
+
 Date: 2026-12-04 to 2026-12-05. omp 19.4.0, Linux (WSL2). The Supervisor ran on `claude-code/claude-opus-5-5`. The first Manager ran on `deepseek/deepseek-flash` (before `mp-manager` was pinned to Opus); the Slice 2 Manager ran on `claude-code/claude-opus-5-5`, thinking `high`. Foremen were `mp-orchestrator`, Builders `mp-worker`.
 
 Target: the disposable repository `rescobar1230/bm-l1-scratch` (Spec issue #1, the `tally` Python CLI, 12 stories). The Supervisor was an interactive session in tmux, started as `env OMP_HANDOVER_THRESHOLD_TOKENS=40000 omp --bash-guard-blueprint`, with the extension installed through `~/.omp/agent/config.yml`. It loaded `d64616c` for planning and Slice 1, and `95e38a7` (via `omp --resume`) from the Slice 1 CI re-run onward. The operator's step log, autoconfirm log and Supervisor checkpoints are kept outside this repository, under `~/.omp/agent/coordination/bm-l1-rehearsal/` and `~/.omp/agent/coordination/blueprint-bm-l1-scratch-s{1,2}/`.
