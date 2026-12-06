@@ -14,8 +14,6 @@ import { pathToFileURL } from "node:url";
 
 import type {
   AgentInfo,
-  CommandContext,
-  CommandOptions,
   ContextUsage,
   CustomMessage,
   ExecOptions,
@@ -29,7 +27,6 @@ import type {
   ExtensionHandler,
   JsonSchema,
   SendMessageOptions,
-  SendUserMessageOptions,
   SubagentLifecycleEvent,
   ToolDefinition,
   ToolResult,
@@ -70,16 +67,6 @@ export interface SentMessage {
   options: SendMessageOptions | undefined;
 }
 
-export interface NotifyCall {
-  message: string;
-  level: "info" | "warning" | "error";
-}
-
-export interface UserMessageCall {
-  content: string;
-  options: SendUserMessageOptions | undefined;
-}
-
 /** One `pi.exec` call; the harness records it and answers through `ExecHandler`. */
 export interface ExecCall {
   command: string;
@@ -99,20 +86,11 @@ export interface FakeSession {
   readonly ctx: ExtensionContext;
   readonly pi: ExtensionAPI;
   readonly sent: SentMessage[];
-  /** `ctx.ui.notify` calls made by a command handler. */
-  readonly notifications: NotifyCall[];
-  /** `pi.sendUserMessage` calls made by a command handler. */
-  readonly userMessages: UserMessageCall[];
   /** `pi.exec` calls this session made, in order. */
   readonly execCalls: ExecCall[];
   toolNames(): string[];
   /** The JSON schema a registered tool advertises to the model. */
   toolSchema(name: string): JsonSchema;
-  commandNames(): string[];
-  /** Invoke a registered slash command, as omp does for `/name args`. */
-  callCommand(name: string, args?: string): Promise<void>;
-  /** Replace what `pi.getActiveTools()` reports; null restores registered tools. */
-  setActiveTools(names: string[] | null): void;
   callTool(name: string, params: Record<string, unknown>): Promise<ToolResult>;
   fire<K extends ExtensionEventName>(event: K, payload: ExtensionEvents[K]): Promise<ExtensionEventResults[K]>;
   /** Register an extra handler on this session, as another extension would. */
@@ -130,8 +108,6 @@ export interface HarnessOptions {
   automaticHandoverAgents?: readonly string[];
   /** Overrides the automatic-handover threshold in tokens (createExtension defaults to 127,000). */
   handoverThresholdTokens?: number;
-  /** What the injected `task.maxRecursionDepth` reader returns; null = unreadable. */
-  maxRecursionDepth?: number | null;
 }
 
 export interface Harness {
@@ -142,8 +118,6 @@ export interface Harness {
   moduleFor(instance: 1 | 2): ExtensionFactory;
   /** Replace the `pi.exec` answer for every session; null restores the default. */
   setExec(handler: ExecHandler | null): void;
-  /** Replace what the injected settings reader returns; null = unreadable. */
-  setMaxRecursionDepth(depth: number | null): void;
   dispose(): void;
 }
 
@@ -151,12 +125,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
   const root = mkdtempSync(join(tmpdir(), "omp-port-harness-"));
   const coordinationDir = join(root, "coordination");
   let execHandler: ExecHandler | null = null;
-  let maxRecursionDepth: number | null = options.maxRecursionDepth ?? null;
   const extensionOptions = {
     coordinationDir,
     automaticHandoverAgents: options.automaticHandoverAgents,
     handoverThresholdTokens: options.handoverThresholdTokens,
-    readMaxRecursionDepth: async () => maxRecursionDepth,
   };
   const workerThreadFactory = await loadWorkerThreadFactory();
   const modules: Record<1 | 2, ExtensionFactory> = {
@@ -176,13 +148,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const handlers = new Map<string, AnyHandler[]>();
     const busHandlers = new Map<string, Array<(data: unknown) => void>>();
     const tools = new Map<string, ToolDefinition>();
-    const commands = new Map<string, CommandOptions>();
     const intervals: Array<() => void> = [];
     const sent: SentMessage[] = [];
-    const notifications: NotifyCall[] = [];
-    const userMessages: UserMessageCall[] = [];
     const execCalls: ExecCall[] = [];
-    let activeTools: string[] | null = null;
     let contextUsage: ContextUsage | undefined;
 
     const agent: AgentInfo = {
@@ -214,9 +182,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       registerTool(tool) {
         tools.set(tool.name, tool);
       },
-      registerCommand(name, options) {
-        commands.set(name, options);
-      },
+      registerCommand() {},
       on(event, handler) {
         const list = handlers.get(event) ?? [];
         list.push(handler as AnyHandler);
@@ -235,23 +201,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       sendMessage(message, opts) {
         sent.push({ message, options: opts });
       },
-      sendUserMessage(content, options) {
-        userMessages.push({ content, options });
-      },
-      getActiveTools: () => activeTools ?? [...tools.keys()],
+      sendUserMessage() {},
+      getActiveTools: () => [...tools.keys()],
       async exec(command, args, options) {
         const call: ExecCall = { command, args, options };
         execCalls.push(call);
         return execHandler ? execHandler(call) : { stdout: "", stderr: "", code: 0, killed: false };
       },
       pi: { settings: {} },
-    };
-
-    const commandCtx: CommandContext = {
-      ...ctx,
-      ui: {
-        notify: (message, level) => notifications.push({ message, level }),
-      },
     };
 
     async function fire<K extends ExtensionEventName>(
@@ -276,23 +233,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       ctx,
       pi,
       sent,
-      notifications,
-      userMessages,
       execCalls,
       toolNames: () => [...tools.keys()],
       toolSchema(name) {
         const tool = tools.get(name);
         if (!tool) throw new Error(`tool ${name} is not registered in session ${options.id}`);
         return tool.parameters;
-      },
-      commandNames: () => [...commands.keys()],
-      async callCommand(name, args = "") {
-        const command = commands.get(name);
-        if (!command) throw new Error(`command ${name} is not registered in session ${options.id}`);
-        await command.handler(args, commandCtx);
-      },
-      setActiveTools(names) {
-        activeTools = names;
       },
       async callTool(name, params) {
         const tool = tools.get(name);
@@ -337,9 +283,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     moduleFor: (instance) => modules[instance],
     setExec(handler) {
       execHandler = handler;
-    },
-    setMaxRecursionDepth(depth) {
-      maxRecursionDepth = depth;
     },
     dispose() {
       rmSync(root, { recursive: true, force: true });

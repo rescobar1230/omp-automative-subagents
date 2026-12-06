@@ -131,6 +131,23 @@ describe("durable supervisor stop", () => {
   });
   afterEach(() => h.dispose());
 
+  test("refuses the removed `run` parameter before touching any registry", async () => {
+    establish(h, main, owner.agentId, owner.sessionFile);
+    const before = registry(h);
+    for (const params of [
+      { action: "stop", run: "demo-run" },
+      { action: "stop", implementation: IMPL, run: "demo-run" },
+    ]) {
+      const refused = await main.callTool("subagent_handover", params);
+      assert.equal(refused.isError, true);
+      assert.equal(refused.details?.code, "invalid");
+      assert.match(text(refused), /`run`/);
+    }
+    const after = registry(h);
+    assert.equal(after.execution.state, "running", "the refused stop did not run");
+    assert.equal(after.revision, before.revision, "a refused stop writes nothing");
+  });
+
   test("persists stop provenance, issues exactly one owner instruction, and preserves evidence on repeats and unauthorized callers", async () => {
     establish(h, main, owner.agentId, owner.sessionFile);
 

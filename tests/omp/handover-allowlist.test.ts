@@ -277,8 +277,8 @@ describe("automatic handover allowlist", () => {
     assert.equal(commitNotices(supervisor).length, 1);
   });
 
-  test("an mp-manager owner never prepares an automatic handover at a large reading", async () => {
-    const { h, owner } = await start("mp-manager");
+  test("an owner absent from the allowlist never prepares an automatic handover at a large reading", async () => {
+    const { h, owner } = await start("mp-other");
 
     await turnAt(owner, usage(190_000));
     const state = current(h);
@@ -288,23 +288,22 @@ describe("automatic handover allowlist", () => {
     assert.equal(requests(owner).length, 0);
   });
 
-  test("an allowlist that names mp-manager still never prepares for an mp-manager owner", async () => {
-    const { h, owner } = await start("mp-manager", { automaticHandoverAgents: ["mp-manager"] });
+  test("an allowlist that names an owner lets it take the automatic path", async () => {
+    const { h, owner } = await start("mp-other", { automaticHandoverAgents: ["mp-other"] });
 
     await turnAt(owner, usage(190_000));
     const state = current(h);
-    assert.equal(state.handover, null, "mp-manager is excluded even when the setting names it");
-    assert.equal(state.contextHandover, null);
-    assert.equal(requests(owner).length, 0);
+    assert.equal(state.handover?.phase, "prepared", "the allowlist alone decides");
+    assert.equal(state.contextHandover?.handoverId, state.handover?.id);
+    assert.equal(state.owner?.agent, "mp-other");
+    assert.equal(requests(owner).length, 1);
   });
 
-  test("the poll never commits a prepared automatic intent for an mp-manager owner; manual commit stays", async () => {
-    const { h, supervisor, owner } = await start("mp-manager", { automaticHandoverAgents: ["mp-manager"] });
+  test("the poll commits a prepared automatic intent for an allowlisted owner", async () => {
+    const { h, supervisor, owner } = await start("mp-other", { automaticHandoverAgents: ["mp-other"] });
 
-    // A realistic mismatch: the durable intent exists (as a stale or restored
-    // registry entry would) while the live owner is mp-manager, which is
-    // excluded even when the setting names it. Core writes the intent; only
-    // the poll's named-agent exclusion can refuse the commit.
+    // A prepared intent whose durable owner lease agent is allowlisted; the
+    // poll's one predicate accepts it and commits after quiescence.
     const prepared = beginHandover({
       coordinationDir: h.coordinationDir,
       implementationId: IMPL,
@@ -322,13 +321,10 @@ describe("automatic handover allowlist", () => {
     supervisor.tick();
 
     const state = current(h);
-    assert.equal(state.handover?.phase, "prepared", "the poll never commits for an excluded owner");
-    assert.equal(state.owner?.generation, 1);
-    assert.equal(launchExists(h), false);
-    assert.equal(commitNotices(supervisor).length, 0);
-
-    const committed = await supervisor.callTool("subagent_handover", { action: "commit", implementation: IMPL });
-    assert.equal(committed.details?.status, "committed", committed.content.map((part) => part.text).join("\n"));
+    assert.equal(state.handover?.phase, "committed", "the poll commits for an allowlisted owner");
+    assert.equal(state.owner?.generation, 2);
+    assert.equal(launchExists(h), true);
+    assert.equal(commitNotices(supervisor).length, 1);
   });
 
   test("an allowlist without mp-orchestrator stops an mp-orchestrator owner triggering", async () => {
@@ -378,11 +374,11 @@ describe("automatic handover production entry", () => {
     assert.equal(sent.filter((entry) => entry.message.customType === REQUEST).length, 0);
   });
 
-  test("the production entry excludes mp-manager even when the environment names it", async () => {
-    const { state, sent } = await productionTurn("mp-manager", "mp-manager", 190_000);
-    assert.equal(state.handover, null, "mp-manager is never auto-prepared");
-    assert.equal(state.contextHandover, null);
-    assert.equal(sent.filter((entry) => entry.message.customType === REQUEST).length, 0);
+  test("the production entry accepts any owner the environment allowlists", async () => {
+    const { state, sent } = await productionTurn("mp-other", "mp-other", 190_000);
+    assert.equal(state.handover?.phase, "prepared", "the environment allowlist alone decides");
+    assert.equal(state.contextHandover?.handoverId, state.handover?.id);
+    assert.equal(sent.filter((entry) => entry.message.customType === REQUEST).length, 1);
   });
 });
 
@@ -431,13 +427,13 @@ describe("automatic handover threshold setting", () => {
     assert.match(String(request?.message.content), /threshold 40,000/);
   });
 
-  test("the lowered threshold still never applies to mp-manager", async () => {
-    const { h, owner } = await start("mp-manager", {
-      automaticHandoverAgents: ["mp-manager"],
+  test("the lowered threshold applies to any allowlisted owner", async () => {
+    const { h, owner } = await start("mp-other", {
+      automaticHandoverAgents: ["mp-other"],
       handoverThresholdTokens: 40_000,
     });
-    await turnAt(owner, usage(90_000));
-    assert.equal(current(h).handover, null);
+    await turnAt(owner, usage(40_000));
+    assert.equal(current(h).handover?.phase, "prepared");
   });
 
   test("the production entry reads OMP_HANDOVER_THRESHOLD_TOKENS", async () => {

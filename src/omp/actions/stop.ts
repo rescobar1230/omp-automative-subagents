@@ -1,7 +1,6 @@
 import {
   CoordinationError,
   readImplementation,
-  listImplementationIds,
   reconcileShutdown,
   requestStop,
   runningWorkerPaths,
@@ -10,7 +9,7 @@ import {
 import { projectStatus, type ImplementationStatus } from "../../core/projection.ts";
 import { classifyCaller, ownerAgentTarget } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
-import type { ExtensionContext, ToolResult } from "../host.ts";
+import type { ExtensionContext } from "../host.ts";
 import { coordinationErrorResult } from "./continuation.ts";
 import { stopMessage } from "../stop-message.ts";
 import type { ActionHandler } from "./index.ts";
@@ -20,68 +19,6 @@ export interface StopInstruction {
   tool: "write";
   path: string;
   content: string;
-}
-
-const IMPLEMENTATION_ID_LENGTH = 64;
-
-/**
- * The fixed id suffixes of a Blueprint run (Blueprint #36):
- * `blueprint-<slug>-<suffix>`. `<N>` stands for one or more digits. This list
- * drives the run matcher, the shortest-suffix slug bound, and their docs.
- */
-export const RUN_ID_SUFFIX_FORMS = [
-  "plan",
-  "s<N>-manager",
-  "s<N>-u<NN>",
-  "s<N>-amendment-q<N>",
-  "s<N>-final-inspection",
-] as const;
-
-const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-/** The shortest concrete suffix (`-plan`, including its hyphen). */
-const SHORTEST_RUN_ID_SUFFIX = `-${RUN_ID_SUFFIX_FORMS.map((form) => form.replace(/<N+>/g, "1")).reduce(
-  (shortest, form) => (form.length < shortest.length ? form : shortest),
-)}`;
-
-/** A slug cannot exceed the length whose shortest run id still fits. */
-const MAX_RUN_SLUG_LENGTH = IMPLEMENTATION_ID_LENGTH - "blueprint-".length - SHORTEST_RUN_ID_SUFFIX.length;
-
-const RUN_ID_SUFFIX_PATTERN = RUN_ID_SUFFIX_FORMS.map((form) =>
-  escapeRegExp(form).replace(/<N+>/g, "\\d+"),
-).join("|");
-
-/**
- * The exact id matcher for one Blueprint run: `blueprint-<run>-<suffix>` for
- * every entry of `RUN_ID_SUFFIX_FORMS`. A longer slug that merely starts with
- * the same text belongs to another run. Shared by `stop` and `/blueprint` so
- * both agree on what a run's implementations are.
- */
-export function blueprintRunMatcher(run: string): RegExp {
-  return new RegExp(`^blueprint-${escapeRegExp(run)}-(?:${RUN_ID_SUFFIX_PATTERN})$`);
-}
-
-/**
- * A slug must start alphanumeric and use only implementation-id characters
- * (core `IMPLEMENTATION_ID_RE`). At least one run id must fit the
- * 64-character implementation-id limit, so the slug is bounded by the shortest
- * suffix in `RUN_ID_SUFFIX_FORMS` (`-plan`).
- */
-function assertRunSlug(run: unknown): asserts run is string {
-  if (typeof run !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(run)) {
-    throw new CoordinationError(
-      "invalid",
-      "subagent_handover stop `run` must be a Blueprint slug: A-Z a-z 0-9 . _ - (must start alphanumeric).",
-    );
-  }
-  if (run.length > MAX_RUN_SLUG_LENGTH) {
-    throw new CoordinationError(
-      "invalid",
-      `subagent_handover stop \`run\` is too long: a slug of at most ${MAX_RUN_SLUG_LENGTH} characters is needed ` +
-        `for its shortest implementation id (blueprint-<slug>${SHORTEST_RUN_ID_SUFFIX}) to fit ` +
-        `${IMPLEMENTATION_ID_LENGTH} characters.`,
-    );
-  }
 }
 
 /** Core validates these bounded, supervisor-supplied references. */
@@ -117,9 +54,8 @@ function stopDetail(outcome: ImplementationStopOutcome) {
 }
 
 /**
- * The exact per-implementation stop semantics (slice A2). Both the single
- * `stop` and the run-wide `stop` call this, so their durable state, manifest,
- * and supervisor instruction are identical.
+ * The exact per-implementation stop semantics (slice A2): a durable stop, the
+ * shutdown manifest, and the supervisor's single instruction.
  */
 function stopOne(
   implementationId: string,
@@ -211,76 +147,17 @@ function stopOne(
   };
 }
 
-/**
- * Run-wide stop (Blueprint #36, E3): one supervisor call applies the
- * per-implementation stop to every implementation of the run. Matching is the
- * exact id scheme `blueprint-<slug>-<suffix>` for every entry of
- * `RUN_ID_SUFFIX_FORMS`; a longer slug that merely starts with the same text
- * belongs to another run. The whole call is refused before any write when a
- * matching implementation is not supervised by this session.
- */
-async function stopRun(
-  params: Record<string, unknown>,
-  ctx: ExtensionContext,
-  runtime: Runtime,
-): Promise<ToolResult> {
-  const coordinationDir = runtime.coordinationDir;
-  if (params.implementation !== undefined) {
-    throw new CoordinationError("invalid", "subagent_handover stop takes `implementation` or `run`, not both.");
-  }
-  const run = params.run;
-  assertRunSlug(run);
-  const prefix = `blueprint-${run}`;
-  const runId = blueprintRunMatcher(run);
-  const implementationIds = listImplementationIds(coordinationDir).filter((id) => runId.test(id));
-  if (!implementationIds.length) {
-    throw new CoordinationError("not-found", `No managed implementations match run "${run}"; nothing was changed.`);
-  }
-  const foreign: string[] = [];
-  for (const implementationId of implementationIds) {
-    const state = readImplementation(coordinationDir, implementationId);
-    if (!state || classifyCaller(ctx, state) !== "supervisor") foreign.push(implementationId);
-  }
-  if (foreign.length) {
-    throw new CoordinationError(
-      "forbidden",
-      `Run stop "${run}" covers implementations this session does not supervise: ${foreign.join(", ")}. Nothing was changed.`,
-    );
-  }
-
-  const evidence = shutdownEvidence(params);
-  const outcomes = implementationIds.map((implementationId) =>
-    stopOne(implementationId, params, ctx, runtime, evidence),
-  );
-  const created = outcomes.some((outcome) => outcome.created);
-  const lines: string[] = [`Run-wide stop for "${prefix}" covers ${outcomes.length} implementation(s).`];
-  for (const outcome of outcomes) {
-    lines.push("", `=== ${outcome.implementationId} ===`, ...outcome.lines);
-  }
-  return {
-    content: [{ type: "text", text: lines.join("\n") }],
-    details: {
-      status: created ? "run-stop-requested" : "run-stop-preserved",
-      run,
-      prefix,
-      created,
-      implementations: outcomes.map((outcome) => ({
-        implementation: outcome.implementationId,
-        ...stopDetail(outcome),
-      })),
-    },
-  };
-}
-
 export const stop: ActionHandler = async (params, ctx, runtime) => {
   try {
-    if (params.run !== undefined) return await stopRun(params, ctx, runtime);
-    const implementationId = params.implementation;
-    if (typeof implementationId !== "string" || !implementationId) {
+    if (params.run !== undefined) {
       throw new CoordinationError(
         "invalid",
-        "subagent_handover stop requires `implementation` or `run`.",
+        "subagent_handover stop takes exactly one `implementation`; the `run` parameter was removed.",
       );
+    }
+    const implementationId = params.implementation;
+    if (typeof implementationId !== "string" || !implementationId) {
+      throw new CoordinationError("invalid", "subagent_handover stop requires `implementation`.");
     }
     const outcome = stopOne(implementationId, params, ctx, runtime, shutdownEvidence(params));
     return {

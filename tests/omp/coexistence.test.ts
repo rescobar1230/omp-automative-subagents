@@ -1,7 +1,7 @@
 /**
- * Coexistence (#38 AC2): several Manager and Foreman implementations of one
- * Blueprint run registered together, each owner's tool calls resolving to its
- * own implementation and fence.
+ * Coexistence (#38 AC2): several implementations of one run registered
+ * together, each owner's tool calls resolving to its own implementation and
+ * fence.
  *
  * Seam (spec #33 Seam 1, confirmed by the user): the fake omp host. Owners are
  * established and started through the public surface — `subagent_handover`
@@ -18,14 +18,14 @@ import type { MandateBaseline } from "../../src/core/coordination.ts";
 import type { BlockResult, ToolCallEvent, ToolResult } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
-const RUN = "blueprint-x";
+const RUN = "coexist-x";
 const PLAN = `${RUN}-plan`;
 const MANAGER = `${RUN}-s1-manager`;
 const FOREMAN_1 = `${RUN}-s1-u01`;
 const FOREMAN_2 = `${RUN}-s1-u02`;
 const AGENTS: Record<string, string> = {
-  [PLAN]: "mp-manager",
-  [MANAGER]: "mp-manager",
+  [PLAN]: "mp-orchestrator",
+  [MANAGER]: "mp-orchestrator",
   [FOREMAN_1]: "mp-orchestrator",
   [FOREMAN_2]: "mp-orchestrator",
 };
@@ -249,22 +249,5 @@ describe("several implementations of one run coexist", () => {
     assert.equal(sibling.details?.workerCount, 0, "the sibling Foreman's implementation stays empty");
     const plan = await handover(run.owners[PLAN], { action: "status", implementation: PLAN });
     assert.equal(plan.details?.workerCount, 0);
-  });
-
-  test("an owner's request is recorded against its own implementation", async () => {
-    const filed = await handover(run.owners[FOREMAN_2], {
-      action: "request",
-      implementation: FOREMAN_2,
-      request_kind: "slice-ready",
-      issue: "#42",
-    });
-    assert.equal(filed.details?.status, "ok", text(filed));
-    const request = filed.details?.request as { sourceImplementationId: string } | undefined;
-    assert.equal(request?.sourceImplementationId, FOREMAN_2);
-
-    const own = await handover(run.owners[FOREMAN_2], { action: "status", implementation: FOREMAN_2 });
-    assert.match(text(own), /slice-ready .*#42/);
-    const sibling = await handover(run.owners[FOREMAN_1], { action: "status", implementation: FOREMAN_1 });
-    assert.match(text(sibling), /Requests: none/, "no other implementation carries the request");
   });
 });

@@ -13,9 +13,9 @@
  * The automatic path is allowlisted by the durable owner lease's `agent` field
  * against `runtime.automaticHandoverAgents` (default `["mp-orchestrator"]`).
  * Both halves read that same durable value, so the owner and the supervisor
- * agree. An owner with no recorded agent fails closed. Non-allowlisted owners
- * (notably `mp-manager`) never prepare and the poll never commits for them;
- * manual `prepare`/`commit` stays unchanged for every agent.
+ * agree. An owner with no recorded agent fails closed. Owners not on the
+ * allowlist never prepare and the poll never commits for them; manual
+ * `prepare`/`commit` stays unchanged for every agent.
  *
  * Trigger-once is durable: core refuses a second automatic trigger for the same
  * owner generation, so a reload or a later turn never re-prepares or re-sends.
@@ -50,10 +50,8 @@ export const SUBAGENT_HANDOVER_REQUEST = "subagent_handover_request";
 /**
  * Fail closed: only a known durable owner-lease agent on the configured
  * allowlist takes the automatic path. Both halves call this one predicate.
- * `mp-manager` is excluded even when a setting names it.
  */
 function isAutomaticHandoverAgent(agent: string | null | undefined, runtime: Runtime): agent is string {
-  if (agent === "mp-manager") return false;
   return typeof agent === "string" && runtime.automaticHandoverAgents.includes(agent);
 }
 

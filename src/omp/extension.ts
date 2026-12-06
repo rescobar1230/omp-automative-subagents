@@ -4,7 +4,6 @@ import { CONTEXT_HANDOVER_TOKENS } from "../core/context-policy.ts";
 import { defaultCoordinationDir } from "../core/coordination.ts";
 import type { OwnerIdentity } from "../core/owner-identity.ts";
 import { ACTIONS, actions, ownerTools, type Action, type ActionHandler, type OwnerTool } from "./actions/index.ts";
-import { defaultReadMaxRecursionDepth, registerBlueprintCommand } from "./commands/blueprint.ts";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -22,9 +21,10 @@ import { SUBAGENT_ADOPT_PARAMETERS, SUBAGENT_HANDOVER_PARAMETERS, SUBAGENT_READY
 
 /**
  * Owner agents whose own `turn_end` may prepare an automatic context handover
- * and whose prepared automatic handover the supervisor poll may commit. Any
- * other owner (notably `mp-manager`) never takes the automatic path; manual
- * `prepare`/`commit` stays available to the supervisor for every agent.
+ * and whose prepared automatic handover the supervisor poll may commit. Only
+ * the durable owner lease's `agent` value and this allowlist decide; any other
+ * owner never takes the automatic path. Manual `prepare`/`commit` stays
+ * available to the supervisor for every agent.
  */
 export const DEFAULT_AUTOMATIC_HANDOVER_AGENTS: readonly string[] = ["mp-orchestrator"];
 
@@ -105,8 +105,6 @@ export interface ExtensionOptions {
   automaticHandoverAgents?: readonly string[];
   /** Overrides the automatic-handover threshold (defaults to `CONTEXT_HANDOVER_TOKENS`). */
   handoverThresholdTokens?: number;
-  /** How `/blueprint` reads `task.maxRecursionDepth`; defaults to the omp settings registry. */
-  readMaxRecursionDepth?: (pi: ExtensionAPI) => Promise<number | null>;
 }
 
 export default function extension(pi: ExtensionAPI): void {
@@ -124,14 +122,12 @@ export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionA
   // the caller supplies its own allowlist or threshold.
   const automaticHandoverAgents = options.automaticHandoverAgents ?? DEFAULT_AUTOMATIC_HANDOVER_AGENTS;
   const handoverThresholdTokens = options.handoverThresholdTokens ?? CONTEXT_HANDOVER_TOKENS;
-  const readMaxRecursionDepth = options.readMaxRecursionDepth ?? defaultReadMaxRecursionDepth;
   return (pi) =>
     register(
       pi,
       options.coordinationDir ?? defaultCoordinationDir(),
       automaticHandoverAgents,
       handoverThresholdTokens,
-      readMaxRecursionDepth,
     );
 }
 
@@ -140,7 +136,6 @@ function register(
   coordinationDir: string,
   automaticHandoverAgents: readonly string[],
   handoverThresholdTokens: number,
-  readMaxRecursionDepth: (pi: ExtensionAPI) => Promise<number | null>,
 ): void {
   let runtime: Runtime | null = null;
   // Bus handlers get no ctx; lifecycle handlers run with the receiving session's.
@@ -223,10 +218,4 @@ function register(
       execute: (_toolCallId, params, _signal, _onUpdate, ctx) => dispatch(name, ownerTools[name])(params, ctx),
     });
   }
-
-  registerBlueprintCommand(pi, {
-    pi,
-    getRuntime: () => runtime,
-    readMaxRecursionDepth: () => readMaxRecursionDepth(pi),
-  });
 }
