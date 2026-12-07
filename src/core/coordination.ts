@@ -2796,6 +2796,64 @@ export function readImplementation(
   return readStateRaw(paths, io);
 }
 
+/**
+ * Attach one legacy registry to its supervisor's chain (Spec "Chain reference
+ * and migration", story 27).
+ *
+ * Runs under the registry's own lock, after the chain's `armed` attempt is
+ * written. The attempt is the single authority that succession is pending, so
+ * the attach never races the arm decision; a registry another writer already
+ * chained, or one whose establishment evidence names another session, refuses
+ * instead of overwriting authority. The chain's term 1 names the same session
+ * and session file, so the resolver returns the same identity before and after;
+ * `supervisorSessionId`/`supervisorSessionFile` stay as establishment evidence.
+ */
+export function attachSupervisorChain(params: {
+  coordinationDir: string;
+  implementationId: string;
+  chain: string;
+  supervisorSessionId: string;
+  io?: CoordinationIo;
+}): ImplementationState {
+  const io = params.io ?? nodeCoordinationIo;
+  const implementationId = assertImplementationId(params.implementationId);
+  const chain = assertImplementationId(params.chain);
+  if (typeof params.supervisorSessionId !== "string" || !params.supervisorSessionId.trim()) {
+    throw new CoordinationError("invalid", "A supervisor session id is required to attach a chain.", {
+      recoverable: false,
+    });
+  }
+  return mutateImplementation<ImplementationState>(
+    params.coordinationDir,
+    implementationId,
+    (state) => {
+      if (!state) {
+        throw new CoordinationError(
+          "not-found",
+          `No managed implementation "${implementationId}" in ${params.coordinationDir}.`,
+        );
+      }
+      if (state.supervisorChain != null) {
+        throw new CoordinationError(
+          "conflict",
+          `Implementation "${implementationId}" already names supervisor chain "${state.supervisorChain}".`,
+          { recoverable: false },
+        );
+      }
+      if (state.supervisorSessionId !== params.supervisorSessionId) {
+        throw new CoordinationError(
+          "forbidden",
+          `Implementation "${implementationId}" is supervised by another session, so it cannot attach to chain "${chain}".`,
+          { recoverable: false },
+        );
+      }
+      const next: ImplementationState = { ...state, supervisorChain: chain, updatedAt: io.now() };
+      return { result: next, persist: true };
+    },
+    { io, requireExisting: true },
+  );
+}
+
 // ── Ownership/authority policy (pure) ────────────────────────────────────────
 
 export function isCurrentOwner(state: ImplementationState, generation: number): boolean {

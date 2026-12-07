@@ -21,6 +21,7 @@ import type {
   ExtensionEventName,
   ExtensionEventResults,
   ExtensionEvents,
+  ExecResult,
   ExtensionFactory,
   ExtensionHandler,
   JsonSchema,
@@ -65,6 +66,22 @@ export interface SentMessage {
   options: SendMessageOptions | undefined;
 }
 
+export interface UiNotice {
+  message: string;
+  type: "info" | "warning" | "error" | undefined;
+}
+
+export interface ExecCall {
+  command: string;
+  args: string[];
+  options: { timeout?: number; cwd?: string; signal?: AbortSignal } | undefined;
+}
+
+interface CommandSpec {
+  description?: string;
+  handler(args: string, ctx: ExtensionContext): Promise<void> | void;
+}
+
 export interface FakeSession {
   readonly agentId: string;
   readonly agentName: string;
@@ -75,10 +92,22 @@ export interface FakeSession {
   readonly ctx: ExtensionContext;
   readonly pi: ExtensionAPI;
   readonly sent: SentMessage[];
+  /** `ctx.ui.notify` calls, in order. */
+  readonly notifies: UiNotice[];
+  /** `pi.exec` calls, in order; argv is recorded verbatim. */
+  readonly execCalls: ExecCall[];
   toolNames(): string[];
   /** The JSON schema a registered tool advertises to the model. */
   toolSchema(name: string): JsonSchema;
   callTool(name: string, params: Record<string, unknown>): Promise<ToolResult>;
+  /** Run a registered slash command in this session with this session's ctx. */
+  runCommand(name: string, args?: string): Promise<void>;
+  /** Queue one scripted `pi.exec` result (FIFO); empty queue returns success. */
+  queueExecResult(result: ExecResult): void;
+  /** Set what `pi.getThinkingLevel()` returns (undefined by default). */
+  setThinkingLevel(level: string | undefined): void;
+  /** Set what `ctx.models.current()` returns (undefined by default). */
+  setCurrentModel(model: { provider: string; id: string } | undefined): void;
   fire<K extends ExtensionEventName>(event: K, payload: ExtensionEvents[K]): Promise<ExtensionEventResults[K]>;
   /** Register an extra handler on this session, as another extension would. */
   addHandler<K extends ExtensionEventName>(event: K, handler: ExtensionHandler<K>): void;
@@ -95,11 +124,17 @@ export interface HarnessOptions {
   automaticHandoverAgents?: readonly string[];
   /** Overrides the automatic-handover threshold in tokens (createExtension defaults to 127,000). */
   handoverThresholdTokens?: number;
+  /** Overrides the supervisor-succession threshold; null turns succession off. */
+  successionThresholdTokens?: number | null;
+  /** Agents directory the succession watch reads (defaults to a temp dir under the harness root). */
+  agentsDir?: string;
 }
 
 export interface Harness {
   readonly root: string;
   readonly coordinationDir: string;
+  /** Filesystem directory holding agent definitions (the scribe lives here in tests). */
+  readonly agentsDir: string;
   addSession(options: SessionOptions): Promise<FakeSession>;
   emitLifecycle(child: FakeSession, status: SubagentLifecycleEvent["status"]): void;
   moduleFor(instance: 1 | 2): ExtensionFactory;
@@ -109,10 +144,16 @@ export interface Harness {
 export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   const root = mkdtempSync(join(tmpdir(), "omp-port-harness-"));
   const coordinationDir = join(root, "coordination");
+  // Never read the user's real ~/.omp/agent/agents: the fake defaults to a
+  // temp agents dir, and its scribe file is created only by a test that arms.
+  const agentsDir = options.agentsDir ?? join(root, "agents");
+  mkdirSync(agentsDir, { recursive: true });
   const extensionOptions = {
     coordinationDir,
     automaticHandoverAgents: options.automaticHandoverAgents,
     handoverThresholdTokens: options.handoverThresholdTokens,
+    successionThresholdTokens: options.successionThresholdTokens,
+    agentsDir,
   };
   const workerThreadFactory = await loadWorkerThreadFactory();
   const modules: Record<1 | 2, ExtensionFactory> = {
@@ -134,6 +175,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const tools = new Map<string, ToolDefinition>();
     const intervals: Array<() => void> = [];
     const sent: SentMessage[] = [];
+    const notifies: UiNotice[] = [];
+    const execCalls: ExecCall[] = [];
+    const execResults: ExecResult[] = [];
+    const commands = new Map<string, CommandSpec>();
+    let thinkingLevel: string | undefined;
+    let currentModel: { provider: string; id: string } | undefined;
     let contextUsage: ContextUsage | undefined;
 
     const agent: AgentInfo = {
@@ -151,6 +198,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         getSessionId: () => options.id,
         getSessionFile: () => sessionFile,
       },
+      models: { current: () => currentModel },
+      ui: {
+        notify(message, type) {
+          notifies.push({ message, type });
+        },
+      },
       getContextUsage: () => contextUsage,
       setInterval(fn) {
         intervals.push(fn);
@@ -165,6 +218,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       registerTool(tool) {
         tools.set(tool.name, tool);
       },
+      async exec(command, args, execOptions) {
+        execCalls.push({ command, args: [...args], options: execOptions });
+        return execResults.shift() ?? { stdout: "", stderr: "", code: 0, killed: false };
+      },
+      registerCommand(name, spec) {
+        commands.set(name, spec);
+      },
+      getThinkingLevel: () => thinkingLevel,
       on(event, handler) {
         const list = handlers.get(event) ?? [];
         list.push(handler as AnyHandler);
@@ -207,6 +268,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       ctx,
       pi,
       sent,
+      notifies,
+      execCalls,
       toolNames: () => [...tools.keys()],
       toolSchema(name) {
         const tool = tools.get(name);
@@ -217,6 +280,20 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const tool = tools.get(name);
         if (!tool) throw new Error(`tool ${name} is not registered in session ${options.id}`);
         return tool.execute(`call-${name}`, params, undefined, undefined, ctx);
+      },
+      async runCommand(name, args = "") {
+        const command = commands.get(name);
+        if (!command) throw new Error(`command ${name} is not registered in session ${options.id}`);
+        await command.handler(args, ctx);
+      },
+      queueExecResult(result) {
+        execResults.push(result);
+      },
+      setThinkingLevel(level) {
+        thinkingLevel = level;
+      },
+      setCurrentModel(model) {
+        currentModel = model;
       },
       fire,
       addHandler: (event, handler) => pi.on(event, handler),
@@ -236,6 +313,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
   return {
     root,
     coordinationDir,
+    agentsDir,
     addSession,
     emitLifecycle(child, status) {
       if (!child.parent) throw new Error(`session ${child.agentId} has no parent to deliver lifecycle to`);

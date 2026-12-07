@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 import { CONTEXT_HANDOVER_TOKENS } from "../core/context-policy.ts";
 import { defaultCoordinationDir } from "../core/coordination.ts";
 import type { OwnerIdentity } from "../core/owner-identity.ts";
 import { ACTIONS, actions, ownerTools, type Action, type ActionHandler, type OwnerTool } from "./actions/index.ts";
+import { runSuccessionCommand, SUCCESSION_COMMAND } from "./commands/succession.ts";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -16,6 +19,7 @@ import type {
 } from "./host.ts";
 import { SUBAGENT_LIFECYCLE_CHANNEL } from "./host.ts";
 import { hooks, lifecycle, type HookHandler } from "./hooks/index.ts";
+import { DEFAULT_SUCCESSION_THRESHOLD_TOKENS } from "./hooks/succession-watch.ts";
 import { errorMessage, errorResult, refusal } from "./results.ts";
 import {
   SUBAGENT_ADOPT_PARAMETERS,
@@ -66,6 +70,27 @@ export function handoverThresholdTokensFromEnv(env: Record<string, string | unde
   return Number.isSafeInteger(value) && value > 0 ? value : CONTEXT_HANDOVER_TOKENS;
 }
 
+export { DEFAULT_SUCCESSION_THRESHOLD_TOKENS };
+
+/**
+ * Parse the supervisor-succession threshold from the environment:
+ * `OMP_SUCCESSION_THRESHOLD_TOKENS`. Unset, or anything but a positive decimal
+ * integer of current context tokens (`0`, `-3`, `1e5`, `abc` included), keeps
+ * `DEFAULT_SUCCESSION_THRESHOLD_TOKENS` (127,000). Set but empty or whitespace
+ * only turns succession off (`null`), so a user can opt out without a code edit.
+ */
+export function successionThresholdTokensFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): number | null {
+  const raw = env.OMP_SUCCESSION_THRESHOLD_TOKENS;
+  if (raw === undefined) return DEFAULT_SUCCESSION_THRESHOLD_TOKENS;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^\d+$/.test(trimmed)) return DEFAULT_SUCCESSION_THRESHOLD_TOKENS;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) && value > 0 ? value : DEFAULT_SUCCESSION_THRESHOLD_TOKENS;
+}
+
 /** This session's identity; `sessionFile` is null for unpersisted sessions. */
 export type RuntimeIdentity = Omit<OwnerIdentity, "sessionFile"> & { sessionFile: string | null };
 
@@ -77,6 +102,14 @@ export interface Runtime {
   automaticHandoverAgents: readonly string[];
   /** Current context tokens at which an allowlisted owner prepares an automatic handover. */
   handoverThresholdTokens: number;
+  /**
+   * Current context tokens at which the supervisor arms succession; `null`
+   * turns succession off. Optional only so a hand-built test runtime that never
+   * watches succession stays assignable; `register` always sets it.
+   */
+  successionThresholdTokens?: number | null;
+  /** Agents directory the succession watch reads the scribe definition from. */
+  agentsDir?: string;
   now: () => number;
   /** This session's `pi.sendMessage`; hooks deliver messages into their own session only. */
   sendMessage: ExtensionAPI["sendMessage"];
@@ -111,6 +144,10 @@ export interface ExtensionOptions {
   automaticHandoverAgents?: readonly string[];
   /** Overrides the automatic-handover threshold (defaults to `CONTEXT_HANDOVER_TOKENS`). */
   handoverThresholdTokens?: number;
+  /** Overrides the supervisor-succession threshold; `null` turns succession off. */
+  successionThresholdTokens?: number | null;
+  /** Agents directory to find the succession scribe in (defaults to `~/.omp/agent/agents`). */
+  agentsDir?: string;
 }
 
 export default function extension(pi: ExtensionAPI): void {
@@ -119,21 +156,29 @@ export default function extension(pi: ExtensionAPI): void {
   createExtension({
     automaticHandoverAgents: automaticHandoverAgentsFromEnv(),
     handoverThresholdTokens: handoverThresholdTokensFromEnv(),
+    successionThresholdTokens: successionThresholdTokensFromEnv(),
   })(pi);
 }
 
 export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionAPI) => void {
   // Only the production default export reads the environment; a direct
   // createExtension call (including the test harness) uses the constants unless
-  // the caller supplies its own allowlist or threshold.
+  // the caller supplies its own allowlist or thresholds.
   const automaticHandoverAgents = options.automaticHandoverAgents ?? DEFAULT_AUTOMATIC_HANDOVER_AGENTS;
   const handoverThresholdTokens = options.handoverThresholdTokens ?? CONTEXT_HANDOVER_TOKENS;
+  const successionThresholdTokens =
+    options.successionThresholdTokens === undefined
+      ? DEFAULT_SUCCESSION_THRESHOLD_TOKENS
+      : options.successionThresholdTokens;
+  const agentsDir = options.agentsDir ?? join(homedir(), ".omp", "agent", "agents");
   return (pi) =>
     register(
       pi,
       options.coordinationDir ?? defaultCoordinationDir(),
       automaticHandoverAgents,
       handoverThresholdTokens,
+      successionThresholdTokens,
+      agentsDir,
     );
 }
 
@@ -142,6 +187,8 @@ function register(
   coordinationDir: string,
   automaticHandoverAgents: readonly string[],
   handoverThresholdTokens: number,
+  successionThresholdTokens: number | null,
+  agentsDir: string,
 ): void {
   let runtime: Runtime | null = null;
   // Bus handlers get no ctx; lifecycle handlers run with the receiving session's.
@@ -168,6 +215,8 @@ function register(
       coordinationDir,
       automaticHandoverAgents,
       handoverThresholdTokens,
+      successionThresholdTokens,
+      agentsDir,
       now: Date.now,
       sendMessage: (message, options) => pi.sendMessage(message, options),
     };
@@ -179,6 +228,14 @@ function register(
     pi.on(name, (async (event: never, ctx: ExtensionContext) =>
       runtime ? runHooks(name, event, ctx, runtime) : undefined) as never);
   }
+
+  pi.registerCommand?.(SUCCESSION_COMMAND, {
+    description: "Arm supervisor succession now (still waits for the quiet point).",
+    handler: (_args, ctx) => {
+      if (!runtime) return;
+      runSuccessionCommand(ctx, runtime);
+    },
+  });
 
   function dispatch(label: string, handler: ActionHandler | undefined) {
     return async (params: Record<string, unknown>, ctx: ExtensionContext): Promise<ToolResult> => {

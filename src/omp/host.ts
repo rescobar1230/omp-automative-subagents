@@ -20,6 +20,14 @@ export interface AgentInfo {
   parentId?: string;
 }
 
+/** `pi.exec()` result (omp://extensions.md "Extension API"); argv form, no shell. */
+export interface ExecResult {
+  stdout: string;
+  stderr: string;
+  code: number;
+  killed: boolean;
+}
+
 /** `ctx.getContextUsage()` as observed in subagents at `turn_end` (S6). */
 export interface ContextUsage {
   /** UNCERTAIN: may be null when no estimate exists yet (not observed). */
@@ -42,6 +50,14 @@ export interface ExtensionContext {
   cwd: string;
   agent: AgentInfo;
   sessionManager: SessionManagerView;
+  /**
+   * Read-only model facade (omp://extensions.md "Handler context"). Optional
+   * here so a hand-built test context without the facade still satisfies the
+   * structural surface; the real host always provides it.
+   */
+  models?: { current(): { provider: string; id: string } | undefined };
+  /** omp UI notices (`info` by default). Optional for the same reason as `models`. */
+  ui?: { notify(message: string, type?: "info" | "warning" | "error"): void };
   /** UNCERTAIN: may return undefined before the first model response. */
   getContextUsage(): ContextUsage | undefined;
   setInterval(fn: () => void, ms: number): TimerHandle;
@@ -201,6 +217,23 @@ export interface SendMessageOptions {
 
 export interface ExtensionAPI {
   registerTool(tool: ToolDefinition): void;
+  /**
+   * Run a command by argv, never through a shell (omp://extensions.md).
+   * Optional only so a hand-built test double without every host capability
+   * still satisfies the structural surface; the real host provides it.
+   */
+  exec?(
+    command: string,
+    args: string[],
+    options?: { timeout?: number; cwd?: string; signal?: AbortSignal },
+  ): Promise<ExecResult>;
+  /** Register a slash command; `args` is everything after the command name. */
+  registerCommand?(
+    name: string,
+    spec: { description?: string; handler(args: string, ctx: ExtensionContext): Promise<void> | void },
+  ): void;
+  /** UNCERTAIN: undefined when no concrete effort applies. */
+  getThinkingLevel?(): string | undefined;
   on<K extends ExtensionEventName>(event: K, handler: ExtensionHandler<K>): void;
   events: EventBus;
   sendMessage(message: CustomMessage, options?: SendMessageOptions): void;
