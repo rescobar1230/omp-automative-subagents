@@ -8,7 +8,8 @@
  * built through core APIs, never through sibling actions.
  */
 import assert from "node:assert/strict";
-import { dirname } from "node:path";
+import { existsSync, readdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 
 import { getSubagentActivityFile, writeSubagentActivityFile } from "../../src/core/activity.ts";
@@ -88,6 +89,15 @@ describe("supervisor chain and one supervisor resolver", () => {
     return state;
   }
 
+  /** The chain ids that have a durable record, sorted; the by-session index is not a chain. */
+  function chainRecords(): string[] {
+    const root = join(h.coordinationDir, "successions");
+    if (!existsSync(root)) return [];
+    return readdirSync(root)
+      .filter((name) => name !== "by-session" && existsSync(join(root, name, "record.json")))
+      .sort();
+  }
+
   async function spawnOwner(parent: FakeSession, id: string): Promise<FakeSession> {
     assert.equal(await parent.fire("before_subagent_spawn", { agent: OWNER_AGENT }), undefined);
     return h.addSession({ id, kind: "sub", parent, agentName: OWNER_AGENT });
@@ -157,6 +167,54 @@ describe("supervisor chain and one supervisor resolver", () => {
     const recordA = readSuccessionRecord(h.coordinationDir, chainA);
     assert.equal(recordA?.current.term, 1, "reuse never advances the term");
     assert.equal(recordA?.current.sessionId, supervisorA.sessionId);
+  });
+
+  test("the superseded supervisor cannot establish a new implementation and writes no chain (story 38)", async () => {
+    assert.equal(details(await establish(supervisorA, "impl-1")).status, "reserved");
+    const chain = registry("impl-1").supervisorChain;
+    assert.ok(chain);
+    const { token } = issueSuccessionToken({
+      coordinationDir: h.coordinationDir,
+      chain,
+      supervisor: { sessionId: supervisorA.sessionId, sessionFile: supervisorA.sessionFile },
+    });
+    claimSuccession({
+      coordinationDir: h.coordinationDir,
+      token,
+      claimant: { sessionId: supervisorB.sessionId, sessionFile: supervisorB.sessionFile },
+    });
+    const chainsBefore = chainRecords();
+
+    const refused = await establish(supervisorA, "impl-2");
+    assert.equal(refused.isError, true, text(refused));
+    assert.equal(details(refused).code, "forbidden", text(refused));
+    assert.equal(readImplementation(h.coordinationDir, "impl-2"), null, "no registry was created");
+    assert.deepEqual(chainRecords(), chainsBefore, "no succession chain was created");
+    assert.equal(findChainForSession(h.coordinationDir, supervisorA.sessionId), null);
+  });
+
+  test("a claim moves every establishment: the new supervisor's next implementation joins the claimed chain (stories 38, 43)", async () => {
+    assert.equal(details(await establish(supervisorA, "impl-1")).status, "reserved");
+    const chain = registry("impl-1").supervisorChain;
+    assert.ok(chain);
+    const { token } = issueSuccessionToken({
+      coordinationDir: h.coordinationDir,
+      chain,
+      supervisor: { sessionId: supervisorA.sessionId, sessionFile: supervisorA.sessionFile },
+    });
+    const claimed = claimSuccession({
+      coordinationDir: h.coordinationDir,
+      token,
+      claimant: { sessionId: supervisorB.sessionId, sessionFile: supervisorB.sessionFile },
+    });
+
+    const reserved = await establish(supervisorB, "impl-2");
+    assert.equal(details(reserved).status, "reserved", text(reserved));
+    assert.equal(registry("impl-2").supervisorChain, chain, "the claimed supervisor reuses its chain");
+    const after = readSuccessionRecord(h.coordinationDir, chain);
+    assert.equal(after?.current.term, claimed.current.term, "reuse never advances the term");
+    assert.equal(after?.current.sessionId, supervisorB.sessionId);
+    assert.equal(findChainForSession(h.coordinationDir, supervisorB.sessionId), chain);
   });
 
   test("after a claim the new supervisor is accepted and the old one refused across tools (stories 38, 40, 44)", async () => {

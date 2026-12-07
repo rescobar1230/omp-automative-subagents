@@ -19,6 +19,13 @@ export interface LockTarget {
   /** Directory whose identity the lock payload and error messages name. */
   dir: string;
   lockPath: string;
+  /**
+   * Subject named in busy/stale messages. Absent means the registry wording,
+   * which names `dir`; callers whose lock protects something else name it here.
+   */
+  label?: string;
+  /** Hint shown for a stale lock. Absent means the registry's recovery hint. */
+  staleHint?: string;
 }
 
 export interface LockPayload {
@@ -109,10 +116,11 @@ export function acquireLock(
     if (stale) {
       throw new CoordinationError(
         "stale-lock",
-        `Coordination lock for ${target.dir} appears stale or unreadable ` +
+        `${target.label ?? `Coordination lock for ${target.dir}`} appears stale or unreadable ` +
           `(age ${age}ms, pid ${held?.pid ?? "unknown"}). Refusing to guess ownership.`,
         {
           hint:
+            target.staleHint ??
             "Confirm no other managed runtime is active, then remove the lock file manually or via subagent_handover recover mode=clear-stale-lock with explicit confirm.",
         },
       );
@@ -120,7 +128,9 @@ export function acquireLock(
     if (attempt === retryAttempts) {
       throw new CoordinationError(
         "busy",
-        `Coordination registry is busy (held by pid ${held?.pid ?? "unknown"} for ${age}ms).`,
+        target.label
+          ? `${target.label} is busy (held by pid ${held?.pid ?? "unknown"} for ${age}ms).`
+          : `Coordination registry is busy (held by pid ${held?.pid ?? "unknown"} for ${age}ms).`,
         { hint: "Retry shortly; concurrent mutations are serialized, never merged." },
       );
     }
