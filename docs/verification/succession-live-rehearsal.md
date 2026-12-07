@@ -1,6 +1,6 @@
 # Succession live rehearsal (issue #69)
 
-Date: 2026-12-07. omp 19.4.0, Linux (WSL2), tmux 3.6. The supervisor ran interactively in a dedicated tmux session, `succession-rehearsal`, created for this rehearsal; the user's existing `pi-agents` session was never touched. The supervisor and the successor ran on `deepseek/deepseek-v4-pro`, the fallback omp chose after warning that the configured default `claude-code/claude-opus-5-5:high` was not found. The managed owner was a real `mp-orchestrator`.
+Date: 2026-12-07. omp 19.4.0, Linux (WSL2), tmux 3.6. The supervisor ran interactively in a dedicated tmux session, `succession-rehearsal`, created for these rehearsals; the user's existing `pi-agents` session was never touched. The supervisors and successors ran on `deepseek/deepseek-v4-pro`, the fallback omp chose after warning that the configured default `claude-code/claude-opus-5-5:high` was not found. The managed owners were real `mp-orchestrator` agents.
 
 The extension was loaded only from this ticket's worktree:
 
@@ -8,63 +8,91 @@ The extension was loaded only from this ticket's worktree:
 omp --no-extensions -e /home/rigo/projects/.worktrees/succession/s2-t05/src/omp/extension.ts
 ```
 
-The tmux pane exported `OMP_SUCCESSION_THRESHOLD_TOKENS=1000` before starting omp. The default coordination directory was used (`~/.omp/agent/coordination/`), so succession records lived under `successions/<chain>/` and the implementation under `implementations/rehearsal-s2t05-mp/`. The project was disposable (`mktemp -d -p .../scratch rehearsal-XXXX`, `git init`), and every agent session started from it. The succession scribe was copied once from `agents/succession-scribe.md` to `~/.omp/agent/agents/succession-scribe.md` before the run.
+Every supervisor pane exported `OMP_SUCCESSION_THRESHOLD_TOKENS=1000` before starting omp. The default coordination directory was used (`~/.omp/agent/coordination/`), so succession records lived under `successions/<chain>/`. The project was disposable (`rehearsal-70Oy` under the ticket scratch directory), and the succession scribe was copied once to `~/.omp/agent/agents/succession-scribe.md` before the runs.
 
-Raw pane captures, session transcripts, the succession briefs and record snapshots are kept outside the repository under `~/.omp/agent/coordination/blueprint-succession/s2/t05/evidence/`. Every token, launch secret and digest is redacted below.
+Raw pane captures, session transcripts, record snapshots, briefs and owner states are kept outside the repository under `~/.omp/agent/coordination/blueprint-succession/s2/t05/evidence/`. Every token, launch secret and digest is redacted below.
+
+Two runs are recorded. Run A was the first full rehearsal; it exposed an isolation defect and lost the owed-commit race. Run B is the focused owed-path rerun that fixed both and is the primary evidence.
 
 ## Result
 
-A full live succession ran end to end in real tmux, and `omp --resume` restored the fresh supervisor with its authority kept. A second succession, run to observe the owed-commit path after a post-claim kill, exposed a real isolation defect in the launched pane: the pane also discovered the extension configured in `~/.omp/agent/config.yml`, and when that older copy handled the claim it rewrote the record without the succession-work fields.
+Run B ran a full live succession in real tmux, killed the successor immediately after its claim and before any commit, resumed it with `omp --resume` with authority kept, observed the "succession commit owed" line, committed the owed handover, and saw the fresh owner adopt.
 
 | Step | Observed | Evidence |
 | --- | --- | --- |
-| `/succession` refuses before any implementation exists | "Succession was not armed: this session supervises no implementation. Establish or adopt one first." | pane capture |
-| `establish` reserves generation 1 and returns the task call | "Implementation rehearsal-s2t05-mp: generation 1 reserved. Issue exactly this task call next" | pane capture |
-| Owner spawns and reconciles | owner `ProfitableKite` (`mp-orchestrator`); "Mandate baseline revision 1 reconciled for generation 1" | owner state, pane capture |
-| Threshold arms | record `state: armed`, `reason: threshold` | `record.json` |
-| Quiet point starts preparing | record `state: preparing`, step `prepare`; "Handover h-mxder9a5-9333815f prepared for implementation ... generation 1 → 2" | record, pane capture |
-| Owner acknowledges the checkpoint | `subagent_ready` recorded; checkpoint summary "Rehearsal managed owner; nothing dispatched or mutated. Mandate reconciled; no candidate evidence." | owner state |
-| Scribe writes the brief | `HappyPike` (`succession-scribe`) wrote `brief.md` with all five required sections; record moved to `launching` | brief, record |
-| tmux split-window launches the successor | new pane `%11`; command line carried `omp --model ... -e <worktree extension> "<first prompt>"` | `tmux list-panes` |
-| Fresh session claims | first positional call failed with the model's own quoting drift; `subagent_claim_succession --token ...` returned "you are supervisor at term 2" | pane capture |
-| Old pane killed after the claim | record step `kill-pane`; `%10` gone from `tmux list-panes` | record, `tmux list-panes` |
-| `omp --resume` keeps authority | resumed session id unchanged in `record.json` `current.sessionId`; `subagent_handover status` accepted and returned the implementation status | record, pane capture |
-| Fresh owner adopts after the owed commit | "Handover h-mxder9a5-9333815f committed: generation 2 is pending adoption"; owner `ContemporaryRook`, generation 2, `adopted` | pane capture, owner state |
+| `/succession` refuses before any implementation exists | "Succession was not armed: this session supervises no implementation. Establish or adopt one first." | `owed-rerun/01-succession-before-establish.txt` |
+| `establish` reserves generation 1 and returns the task call | "Implementation rehearsal-s2t05-owed-1: generation 1 reserved..." | `owed-rerun/term1-supervisor-session.jsonl` |
+| Owner reconciles | owner `AsleepSnipe` (`mp-orchestrator`); "baseline revision 1 ... reconciled for generation 1" | `owed-rerun/implementation-established.json` |
+| Threshold arms | record `state: armed`, `reason: threshold` | `owed-rerun/record-armed.json` |
+| Preparing, ready, briefing, launching | record snapshots show the step markers `prepare`, `checkpoint`, `scribe`; `subagent_ready` acknowledged; scribe `SeniorMarten` wrote `brief.md` | `owed-rerun/record-preparing.json`, `owed-rerun/record-briefing.json`, `owed-rerun/record-launching.json`, `owed-rerun/brief.md` |
+| tmux split-window launches the successor | panes `%15` (old) and `%17` (successor); record `pane: %15`, owed list present | `owed-rerun/panes-at-launching.txt`, `owed-rerun/record-launching.json` |
+| Fresh session claims | claim result: "you are supervisor at term 2 ... Commit owed: handover h-mxdffbqe-cea0627d for "rehearsal-s2t05-owed-1"." | `owed-rerun/claimed-successor-session.jsonl` |
+| Successor killed before any commit | record `state: claimed`, term 2, owed entry present; zero `committed: generation` results in its session; handover still `prepared` | `owed-rerun/record-claimed.json`, `owed-rerun/implementation-established.json` |
+| `omp --resume` keeps authority | resumed session id unchanged in the record's `current`; no commit before the manual `status` call; `status` accepted and printed the owed line | `owed-rerun/resume-status-capture.txt`, `owed-rerun/record-after-resume-status.json` |
+| Owed commit finishes the transfer | "Handover h-mxdffbqe-cea0627d committed: generation 2 is pending adoption"; record `state: closed`, `owed: []` | `owed-rerun/record-closed.json`, `owed-rerun/resumed-session-final.jsonl` |
+| Fresh owner adopts | owner `YearningCaribou`, generation 2, `adopted` | `owed-rerun/implementation-adopted.json` |
 
-## Steps
+### Run B: the owed-path rerun
 
-1. Started the supervisor in the dedicated pane with the worktree extension and the low threshold. Confirmed the worktree copy was active: `/succession` existed, ran, and refused on "no implementation" instead of "unknown command". No duplicate-registration warning appeared.
-2. Ran the managed-owner sequence from the supervisor: `subagent_handover action=establish` for `rehearsal-s2t05-mp` with `mp-orchestrator`, issued the returned `task` call, recorded a mandate revision 1, and sent the returned reconcile instruction to the owner. The owner reconciled and parked.
-3. Let the threshold arm the chain at the next supervisor turn end. Record: `state: armed`, `reason: threshold`.
-4. At the quiet point the driver sent one `prepare` follow-up. The supervisor ran it once; the owner showed a prepared handover.
-5. The driver sent one checkpoint `write`; the owner answered with `subagent_ready` and the record moved to `briefing`.
-6. The driver wrote the snapshots and sent the single scribe `task` call. The scribe wrote the brief; the driver checked its five sections and moved to `launching`.
-7. The driver checked `$TMUX` and `$TMUX_PANE`, issued the single-use token, and ran `tmux split-window` in the old cwd. The new pane started a fresh `omp` with the claim instruction as its first prompt.
-8. The successor claimed the token and became term 2. The old supervisor's poll then wrote the `kill-pane` step and ran `tmux kill-pane` on `%10`.
-9. To test recovery, the new pane was killed right after the claim, while its claimed succession still owed one handover. A new pane ran:
+1. Started the supervisor in a new dedicated pane with the worktree extension and the low threshold. `/succession` existed and refused on "no implementation", so the worktree copy was active. No duplicate-registration warning appeared.
+2. Established `rehearsal-s2t05-owed-1` with `mp-orchestrator`, issued the returned task call, recorded a mandate revision 1, and sent the returned reconcile instruction to the owner. The owner `AsleepSnipe` reconciled and parked.
+3. At the next turn end the threshold armed the chain. The driver moved through the quiet point, `prepare`, the checkpoint `write` and the owner's `subagent_ready`, then `briefing`; the scribe `SeniorMarten` wrote a five-section `brief.md` and the record entered `launching`.
+4. The driver issued the token and ran `tmux split-window`, creating successor pane `%17`. The record snapshot at launch named the old pane and listed the owed handover.
+5. The operator polled the record every 0.1 s. On `state: claimed` (about 3.5 s after the launch was observed), it sent Escape to `%17` and killed the pane immediately. The claimed session contains no `committed: generation` result, and the implementation handover was still `prepared`; the owed entry was intact.
+6. The spare pane resumed the claimed session:
 
 ```sh
-omp --resume /home/rigo/.omp/agent/sessions/<project>/<timestamp>_<session-id>.jsonl \
-  --no-extensions -e /home/rigo/projects/.worktrees/succession/s2-t05/src/omp/extension.ts
+env PI_CONFIG_FILES=<overlay> OMP_SUCCESSION_THRESHOLD_TOKENS= \
+  omp --resume <claimed-session-file> --no-extensions \
+  -e /home/rigo/projects/.worktrees/succession/s2-t05/src/omp/extension.ts
 ```
 
-   Resume kept the same session id, so the record's current term still named it. omp first printed "Previous OMP process exited before completing the turn." and replayed the interrupted turn, which ran the owed `commit` before the manual `status` call. `subagent_handover status` was then accepted and returned the implementation. The owed line ("succession commit owed (handover ...)") was therefore settled by the replay and did not appear in that later status output. The claim result and the record at claim time did carry the owed entry.
-10. The commit returned the fresh-owner `task` call. Issuing it spawned `ContemporaryRook`, which called `subagent_adopt` and became generation 2 with the handover `adopted`.
-11. A second succession then armed automatically (the low threshold was still exported). It ran prepare, ready, scribe and launch again and claimed term 3. The second successor pane was killed immediately after the claim to probe the owed/resume path, which exposed the drift below.
+   The empty `OMP_SUCCESSION_THRESHOLD_TOKENS` turned automatic succession off for the resumed process. It printed "Previous OMP process exited before completing the turn." and stayed idle; it did not replay or commit.
+7. A `subagent_handover status` call from the resumed session was accepted. Its output included:
+
+```text
+Implementation rehearsal-s2t05-owed-1: handover prepared (h-mxdffbqe-cea0627d)
+Execution: running
+Owner: generation 1, retiring, ...
+...
+succession commit owed (handover h-mxdffbqe-cea0627d)
+```
+
+8. The resumed supervisor ran `subagent_handover action=commit`. It returned the fresh-owner task call; issuing it spawned `YearningCaribou`, which adopted generation 2.
+
+### Isolation for the launched pane
+
+`splitWindowArgs` forwards `OMP_*` variables and `-e` paths, but not `--no-extensions`, so the successor pane also discovers `~/.omp/agent/config.yml` (the primary checkout, an older slice). Before run B, the operator used the documented `PI_CONFIG_FILES` environment variable: an overlay file containing `extensions: []`, set in the tmux session environment so the split pane inherits it. No `config.yml` was edited. Under that overlay the launched claim returned the worktree copy's wording (including "Commit owed") and the record kept the succession-work fields, which shows the older copy was not the handler. Run A, without the overlay, failed that isolation check.
+
+## Run A: first full rehearsal and its limits
+
+A full succession ran end to end: the first supervisor (worktree extension only) established `rehearsal-s2t05-mp`, armed at the low threshold, prepared `ProfitableKite`'s handover (1 → 2), took `subagent_ready`, had the scribe write the brief, split the pane, claimed term 2, and killed the old pane `%10`.
+
+The successor was killed after the claim to test resume, but the commit had already finished 0.6 s before the SIGHUP. The transcript shows the commit result at 15:13:36.262 Z, session exit at 15:13:36.907 Z, resume activation at 15:13:43.439 Z, and the `status` call at 15:13:51.659 Z, with no post-resume commit. Resume therefore kept authority (same session id, `status` accepted), but nothing was owed at that point, so run A did not exercise the owed path. The false "resume replayed the commit" account in the first version of this file is corrected here.
+
+Run A also ran a second succession. Without the overlay, the successor pane's duplicate extension registration resolved to the older configured copy; its claim returned wording without "Commit owed" and rewrote the record to only `{state, fromTerm, tokenDigest, updatedAt}`. `owed`, `handovers`, `pane` and the step markers were dropped, so the old pane `%12` was not killed, and the term-3 `status` (accepted) showed no owed line. `evidence/record-after-second-claim.json` preserves that stripped record.
 
 ## Drift
 
-| Step | Drift | Disposition |
+| Run, step | Drift | Disposition |
 | --- | --- | --- |
-| 8, 11 | The successor pane did not receive `--no-extensions`. `splitWindowArgs` forwards `OMP_*` variables and `-e` paths only, so the new pane may also discover the extension configured in `~/.omp/agent/config.yml` (the primary checkout, an older slice). | Confirmed. Isolation is not guaranteed: the first successor's claim used the worktree copy (the record kept `owed`, and the result had its wording), while the second claim returned the older copy's wording and rewrote the record. |
-| 11 | The older copy's claim stripped the record to `{state, fromTerm, tokenDigest, updatedAt}`. `owed`, `handovers`, `pane` and the step markers disappeared. | Consequence of the row above. With `pane` gone, the term-2 supervisor could not kill its own pane; `%12` stayed alive until the rehearsal cleaned it up. The status call from the resumed term-3 supervisor was accepted but showed no "succession commit owed" line. |
-| 8 | The successor's first claim call passed the token positionally, and the model's quoting produced "The succession token's chain prefix is invalid." The retry with `--token` succeeded. | Model invocation drift, not an adapter defect. The tool refused without changing the record. |
-| 9 | `omp --resume` replayed the interrupted turn and ran the owed `commit` before the operator's `status` call. | Expected omp resume behaviour. It made the "owed commits shown" read race the replay; the owed entry was observed in the claim result and the record before resume instead. |
-| Setup | The configured default model was not found; omp fell back to `deepseek/deepseek-v4-pro`. | Environment drift. Both supervisors and the owner ran on the fallback. |
+| A, 5 (successor claim) | The successor pane did not receive `--no-extensions` and discovered the extension in `config.yml`; duplicate registration resolved to the older copy on the second succession. | Fixed for run B with the `PI_CONFIG_FILES` overlay (`extensions: []`) inherited by the split pane. Without that isolation the successor can write an older-schema record. |
+| A, 5 | The second claim stripped `owed`, `handovers`, `pane` and step markers. | Consequence of the row above. The old pane stayed alive and term-3 `status` showed no owed line. Record kept in `evidence/record-after-second-claim.json`. |
+| A, 9 | The successor was killed after its commit completed (0.6 s), so the resumed status could not show owed. | Account corrected. Run B killed before any commit and captured the owed line. |
+| B, 5 | The successor's first claim call passed the token inside a JSON string, producing "The succession token's chain prefix is invalid."; the retry with the bare token succeeded. | Model invocation drift. The tool refused without changing the record. |
+| Setup | The configured default model was not found; omp fell back to `deepseek/deepseek-v4-pro`. | Environment drift. Both supervisors and the owners ran on the fallback. |
+
+## Evidence index
+
+Under `~/.omp/agent/coordination/blueprint-succession/s2/t05/evidence/`:
+
+- Run B: `owed-rerun/` holds the setup capture, per-state record snapshots, launch/final pane lists, the claimed successor and resumed session transcripts, the resume status capture, the brief and owner states.
+- Run A: `term2-session.jsonl` and `term3-session.jsonl` hold the first successor and term-3 transcripts; `new-pane-claim-scrollback.txt` and `second-successor-claim-scrollback.txt` hold pane scrollbacks; `record-after-second-claim.json` holds the stripped record.
+- Run A's per-state record snapshots were not kept. Its account cites the saved transcripts (`term2-session.jsonl`, `term3-session.jsonl`) and the pane scrollbacks; statements in Run A's prose that those artifacts do not show were observed live, not captured.
 
 ## Not covered
 
-- The automatic trigger at the default 127,000 tokens; this run used 1,000 to force it.
-- A succession refused for missing tmux, missing scribe or claim timeout; the refusal paths are unit-tested, not re-run live here.
+- The automatic trigger at the default 127,000 tokens; these runs used 1,000 to force it.
+- Succession refused for missing tmux, missing scribe or claim timeout; those refusal paths are unit-tested, not re-run live here.
 - Automatic retry or automatic resume: the Spec excludes both; the post-claim crash was recovered manually with `--resume`.
 - Carrying live workers across a succession: excluded by the Spec.
