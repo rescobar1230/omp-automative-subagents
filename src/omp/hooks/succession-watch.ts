@@ -117,6 +117,17 @@ export function tryArmSuccession(
     if (chain) {
       const record = readSuccessionRecord(coordinationDir, chain);
       const attempt = record?.succession;
+      // A claimed attempt that still owes commits is not replaceable: only the
+      // supervisor that claimed it may commit or cancel them first.
+      if (attempt?.state === "claimed" && attempt.owed.length > 0) {
+        if (reason === "threshold") return { status: "in-progress", chain };
+        return {
+          status: "failed",
+          message:
+            `Chain "${chain}" cannot be armed: its claimed succession still owes commits for handover(s) ` +
+            `${attempt.owed.map((entry) => entry.handoverId).join(", ")}; commit or cancel them first.`,
+        };
+      }
       // A failed attempt is not retried by the threshold (the Spec excludes
       // automatic retry); `/succession` may replace it. Both may replace an
       // already claimed or closed attempt.

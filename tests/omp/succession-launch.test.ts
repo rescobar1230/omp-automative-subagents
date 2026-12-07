@@ -513,6 +513,29 @@ describe("after the claim (stories 38, 39, 40, 41)", () => {
     assert.equal(kills.length, 1, "the superseded session kills its pane even when the record is closed");
     assert.deepEqual(kills[0]!.args, ["kill-pane", "-t", PANE]);
   });
+
+  test("abandoning the owed handover closes the record", async () => {
+    setTmuxEnv();
+    const { h, main, chain } = await readyToLaunch();
+    launch(main, { thinking: "high" });
+    await flush();
+    const claimant = await h.addSession({ id: "main-b", kind: "main" });
+    const claimed = await claimant.callTool("subagent_claim_succession", { token: launchedToken(main) });
+    assert.ok(!claimed.isError, text(claimed));
+    const owedId = recordOf(h, chain).succession!.owed[0]!.handoverId;
+
+    const abandoned = await claimant.callTool("subagent_handover", {
+      action: "recover",
+      mode: "abandon",
+      confirm: true,
+      implementation: IMPL,
+      handover_id: owedId,
+    });
+    assert.equal(details(abandoned).status, "abandoned", text(abandoned));
+    const after = recordOf(h, chain).succession;
+    assert.deepEqual(after?.owed, [], "the abandoned handover is no longer owed");
+    assert.equal(after?.state, "closed", "the record closes when the abandoned handover owed the last commit");
+  });
 });
 
 describe("crash after the claim (story 42)", () => {
