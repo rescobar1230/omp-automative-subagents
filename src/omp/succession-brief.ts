@@ -55,10 +55,10 @@ function headingsOf(markdown: string): string[] {
 }
 
 /**
- * Check the brief's five required sections. Each heading must appear in the
- * prescribed order; extra headings are ignored. The refusal names every
- * required section that the forward scan never reached, with stable labels
- * from `BRIEF_SECTIONS`.
+ * Check the brief's five required sections. Missing headings are reported in
+ * `BRIEF_SECTIONS` order; extra headings are ignored. When every heading is
+ * present but out of order, the refusal names the one section the forward scan
+ * could not place.
  */
 export function checkBrief(markdown: string): { ok: true } | { ok: false; missing: string[] } {
   const headings = headingsOf(markdown);

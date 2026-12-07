@@ -71,10 +71,10 @@ export interface SuccessionAttempt {
    * The succession scribe this attempt claimed: when its task call was
    * observed (the brief deadline runs from it), the child session file and its
    * omp agent id, both bound once by the first matching session start. Null
-   * until the spawn guard claims the scribe; optional on disk so records and
-   * fixtures written before this field read as null.
+   * until the spawn guard claims the scribe; a record written before this field
+   * reads as null.
    */
-  scribe?: SuccessionScribe | null;
+  scribe: SuccessionScribe | null;
 }
 
 /** The bound succession scribe of one attempt. */

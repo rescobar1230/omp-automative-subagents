@@ -250,10 +250,11 @@ function successionFreeze(
 }
 
 /**
- * The bound succession scribe (Spec #44 story 18) may read and may `write` the
- * brief path only. Every other mutating tool — `edit`, `bash`, `task`,
- * extension tools, `xd://` writes — is refused, naming the brief path. Gate on
- * the agent name first so no other session scans the succession records.
+ * A `succession-scribe` session may read. A bound scribe may `write` its brief
+ * path and nothing else; an unbound one is refused every mutating tool. Every
+ * other mutating tool — `edit`, `bash`, `task`, extension tools, `xd://`
+ * writes — is refused, naming the brief path when one is bound. Gate on the
+ * agent name first so no other session scans the succession records.
  */
 function fenceScribe(
   ctx: ExtensionContext,
@@ -269,8 +270,15 @@ function fenceScribe(
   } catch (error) {
     return block(`Succession record unreadable; refusing scribe tools. ${errorMessage(error)}`);
   }
-  if (!bound) return undefined;
-  if (Object.hasOwn(OMP_READ_ONLY_TOOLS, call.toolName)) return undefined;
+  const readOnly = Object.hasOwn(OMP_READ_ONLY_TOOLS, call.toolName);
+  if (!bound) {
+    if (readOnly) return undefined;
+    return block(
+      "This succession-scribe session is not bound to a briefing attempt: read-only tools are available, " +
+        "but every mutating tool is refused. Only the bound scribe may write the succession brief.",
+    );
+  }
+  if (readOnly) return undefined;
   const allowed = briefPath(
     runtime.coordinationDir,
     bound.chain,

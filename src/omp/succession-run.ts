@@ -23,7 +23,7 @@
  *
  * The extension never calls `prepare` itself and never stops an owner.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 
 import { performCancel, type ResumeInstruction } from "./actions/cancel.ts";
 import { openUnspawnedReservationIds } from "./actions/establish.ts";
@@ -60,6 +60,11 @@ export const SUCCESSION_READY_TIMEOUT_MS = 600_000;
 
 /** The scribe writes a valid brief within this time of its observed task call. */
 export const SUCCESSION_SCRIBE_TIMEOUT_MS = 600_000;
+
+/** The brief deadline: exactly 600 s after the observed task call fails. */
+export function scribeTimedOut(now: number, taskIssuedAt: number): boolean {
+  return now - taskIssuedAt >= SUCCESSION_SCRIBE_TIMEOUT_MS;
+}
 
 /** Custom message type of every succession step follow-up. */
 const SUCCESSION_STEP_CUSTOM_TYPE = "omp-succession";
@@ -127,10 +132,11 @@ function scribeTaskCall(
 }
 
 /**
- * Write the snapshots once and send the scribe task call once per attempt.
- * The durable `scribe` step marker precedes the send; the snapshots are
+ * Write the snapshots once, remove any brief a failed attempt left in this
+ * term directory, then send the scribe task call once per attempt. The durable
+ * `scribe` step marker precedes the send; the snapshots and the removal are
  * idempotent, so a failed write retries on the next tick instead of losing
- * the scribe's inputs.
+ * the scribe's inputs or accepting the old brief.
  */
 function enterBriefing(runtime: Runtime, chain: string, states: ImplementationState[]): void {
   const record = readSuccessionRecord(runtime.coordinationDir, chain);
@@ -144,8 +150,9 @@ function enterBriefing(runtime: Runtime, chain: string, states: ImplementationSt
       states,
       statusText: implementationStatusText,
     });
+    rmSync(briefPath(runtime.coordinationDir, chain, attempt.fromTerm), { force: true });
   } catch (error) {
-    console.error(`[omp-automative-subagents] succession snapshots not written: ${errorMessage(error)}`);
+    console.error(`[omp-automative-subagents] succession briefing inputs not prepared: ${errorMessage(error)}`);
     return;
   }
   if (!markStep(runtime.coordinationDir, chain, "scribe", "briefing")) return;
@@ -216,7 +223,7 @@ function advanceBriefing(
     );
     return;
   }
-  if (runtime.now() - issuedAt > SUCCESSION_SCRIBE_TIMEOUT_MS) {
+  if (scribeTimedOut(runtime.now(), issuedAt)) {
     failSuccessionAttempt(
       ctx,
       runtime,

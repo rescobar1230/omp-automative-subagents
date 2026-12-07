@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import { afterEach, describe, test } from "node:test";
 
 import {
@@ -37,6 +37,7 @@ import {
   writeImplementationSnapshots,
 } from "../../src/omp/succession-brief.ts";
 import { successionScribePath } from "../../src/omp/hooks/succession-watch.ts";
+import { scribeTimedOut } from "../../src/omp/succession-run.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
 const SCRIBE_AGENT = "succession-scribe";
@@ -172,16 +173,12 @@ function backdateScribe(h: Harness, chain: string, elapsedMs: number): void {
   });
 }
 
-/**
- * Drive one running owner from armed to `briefing`, then run the briefing
- * tick that writes snapshots and sends the scribe task call.
- */
-async function reachBriefing(
+/** Drive one running owner from an armed attempt to the `briefing` state. */
+async function driveToBriefing(
   h: Harness,
   main: FakeSession,
   owners: Map<string, FakeSession>,
 ): Promise<{ chain: string; checkpoint: string }> {
-  await main.runCommand("succession");
   await main.fire("agent_end", {});
   main.tick();
   assert.equal(recordOf(h, main).succession?.state, "preparing");
@@ -205,10 +202,24 @@ async function reachBriefing(
   main.tick();
   assert.equal(recordOf(h, main).succession?.state, "briefing");
 
-  main.tick();
   const checkpoint = registry(h, ORCH.implementation).handover?.checkpointPath;
   assert.ok(checkpoint, "the acknowledged checkpoint path is recorded");
   return { chain: chainOf(h, main), checkpoint };
+}
+
+/**
+ * Arm and drive one running owner to `briefing`, then run the briefing tick
+ * that writes snapshots, removes any stale brief and sends the scribe task.
+ */
+async function reachBriefing(
+  h: Harness,
+  main: FakeSession,
+  owners: Map<string, FakeSession>,
+): Promise<{ chain: string; checkpoint: string }> {
+  await main.runCommand("succession");
+  const result = await driveToBriefing(h, main, owners);
+  main.tick();
+  return result;
 }
 
 async function spawnScribe(h: Harness, main: FakeSession, id = "Scribe"): Promise<FakeSession> {
@@ -240,13 +251,13 @@ describe("brief section check (story 24)", () => {
   });
 
   test("writeImplementationSnapshots overwrites and removes only stale snapshots in the term directory (story 20)", async () => {
-    const { h, main, owners } = await setup([ORCH, STOPPED]);
+    const { h, main } = await setup([ORCH, STOPPED]);
     await main.runCommand("succession");
     const orch = registry(h, ORCH.implementation);
     const stopped = registry(h, STOPPED.implementation);
     const termDir = successionTermDir(h.coordinationDir, chainOf(h, main), 1);
     mkdirSync(termDir, { recursive: true });
-    const unrelated = join(termDir, "brief.md");
+    const unrelated = join(termDir, "notes.md");
     writeFileSync(unrelated, "keep me");
 
     const written = writeImplementationSnapshots({
@@ -270,7 +281,6 @@ describe("brief section check (story 24)", () => {
     assert.equal(existsSync(join(implDir, "impl-2.md")), false, "the stale snapshot is removed");
     assert.match(readFileSync(join(implDir, "impl-1.md"), "utf8"), /fresh status/);
     assert.equal(readFileSync(unrelated, "utf8"), "keep me", "nothing outside the implementations directory is deleted");
-    assert.ok(owners.has(ORCH.implementation));
   });
 });
 
@@ -359,7 +369,7 @@ describe("scribe spawn guard and binding (stories 16, 17)", () => {
 
   test("the first scribe session of the supervisor's artifacts directory binds once", async () => {
     const { h, main, owners } = await setup();
-    const { chain } = await reachBriefing(h, main, owners);
+    await reachBriefing(h, main, owners);
     const scribe = await spawnScribe(h, main);
     const bound = recordOf(h, main).succession?.scribe;
     assert.equal(bound?.sessionFile, scribe.sessionFile);
@@ -369,7 +379,6 @@ describe("scribe spawn guard and binding (stories 16, 17)", () => {
     assert.notEqual(second.sessionFile, scribe.sessionFile);
     assert.equal(recordOf(h, main).succession?.scribe?.sessionFile, scribe.sessionFile, "the first binding wins");
     assert.equal(recordOf(h, main).succession?.scribe?.agentId, scribe.agentId);
-    assert.ok(chain);
   });
 });
 
@@ -425,6 +434,30 @@ describe("the bound scribe's write fence (story 18)", () => {
     const bystander = await h.addSession({ id: "Bystander", kind: "sub", parent: main });
     assert.equal(await toolCall(bystander, "write", { path: repoFile, content: "x" }), undefined, "other sessions are untouched");
   });
+
+  test("an unbound succession-scribe session is refused every mutation", async () => {
+    const { h, main, owners } = await setup();
+    await reachBriefing(h, main, owners);
+    const unbound = await h.addSession({
+      id: `${MAIN}.Unbound`,
+      kind: "sub",
+      parent: main,
+      agentName: SCRIBE_AGENT,
+    });
+    assert.equal(recordOf(h, main).succession?.scribe, null, "no spawn claimed the scribe");
+
+    assert.equal(await toolCall(unbound, "read", { path: h.root }), undefined, "reads stay available");
+    const blocked = await toolCall(unbound, "write", { path: join(h.root, "repo-file.md"), content: "x" });
+    assert.equal(blocked?.block, true, "an unbound scribe write is refused");
+    assert.match(blocked!.reason, /not bound/);
+
+    const bystander = await h.addSession({ id: "OtherBystander", kind: "sub", parent: main });
+    assert.equal(
+      await toolCall(bystander, "write", { path: join(h.root, "other.md"), content: "x" }),
+      undefined,
+      "other sessions are untouched",
+    );
+  });
 });
 
 describe("the brief check drives the attempt (stories 19–24)", () => {
@@ -437,6 +470,34 @@ describe("the brief check drives the attempt (stories 19–24)", () => {
     main.tick();
     assert.equal(recordOf(h, main).succession?.state, "launching");
     assert.ok(recordOf(h, main).succession?.scribe?.sessionFile, "the scribe binding stays on the attempt");
+  });
+
+  test("re-arming after a failed brief deletes the stale brief before the next scribe task", async () => {
+    const { h, main, owners } = await setup();
+    const { chain } = await reachBriefing(h, main, owners);
+    await spawnScribe(h, main);
+    const brief = briefPath(h.coordinationDir, chain, 1);
+    const withoutNextStep = BRIEF_SECTIONS.filter((section) => section !== "Next step");
+    writeFileSync(brief, briefMarkdown(withoutNextStep));
+
+    main.tick();
+    assert.equal(recordOf(h, main).succession?.state, "failed");
+    assert.ok(existsSync(brief), "the failed attempt leaves its brief on disk");
+
+    await main.runCommand("succession");
+    assert.equal(recordOf(h, main).succession?.state, "armed");
+    await driveToBriefing(h, main, owners);
+    assert.equal(recordOf(h, main).succession?.state, "briefing");
+    assert.ok(existsSync(brief), "the transition tick does not touch the brief yet");
+
+    main.tick();
+    assert.equal(existsSync(brief), false, "the stale brief is removed before the scribe task");
+    assert.equal(
+      recordOf(h, main).succession?.state,
+      "briefing",
+      "the stale brief neither launches nor fails the new attempt",
+    );
+    assert.equal(scribeTaskCalls(main).length, 2, "each attempt sends its own scribe task");
   });
 
   test("a brief missing a section fails the attempt naming it and restores the old supervisor", async () => {
@@ -460,6 +521,11 @@ describe("the brief check drives the attempt (stories 19–24)", () => {
 });
 
 describe("scribe timeout and lifecycle (story 34)", () => {
+  test("the brief deadline trips at exactly 600 000 ms", () => {
+    assert.equal(scribeTimedOut(600_000, 0), true);
+    assert.equal(scribeTimedOut(599_999, 0), false);
+  });
+
   test("600 s without a brief fails the attempt, cancels prepared handovers and keeps the old supervisor", async () => {
     const { h, main, owners } = await setup();
     const { chain } = await reachBriefing(h, main, owners);
@@ -471,7 +537,7 @@ describe("scribe timeout and lifecycle (story 34)", () => {
     assert.equal(recordOf(h, main).succession?.state, "briefing", "just under 600 s still waits");
     assert.equal(registry(h, ORCH.implementation).handover?.phase, "prepared");
 
-    backdateScribe(h, chain, 600_001);
+    backdateScribe(h, chain, 600_000);
     main.tick();
     const failed = recordOf(h, main).succession;
     assert.equal(failed?.state, "failed");
@@ -497,7 +563,7 @@ describe("scribe timeout and lifecycle (story 34)", () => {
 
   test("a failed scribe before the brief takes the failure path", async () => {
     const { h, main, owners } = await setup();
-    const { chain } = await reachBriefing(h, main, owners);
+    await reachBriefing(h, main, owners);
     const scribe = await spawnScribe(h, main);
 
     h.emitLifecycle(scribe, "failed");
@@ -507,7 +573,6 @@ describe("scribe timeout and lifecycle (story 34)", () => {
     assert.match(failed?.failure ?? "", /scribe/);
     assert.equal(registry(h, ORCH.implementation).handover?.phase, "cancelled");
     assert.equal(registry(h, ORCH.implementation).owner?.status, "active");
-    assert.ok(chain);
   });
 
   test("a completed scribe without a valid brief takes the failure path", async () => {
@@ -522,6 +587,9 @@ describe("scribe timeout and lifecycle (story 34)", () => {
     assert.equal(failed?.state, "failed");
     assert.match(failed?.failure ?? "", /completed/);
     assert.equal(registry(h, ORCH.implementation).handover?.phase, "cancelled");
-    assert.equal(dirname(briefPath(h.coordinationDir, chain, 1)), successionTermDir(h.coordinationDir, chain, 1));
+    assert.ok(
+      briefPath(h.coordinationDir, chain, 1).startsWith(successionTermDir(h.coordinationDir, chain, 1)),
+      "the brief lives in the chain's term directory",
+    );
   });
 });
