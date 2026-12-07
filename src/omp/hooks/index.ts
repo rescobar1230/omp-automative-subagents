@@ -16,6 +16,7 @@ import { recordWorkerLifecycle } from "./lifecycle.ts";
 import { managedTriggerTurnEnd } from "./managed-trigger.ts";
 import { recordRelayResult, recordStopDelivery, recordStopSending } from "./relay-result.ts";
 import { startSupervisorPoll } from "./supervisor-poll.ts";
+import { successionWatchTurnEnd } from "./succession-watch.ts";
 
 export type HookHandler<K extends ExtensionEventName> = (
   event: ExtensionEvents[K],
@@ -32,7 +33,7 @@ export type HookTable = { [K in ExtensionEventName]: HookHandler<K>[] };
 export const hooks: HookTable = {
   session_start: [completeEstablishment, contextSessionStart, startSupervisorPoll],
   session_shutdown: [contextSessionShutdown],
-  turn_end: [contextTurnEnd, managedTriggerTurnEnd],
+  turn_end: [contextTurnEnd, managedTriggerTurnEnd, successionWatchTurnEnd],
   agent_end: [contextAgentEnd],
   // fence first: a blocked call never records a stop delivery attempt.
   tool_call: [fence, recordStopSending],

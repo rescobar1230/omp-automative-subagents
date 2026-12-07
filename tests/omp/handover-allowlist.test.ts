@@ -198,12 +198,19 @@ async function productionTurn(
     cwd: root,
     agent: { kind: "sub", id: "Orch", name: agentName, depth: 1 },
     sessionManager: { getSessionId: () => "Orch", getSessionFile: () => sessionFile },
+    models: { current: () => undefined },
+    ui: { notify() {} },
     getContextUsage: () => usage(tokens),
     setInterval: () => 0,
     clearTimer: () => {},
   };
   const pi: ExtensionAPI = {
     registerTool() {},
+    async exec() {
+      return { stdout: "", stderr: "", code: 0, killed: false };
+    },
+    registerCommand() {},
+    getThinkingLevel: () => undefined,
     on(event, handler) {
       const list = handlers.get(event) ?? [];
       list.push(handler as (event: unknown, ctx: ExtensionContext) => unknown);

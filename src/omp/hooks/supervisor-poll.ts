@@ -44,6 +44,7 @@ import { sessionKey } from "../session-key.ts";
 import type { HookHandler } from "./index.ts";
 import { advanceAutomaticHandover } from "./managed-trigger.ts";
 import { checkRuntimeError } from "./runtime-error.ts";
+import { checkSuccessionArming, checkSuccessionWaiting } from "./succession-watch.ts";
 
 export const SUPERVISOR_POLL_MS = 3_000;
 
@@ -56,6 +57,16 @@ export interface SupervisorPoll {
 }
 
 export type SupervisorCheck = (state: ImplementationState, poll: SupervisorPoll) => void;
+
+/** A check that runs once per tick, before the registry scan (succession watch). */
+export type SupervisorTickCheck = (poll: SupervisorPoll) => void;
+
+const TICK_CHECKS: ReadonlyArray<[name: string, check: SupervisorTickCheck]> = [
+  // The arming check samples context once per tick; the waiting check needs no
+  // registry scan, so both run before the per-implementation checks.
+  ["succession arming", checkSuccessionArming],
+  ["succession waiting notice", checkSuccessionWaiting],
+];
 
 const CHECKS: ReadonlyArray<[name: string, check: SupervisorCheck]> = [
   ["runtime-error notice", checkRuntimeError],
@@ -80,6 +91,13 @@ function refreshShutdownManifest(state: ImplementationState): void {
 const timers = new Map<string, { ctx: ExtensionContext; handle: TimerHandle }>();
 
 function tick(poll: SupervisorPoll): void {
+  for (const [name, check] of TICK_CHECKS) {
+    try {
+      check(poll);
+    } catch (error) {
+      console.error(`[omp-automative-subagents] supervisor poll: ${name} failed: ${errorMessage(error)}`);
+    }
+  }
   let states: ImplementationState[];
   try {
     states = [...supervisedImplementations(poll.ctx, poll.runtime.coordinationDir, "supervisor poll")];

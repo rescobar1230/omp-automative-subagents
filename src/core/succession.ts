@@ -29,6 +29,13 @@ import { acquireLock, type LockTarget } from "./lock.ts";
 
 export type SuccessionState = "armed" | "preparing" | "briefing" | "launching" | "claimed" | "closed" | "failed";
 
+/**
+ * Default supervisor-succession threshold in estimated current context tokens.
+ * Unset or invalid `OMP_SUCCESSION_THRESHOLD_TOKENS` keeps it; `extension.ts`
+ * exports it under the ticket's public name.
+ */
+export const DEFAULT_SUCCESSION_THRESHOLD_TOKENS = 127_000;
+
 export interface SupervisorTerm {
   term: number; // 1-based, advanced only by a claim
   sessionId: string;
@@ -619,6 +626,70 @@ export function claimSuccession(params: {
         },
         succession: { ...attempt, state: "claimed", updatedAt: now },
         supersededSessionIds,
+      };
+      return { result: next, record: next };
+    },
+    { io },
+  );
+}
+
+/** Attempt states a new succession may replace: failed, closed, or already claimed. */
+const REPLACEABLE_ATTEMPT_STATES: Partial<Record<SuccessionState, true>> = {
+  failed: true,
+  closed: true,
+  claimed: true,
+};
+
+/**
+ * Arm succession for one chain: record an `armed` attempt awaiting the quiet
+ * point. Only a new attempt may be armed; an attempt in progress
+ * (`armed`/`preparing`/`briefing`/`launching`) refuses and writes nothing.
+ *
+ * The attempt's `updatedAt` is the armed-at time the waiting-warning escalates
+ * from. A `failed` attempt is replaced only when the caller explicitly re-arms
+ * (Spec exclusion: no automatic retry); the threshold path decides that before
+ * calling here.
+ */
+export function armSuccession(params: {
+  coordinationDir: string;
+  chain: string;
+  supervisor: SupervisorIdentity;
+  reason: "threshold" | "command";
+  io?: CoordinationIo;
+}): SuccessionRecord {
+  const io = params.io ?? nodeCoordinationIo;
+  const supervisor = assertIdentity(params.supervisor, "Supervisor");
+  const chain = assertImplementationId(params.chain);
+  if (params.reason !== "threshold" && params.reason !== "command") {
+    throw invalid(`Unknown succession arm reason ${JSON.stringify(params.reason)}.`);
+  }
+  return mutateSuccessionRecord(
+    params.coordinationDir,
+    chain,
+    (record) => {
+      if (record.current.sessionId !== supervisor.sessionId) {
+        throw new CoordinationError(
+          "forbidden",
+          `Only the current term of chain "${chain}" may arm succession (${params.reason}).`,
+          { recoverable: false },
+        );
+      }
+      const attempt = record.succession;
+      if (attempt && !REPLACEABLE_ATTEMPT_STATES[attempt.state]) {
+        throw new CoordinationError(
+          "conflict",
+          `Chain "${chain}" already has a succession attempt in state "${attempt.state}", so it cannot be armed.`,
+          { recoverable: false },
+        );
+      }
+      const next: SuccessionRecord = {
+        ...record,
+        succession: {
+          state: "armed",
+          fromTerm: record.current.term,
+          tokenDigest: null,
+          updatedAt: io.now(),
+        },
       };
       return { result: next, record: next };
     },
