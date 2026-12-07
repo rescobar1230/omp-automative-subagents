@@ -217,6 +217,37 @@ describe("supervisor chain and one supervisor resolver", () => {
     assert.equal(findChainForSession(h.coordinationDir, supervisorB.sessionId), chain);
   });
 
+  test("a reclaim makes the returning session current again and its establish accepted (stories 38, 43)", async () => {
+    assert.equal(details(await establish(supervisorA, "impl-1")).status, "reserved");
+    const chain = registry("impl-1").supervisorChain;
+    assert.ok(chain);
+    const issue = (session: FakeSession) =>
+      issueSuccessionToken({
+        coordinationDir: h.coordinationDir,
+        chain,
+        supervisor: { sessionId: session.sessionId, sessionFile: session.sessionFile },
+      }).token;
+
+    claimSuccession({
+      coordinationDir: h.coordinationDir,
+      token: issue(supervisorA),
+      claimant: { sessionId: supervisorB.sessionId, sessionFile: supervisorB.sessionFile },
+    });
+    const reclaimed = claimSuccession({
+      coordinationDir: h.coordinationDir,
+      token: issue(supervisorB),
+      claimant: { sessionId: supervisorA.sessionId, sessionFile: supervisorA.sessionFile },
+    });
+    assert.equal(reclaimed.current.sessionId, supervisorA.sessionId);
+    assert.equal(reclaimed.supersededSessionIds.includes(supervisorA.sessionId), false, "a claimant is no longer superseded");
+    assert.equal(reclaimed.supersededSessionIds.includes(supervisorB.sessionId), true);
+
+    const reserved = await establish(supervisorA, "impl-2");
+    assert.equal(details(reserved).status, "reserved", text(reserved));
+    assert.equal(registry("impl-2").supervisorChain, chain);
+    assert.equal(findChainForSession(h.coordinationDir, supervisorA.sessionId), chain);
+  });
+
   test("after a claim the new supervisor is accepted and the old one refused across tools (stories 38, 40, 44)", async () => {
     assert.equal(details(await establish(supervisorA, "impl-1")).status, "reserved");
     const owner = await spawnOwner(supervisorA, "Owner");

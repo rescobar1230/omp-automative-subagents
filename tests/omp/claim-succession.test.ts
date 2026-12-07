@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, test } from "node:test";
 
 import { getSubagentActivityFile, writeSubagentActivityFile } from "../../src/core/activity.ts";
 import { readImplementation, recordReadyAck, type ImplementationState } from "../../src/core/coordination.ts";
-import { issueSuccessionToken, readSuccessionRecord } from "../../src/core/succession.ts";
+import { findChainForSession, issueSuccessionToken, readSuccessionRecord } from "../../src/core/succession.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
@@ -28,10 +28,10 @@ function details(result: ToolResult): Record<string, unknown> {
   return (result.details ?? {}) as Record<string, unknown>;
 }
 
-function establish(session: FakeSession): Promise<ToolResult> {
+function establish(session: FakeSession, implementation: string = IMPL): Promise<ToolResult> {
   return session.callTool("subagent_handover", {
     action: "establish",
-    implementation: IMPL,
+    implementation,
     agent: OWNER_AGENT,
     task: "own the implementation",
   });
@@ -73,9 +73,9 @@ describe("subagent_claim_succession", () => {
 
   afterEach(() => h.dispose());
 
-  function registry(): ImplementationState {
-    const state = readImplementation(h.coordinationDir, IMPL);
-    assert.ok(state, `registry ${IMPL} exists`);
+  function registry(implementation: string = IMPL): ImplementationState {
+    const state = readImplementation(h.coordinationDir, implementation);
+    assert.ok(state, `registry ${implementation} exists`);
     return state;
   }
 
@@ -153,6 +153,46 @@ describe("subagent_claim_succession", () => {
       assert.equal(refused.isError, true, `${action}: ${text(refused)}`);
       assert.equal(details(refused).code, "forbidden", `${action}: ${text(refused)}`);
     }
+  });
+
+  test("a supervisor that already heads a chain cannot claim its own token and keeps establishing (stories 38, 43)", async () => {
+    const token = issueToken();
+    const before = readSuccessionRecord(h.coordinationDir, chain());
+    assert.ok(before);
+
+    const selfClaim = await claim(supervisorA, token);
+    assert.equal(selfClaim.isError, true, text(selfClaim));
+    assert.equal(details(selfClaim).code, "conflict", text(selfClaim));
+    assert.deepEqual(readSuccessionRecord(h.coordinationDir, chain()), before, "the refusal wrote nothing");
+    assert.equal(findChainForSession(h.coordinationDir, supervisorA.sessionId), chain());
+
+    const reserved = await establish(supervisorA, `${IMPL}-2`);
+    assert.equal(details(reserved).status, "reserved", text(reserved));
+    assert.equal(registry(`${IMPL}-2`).supervisorChain, chain(), "the current supervisor still establishes");
+  });
+
+  test("a supervisor heading chain X cannot claim chain Y's token and both chains keep their terms (stories 38, 43)", async () => {
+    const chainX = chain();
+    const reserved = await establish(supervisorB, `${IMPL}-2`);
+    assert.equal(details(reserved).status, "reserved", text(reserved));
+    const chainY = registry(`${IMPL}-2`).supervisorChain;
+    assert.ok(chainY);
+    assert.notEqual(chainY, chainX, "B heads its own chain");
+    const { token } = issueSuccessionToken({
+      coordinationDir: h.coordinationDir,
+      chain: chainY,
+      supervisor: { sessionId: supervisorB.sessionId, sessionFile: supervisorB.sessionFile },
+    });
+    const beforeX = readSuccessionRecord(h.coordinationDir, chainX);
+    const beforeY = readSuccessionRecord(h.coordinationDir, chainY);
+
+    const refused = await claim(supervisorA, token);
+    assert.equal(refused.isError, true, text(refused));
+    assert.equal(details(refused).code, "conflict", text(refused));
+    assert.deepEqual(readSuccessionRecord(h.coordinationDir, chainX), beforeX, "chain X is unchanged");
+    assert.deepEqual(readSuccessionRecord(h.coordinationDir, chainY), beforeY, "chain Y is unchanged");
+    assert.equal(findChainForSession(h.coordinationDir, supervisorA.sessionId), chainX);
+    assert.equal(findChainForSession(h.coordinationDir, supervisorB.sessionId), chainY);
   });
 
   test("two sessions racing one token: exactly one wins and the loser writes nothing (stories 28, 37)", async () => {

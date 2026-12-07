@@ -307,6 +307,16 @@ export function ensureChainForSession(params: {
   const { coordinationDir } = params;
   const existing = findChainForSession(coordinationDir, supervisor.sessionId, io);
   if (existing) return requireRecord(coordinationDir, existing, io);
+  const indexedChain = readSessionIndex(coordinationDir, supervisor.sessionId, io);
+  if (indexedChain) {
+    const indexed = requireRecord(coordinationDir, indexedChain, io);
+    if (indexed.current.sessionId === supervisor.sessionId) return indexed;
+    // A claim writes the index before the record, so this index survived a
+    // failed claim and no longer names its session's chain. Creating another
+    // chain would split authority; refusing forever is also wrong, so say how
+    // to clear it.
+    throw staleSessionIndexConflict(coordinationDir, supervisor.sessionId, indexedChain);
+  }
   try {
     return createChain({ coordinationDir, supervisor, io });
   } catch (error) {
@@ -314,14 +324,27 @@ export function ensureChainForSession(params: {
     if (!(error instanceof CoordinationError) || error.code !== "exists") throw error;
   }
   const chain = findChainForSession(coordinationDir, supervisor.sessionId, io);
-  if (!chain) {
-    throw new CoordinationError(
-      "conflict",
-      "Another session won the succession chain creation race; retry the establishment.",
-      { recoverable: false },
-    );
+  if (chain) return requireRecord(coordinationDir, chain, io);
+  const racedChain = readSessionIndex(coordinationDir, supervisor.sessionId, io);
+  if (racedChain) {
+    const raced = requireRecord(coordinationDir, racedChain, io);
+    if (raced.current.sessionId === supervisor.sessionId) return raced;
+    throw staleSessionIndexConflict(coordinationDir, supervisor.sessionId, racedChain);
   }
-  return requireRecord(coordinationDir, chain, io);
+  throw new CoordinationError(
+    "conflict",
+    "Another session won the succession chain creation race; retry the establishment.",
+    { recoverable: false },
+  );
+}
+
+function staleSessionIndexConflict(coordinationDir: string, sessionId: string, chain: string): CoordinationError {
+  return new CoordinationError(
+    "conflict",
+    `The by-session index at ${sessionIndexPath(coordinationDir, sessionId)} names chain "${chain}", whose current term ` +
+      "is another session. Remove that stale index file manually, then establish again.",
+    { recoverable: false },
+  );
 }
 
 function requireRecord(coordinationDir: string, chain: string, io: CoordinationIo): SuccessionRecord {
@@ -370,7 +393,8 @@ export function findChainForSession(
 /**
  * Whether a claim superseded this session's term in any chain. `establish` of a
  * new implementation has no registry to resolve, so this history is its only
- * authority evidence (story 38).
+ * authority evidence (story 38). A session that is some chain's current term is
+ * never superseded (D13): a reclaim restores it.
  */
 export function isSupersededSession(
   coordinationDir: string,
@@ -378,12 +402,15 @@ export function isSupersededSession(
   io: CoordinationIo = nodeCoordinationIo,
 ): boolean {
   if (typeof sessionId !== "string" || !sessionId.trim()) return false;
+  let superseded = false;
   for (const chain of io.readDir(successionRoot(coordinationDir)).slice().sort()) {
     if (chain === SESSION_INDEX_DIR || !isImplementationId(chain)) continue;
     const record = readSuccessionRecord(coordinationDir, chain, io);
-    if (record?.supersededSessionIds.includes(sessionId)) return true;
+    if (!record) continue;
+    if (record.current.sessionId === sessionId) return false;
+    if (record.supersededSessionIds.includes(sessionId)) superseded = true;
   }
-  return false;
+  return superseded;
 }
 
 export function mutateSuccessionRecord<T>(
@@ -507,6 +534,14 @@ export function issueSuccessionToken(params: {
   return { token, record: issued };
 }
 
+function claimantHeadsChain(chain: string): CoordinationError {
+  return new CoordinationError(
+    "conflict",
+    `This session already heads succession chain "${chain}", so it cannot claim a succession token.`,
+    { recoverable: false },
+  );
+}
+
 export function claimSuccession(params: {
   coordinationDir: string;
   token: string;
@@ -553,14 +588,27 @@ export function claimSuccession(params: {
           { recoverable: false },
         );
       }
+      // D13: one supervisor heads one chain. A claimant that already heads a
+      // chain, this one included, would otherwise split authority across two.
+      if (record.current.sessionId === claimant.sessionId) {
+        throw claimantHeadsChain(chain);
+      }
+      const claimantChain = readSessionIndex(params.coordinationDir, claimant.sessionId, io);
+      if (claimantChain) {
+        const claimantRecord = requireRecord(params.coordinationDir, claimantChain, io);
+        if (claimantRecord.current.sessionId === claimant.sessionId) {
+          throw claimantHeadsChain(claimantChain);
+        }
+      }
       const now = io.now();
       // Register the claimant before the record write so a later establish
       // finds and reuses this chain; the record is the authority either way.
       io.ensureDir(sessionIndexDir(params.coordinationDir));
       io.writeAtomic(sessionIndexPath(params.coordinationDir, claimant.sessionId), `${chain}\n`);
-      const supersededSessionIds = record.supersededSessionIds.includes(record.current.sessionId)
-        ? record.supersededSessionIds
-        : [...record.supersededSessionIds, record.current.sessionId];
+      const supersededSessionIds = record.supersededSessionIds.filter((id) => id !== claimant.sessionId);
+      if (!supersededSessionIds.includes(record.current.sessionId)) {
+        supersededSessionIds.push(record.current.sessionId);
+      }
       const next: SuccessionRecord = {
         ...record,
         current: {
