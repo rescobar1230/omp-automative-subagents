@@ -1,10 +1,126 @@
+import { dirname, resolve } from "node:path";
+
 import { markHandoverLaunchState } from "../../core/coordination.ts";
+import {
+  findChainForSession,
+  mutateSuccessionRecord,
+  type SuccessionScribe,
+} from "../../core/succession.ts";
 import { markEstablishmentSpawn } from "../actions/establish.ts";
+import { supervisorArtifactsDir } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
 import type { BeforeSubagentSpawnEvent, BlockResult, ExtensionContext } from "../host.ts";
 import { findCommittedLaunch } from "../registry.ts";
 import { block, errorMessage } from "../results.ts";
+import { listBriefingRecords } from "../succession-brief.ts";
 import type { HookHandler } from "./index.ts";
+
+/** Refusal text shared by every refused succession-scribe spawn. */
+function scribeSpawnRefusal(reason: string): BlockResult {
+  return block(
+    `The "succession-scribe" spawn is refused: ${reason} Only the outgoing supervisor's main session may ` +
+      "spawn the scribe, once, while its attempt is briefing.",
+  );
+}
+
+/**
+ * The succession scribe's spawn guard (Spec #44 story 16), ordered before every
+ * other spawn claim. The outgoing supervisor may spawn `succession-scribe`
+ * once, while its chain is `briefing` and no scribe was claimed. The claim is
+ * one locked write that records the task call time; a second spawn, a spawn in
+ * any other state, and a spawn from another session are refused. Non-scribe
+ * spawns are untouched.
+ */
+export const gateScribeSpawn: HookHandler<"before_subagent_spawn"> = (event, ctx, runtime) => {
+  if (event.agent !== "succession-scribe") return undefined;
+  if (ctx.agent.kind !== "main") {
+    return scribeSpawnRefusal("only a main session can spawn it.");
+  }
+  const sessionId = ctx.sessionManager.getSessionId();
+  let chain: string | null;
+  try {
+    chain = findChainForSession(runtime.coordinationDir, sessionId);
+  } catch (error) {
+    return scribeSpawnRefusal(`the succession record is unreadable (${errorMessage(error)}).`);
+  }
+  if (!chain) {
+    try {
+      if (listBriefingRecords(runtime.coordinationDir).length > 0) {
+        return scribeSpawnRefusal("this session is not the briefing chain's current term.");
+      }
+    } catch (error) {
+      return scribeSpawnRefusal(`the succession records are unreadable (${errorMessage(error)}).`);
+    }
+    return scribeSpawnRefusal("no succession attempt is briefing.");
+  }
+
+  try {
+    const scribe: SuccessionScribe = { taskIssuedAt: runtime.now(), sessionFile: null, agentId: null };
+    const outcome = mutateSuccessionRecord<"allowed" | "not-briefing" | "other-session" | "claimed">(
+      runtime.coordinationDir,
+      chain,
+      (record) => {
+        const attempt = record.succession;
+        if (record.current.sessionId !== sessionId) return { result: "other-session" };
+        if (!attempt || attempt.state !== "briefing") return { result: "not-briefing" };
+        if (attempt.scribe) return { result: "claimed" };
+        return {
+          result: "allowed",
+          record: { ...record, succession: { ...attempt, scribe } },
+        };
+      },
+    );
+    if (outcome === "allowed") return undefined;
+    if (outcome === "claimed") return scribeSpawnRefusal("a scribe was already spawned for this attempt.");
+    if (outcome === "other-session") {
+      return scribeSpawnRefusal("this session does not head the chain.");
+    }
+    return scribeSpawnRefusal("the attempt is not briefing.");
+  } catch (error) {
+    return scribeSpawnRefusal(`the scribe claim could not be recorded (${errorMessage(error)}).`);
+  }
+};
+
+/**
+ * Bind the first `succession-scribe` child of the briefing supervisor: its
+ * session file must live in that supervisor's artifacts directory, and one
+ * locked write records the file and agent id. A second child stays unbound.
+ */
+export const bindScribeSession: HookHandler<"session_start"> = (_event, ctx, runtime) => {
+  if (ctx.agent.kind !== "sub" || ctx.agent.name !== "succession-scribe") return;
+  const sessionFile = ctx.sessionManager.getSessionFile();
+  if (!sessionFile) return;
+  try {
+    for (const { chain, record } of listBriefingRecords(runtime.coordinationDir)) {
+      const supervisorDir = supervisorArtifactsDir(record.current);
+      if (!supervisorDir || resolve(supervisorDir) !== resolve(dirname(sessionFile))) continue;
+      mutateSuccessionRecord<boolean>(runtime.coordinationDir, chain, (current) => {
+        const attempt = current.succession;
+        if (
+          !attempt ||
+          attempt.state !== "briefing" ||
+          !attempt.scribe ||
+          attempt.scribe.sessionFile !== null
+        ) {
+          return { result: false };
+        }
+        return {
+          result: true,
+          record: {
+            ...current,
+            succession: {
+              ...attempt,
+              scribe: { ...attempt.scribe, sessionFile, agentId: ctx.agent.id },
+            },
+          },
+        };
+      });
+      return;
+    }
+  } catch (error) {
+    console.error(`[omp-automative-subagents] succession scribe not bound: ${errorMessage(error)}`);
+  }
+};
 
 /**
  * Supervisor-side spawn claim (plan §4.2 A, §5; brief items 10, 11). One

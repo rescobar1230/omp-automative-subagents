@@ -1,8 +1,46 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { ensureEvent, finishWorker, registerWorker, resultEventId, updateWorker } from "../../core/coordination.ts";
+import { findChainForSession, readSuccessionRecord } from "../../core/succession.ts";
 import { markResultsDelivered } from "../delivery.ts";
 import { findCallerImplementation } from "../registry.ts";
 import { errorMessage } from "../results.ts";
+import { briefPath, checkBrief } from "../succession-brief.ts";
+import { failSuccessionAttempt } from "../succession-run.ts";
 import type { LifecycleHandler } from "./index.ts";
+
+/**
+ * A bound succession scribe that ends before writing a valid brief fails the
+ * attempt (Spec #44 story 34). The failure goes through the shared failure
+ * path: prepared handovers are cancelled and the old supervisor keeps
+ * authority. Logged, never thrown: a lifecycle event must not break the
+ * supervisor session.
+ */
+export const recordScribeLifecycle: LifecycleHandler = (event, ctx, runtime) => {
+  if (event.agent !== "succession-scribe" || event.status === "started") return;
+  try {
+    const chain = findChainForSession(runtime.coordinationDir, ctx.sessionManager.getSessionId());
+    if (!chain) return;
+    const attempt = readSuccessionRecord(runtime.coordinationDir, chain)?.succession;
+    if (!attempt || attempt.state !== "briefing") return;
+    const scribe = attempt.scribe;
+    if (!scribe?.sessionFile || !scribe.agentId) return;
+    if (resolve(scribe.sessionFile) !== resolve(event.sessionFile) || scribe.agentId !== event.id) return;
+    const path = briefPath(runtime.coordinationDir, chain, attempt.fromTerm);
+    if (existsSync(path) && checkBrief(readFileSync(path, "utf8")).ok) return;
+    failSuccessionAttempt(
+      ctx,
+      runtime,
+      chain,
+      `succession scribe ${event.status} before a valid brief was written at ${path}`,
+    );
+  } catch (error) {
+    console.error(
+      `[omp-automative-subagents] succession scribe lifecycle ${event.status} not recorded: ${errorMessage(error)}`,
+    );
+  }
+};
 
 /**
  * Worker inventory from `task:subagent:lifecycle` (invariant 3). Only the

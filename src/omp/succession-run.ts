@@ -14,11 +14,21 @@
  * `briefing`. A `preparing` attempt whose owners do not acknowledge within
  * `SUCCESSION_READY_TIMEOUT_MS` of `preparedAt` takes the failure path.
  *
+ * In `briefing` the driver writes one implementation snapshot per supervised
+ * registry and sends the old supervisor the single `task` call that launches
+ * the succession scribe. Once the scribe's task call was observed, a brief
+ * carrying the five required sections moves the attempt to `launching`; a
+ * missing section, a missing brief after `SUCCESSION_SCRIBE_TIMEOUT_MS`, or a
+ * scribe that ends early takes the same failure path as `preparing`.
+ *
  * The extension never calls `prepare` itself and never stops an owner.
  */
+import { existsSync, readFileSync } from "node:fs";
+
 import { performCancel, type ResumeInstruction } from "./actions/cancel.ts";
 import { openUnspawnedReservationIds } from "./actions/establish.ts";
 import { checkpointRequest } from "./actions/prepare.ts";
+import { implementationStatusText } from "./actions/status.ts";
 import { ownerAgentTarget } from "./caller.ts";
 import { isExecutionFenced, type ImplementationState } from "../core/coordination.ts";
 import {
@@ -27,6 +37,7 @@ import {
   mutateSuccessionRecord,
   readSuccessionRecord,
   type SuccessionAttempt,
+  type SuccessionRecord,
   type SuccessionState,
 } from "../core/succession.ts";
 import type { Runtime } from "./extension.ts";
@@ -34,11 +45,21 @@ import type { ExtensionContext } from "./host.ts";
 import { supervisedImplementations } from "./registry.ts";
 import { errorMessage } from "./results.ts";
 import { evaluateQuietPoint } from "./succession-quiet.ts";
+import {
+  briefPath,
+  checkBrief,
+  implementationCheckpointPath,
+  snapshotDir,
+  writeImplementationSnapshots,
+} from "./succession-brief.ts";
 import { notifySuccessionWaiting, successionTurnEnded } from "./hooks/succession-watch.ts";
 import type { SupervisorScanCheck } from "./hooks/supervisor-poll.ts";
 
 /** Every prepared owner acknowledges `subagent_ready` within this time. */
 export const SUCCESSION_READY_TIMEOUT_MS = 600_000;
+
+/** The scribe writes a valid brief within this time of its observed task call. */
+export const SUCCESSION_SCRIBE_TIMEOUT_MS = 600_000;
 
 /** Custom message type of every succession step follow-up. */
 const SUCCESSION_STEP_CUSTOM_TYPE = "omp-succession";
@@ -83,12 +104,127 @@ function markStep(
   });
 }
 
+/** The exact `task` call that launches the succession scribe. */
+function scribeTaskCall(
+  coordinationDir: string,
+  chain: string,
+  term: number,
+  record: SuccessionRecord,
+  states: ImplementationState[],
+): { agent: string; task: string } {
+  const checkpoints = states.flatMap((state) => {
+    const path = implementationCheckpointPath(state);
+    return path ? [`- ${state.implementationId}: ${path}`] : [];
+  });
+  const task = [
+    `Write the succession brief for chain "${chain}", term ${term}.`,
+    `Brief path: ${briefPath(coordinationDir, chain, term)}`,
+    `Snapshot directory: ${snapshotDir(coordinationDir, chain, term)}`,
+    `Owner checkpoints:\n${checkpoints.length > 0 ? checkpoints.join("\n") : "none recorded"}`,
+    `Supervisor session file: ${record.current.sessionFile ?? "none"}`,
+  ].join("\n\n");
+  return { agent: "succession-scribe", task };
+}
+
+/**
+ * Write the snapshots once and send the scribe task call once per attempt.
+ * The durable `scribe` step marker precedes the send; the snapshots are
+ * idempotent, so a failed write retries on the next tick instead of losing
+ * the scribe's inputs.
+ */
+function enterBriefing(runtime: Runtime, chain: string, states: ImplementationState[]): void {
+  const record = readSuccessionRecord(runtime.coordinationDir, chain);
+  const attempt = record?.succession;
+  if (!record || !attempt || attempt.state !== "briefing" || attempt.steps.includes("scribe")) return;
+  try {
+    writeImplementationSnapshots({
+      coordinationDir: runtime.coordinationDir,
+      chain,
+      term: attempt.fromTerm,
+      states,
+      statusText: implementationStatusText,
+    });
+  } catch (error) {
+    console.error(`[omp-automative-subagents] succession snapshots not written: ${errorMessage(error)}`);
+    return;
+  }
+  if (!markStep(runtime.coordinationDir, chain, "scribe", "briefing")) return;
+  const taskCall = scribeTaskCall(runtime.coordinationDir, chain, attempt.fromTerm, record, states);
+  sendFollowUp(
+    runtime,
+    `Succession is briefing (chain "${chain}"). Issue exactly this task call once:\n\n` +
+      `task ${JSON.stringify(taskCall)}\n\n` +
+      `The scribe writes only the brief at ${briefPath(runtime.coordinationDir, chain, attempt.fromTerm)}. ` +
+      "Wait for the brief before the launch step.",
+  );
+}
+
+/**
+ * Preparing → briefing. The next poll tick enters the briefing phase: it
+ * writes the snapshots and sends the single scribe follow-up (advanceBriefing).
+ */
 function moveToBriefing(coordinationDir: string, chain: string): void {
   mutateSuccessionRecord<void>(coordinationDir, chain, (record) => {
     const attempt = record.succession;
     if (!attempt || attempt.state !== "preparing") return { result: undefined };
     return { result: undefined, record: { ...record, succession: { ...attempt, state: "briefing" } } };
   });
+}
+
+function moveToLaunching(coordinationDir: string, chain: string): void {
+  mutateSuccessionRecord<void>(coordinationDir, chain, (record) => {
+    const attempt = record.succession;
+    if (!attempt || attempt.state !== "briefing") return { result: undefined };
+    return { result: undefined, record: { ...record, succession: { ...attempt, state: "launching" } } };
+  });
+}
+
+/**
+ * Briefing: after the scribe's task call was observed, a present brief must
+ * carry all five sections (→ launching) or the attempt fails naming the
+ * missing ones. A missing brief past the 600 s deadline takes the failure path.
+ */
+function advanceBriefing(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  chain: string,
+  states: ImplementationState[],
+): void {
+  let attempt = readSuccessionRecord(runtime.coordinationDir, chain)?.succession;
+  if (!attempt || attempt.state !== "briefing") return;
+  if (!attempt.steps.includes("scribe")) {
+    enterBriefing(runtime, chain, states);
+    attempt = readSuccessionRecord(runtime.coordinationDir, chain)?.succession;
+    if (!attempt || attempt.state !== "briefing") return;
+  }
+  const issuedAt = attempt.scribe?.taskIssuedAt ?? null;
+  if (issuedAt === null) return;
+
+  const path = briefPath(runtime.coordinationDir, chain, attempt.fromTerm);
+  if (existsSync(path)) {
+    const check = checkBrief(readFileSync(path, "utf8"));
+    if (check.ok) {
+      moveToLaunching(runtime.coordinationDir, chain);
+      return;
+    }
+    failSuccessionAttempt(
+      ctx,
+      runtime,
+      chain,
+      `succession brief at ${path} is missing required section(s): ${check.missing.join(", ")}`,
+      states,
+    );
+    return;
+  }
+  if (runtime.now() - issuedAt > SUCCESSION_SCRIBE_TIMEOUT_MS) {
+    failSuccessionAttempt(
+      ctx,
+      runtime,
+      chain,
+      `succession scribe timeout: no brief at ${path} within ${SUCCESSION_SCRIBE_TIMEOUT_MS / 1000} s of the task call`,
+      states,
+    );
+  }
 }
 
 /**
@@ -385,7 +521,17 @@ export const checkSuccession: SupervisorScanCheck = ({ ctx, runtime, key }, stat
   if (!chain) return;
   const record = readSuccessionRecord(runtime.coordinationDir, chain);
   const attempt = record?.succession;
-  if (!attempt || (attempt.state !== "armed" && attempt.state !== "preparing")) return;
+  if (
+    !attempt ||
+    (attempt.state !== "armed" && attempt.state !== "preparing" && attempt.state !== "briefing")
+  ) {
+    return;
+  }
+
+  if (attempt.state === "briefing") {
+    advanceBriefing(ctx, runtime, chain, states);
+    return;
+  }
 
   if (attempt.state === "armed") {
     const point = evaluateQuietPoint({

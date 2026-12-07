@@ -67,6 +67,22 @@ export interface SuccessionAttempt {
   failure: string | null;
   /** Durable step markers: each step's follow-up is sent once per attempt. */
   steps: string[];
+  /**
+   * The succession scribe this attempt claimed: when its task call was
+   * observed (the brief deadline runs from it), the child session file and its
+   * omp agent id, both bound once by the first matching session start. Null
+   * until the spawn guard claims the scribe; optional on disk so records and
+   * fixtures written before this field read as null.
+   */
+  scribe?: SuccessionScribe | null;
+}
+
+/** The bound succession scribe of one attempt. */
+export interface SuccessionScribe {
+  /** `runtime.now()` when the spawn guard observed the scribe's task call. */
+  taskIssuedAt: number | null;
+  sessionFile: string | null;
+  agentId: string | null;
 }
 
 export interface SuccessionRecord {
@@ -186,6 +202,29 @@ function serialize(record: SuccessionRecord): string {
   return `${JSON.stringify(record, null, 2)}\n`;
 }
 
+function validateScribe(value: unknown): SuccessionScribe | null {
+  if (value == null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw corrupt("succession scribe is not an object");
+  const scribe = value as Record<string, unknown>;
+  const taskIssuedAt = scribe.taskIssuedAt ?? null;
+  if (taskIssuedAt !== null && (typeof taskIssuedAt !== "number" || !Number.isFinite(taskIssuedAt))) {
+    throw corrupt("succession scribe taskIssuedAt is invalid");
+  }
+  const sessionFile = scribe.sessionFile ?? null;
+  if (sessionFile !== null && (typeof sessionFile !== "string" || !sessionFile.trim())) {
+    throw corrupt("succession scribe session file is invalid");
+  }
+  const agentId = scribe.agentId ?? null;
+  if (agentId !== null && (typeof agentId !== "string" || !agentId.trim())) {
+    throw corrupt("succession scribe agent id is invalid");
+  }
+  return {
+    taskIssuedAt: taskIssuedAt as number | null,
+    sessionFile: sessionFile as string | null,
+    agentId: agentId as string | null,
+  };
+}
+
 function validateAttempt(value: unknown): SuccessionAttempt | null {
   if (value == null) return null;
   if (typeof value !== "object" || Array.isArray(value)) throw corrupt("succession attempt is not an object");
@@ -254,6 +293,7 @@ function validateAttempt(value: unknown): SuccessionAttempt | null {
     identityOnly: identityOnlyValue as string[],
     failure,
     steps: stepsValue as string[],
+    scribe: validateScribe(attempt.scribe),
   };
 }
 
@@ -607,6 +647,7 @@ export function issueSuccessionToken(params: {
           identityOnly: previous?.identityOnly ?? [],
           failure: previous?.failure ?? null,
           steps: previous?.steps ?? [],
+          scribe: previous?.scribe ?? null,
         },
       };
       return { result: next, record: next };
@@ -770,6 +811,7 @@ export function armSuccession(params: {
           identityOnly: [],
           failure: null,
           steps: [],
+          scribe: null,
         },
       };
       return { result: next, record: next };
