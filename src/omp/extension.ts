@@ -17,7 +17,13 @@ import type {
 import { SUBAGENT_LIFECYCLE_CHANNEL } from "./host.ts";
 import { hooks, lifecycle, type HookHandler } from "./hooks/index.ts";
 import { errorMessage, errorResult, refusal } from "./results.ts";
-import { SUBAGENT_ADOPT_PARAMETERS, SUBAGENT_HANDOVER_PARAMETERS, SUBAGENT_READY_PARAMETERS } from "./schema.ts";
+import {
+  SUBAGENT_ADOPT_PARAMETERS,
+  SUBAGENT_CLAIM_SUCCESSION_PARAMETERS,
+  SUBAGENT_HANDOVER_PARAMETERS,
+  SUBAGENT_READY_PARAMETERS,
+} from "./schema.ts";
+import { claimSuccessionTool } from "./tools/claim-succession.ts";
 
 /**
  * Owner agents whose own `turn_end` may prepare an automatic context handover
@@ -218,4 +224,14 @@ function register(
       execute: (_toolCallId, params, _signal, _onUpdate, ctx) => dispatch(name, ownerTools[name])(params, ctx),
     });
   }
+
+  pi.registerTool({
+    name: "subagent_claim_succession",
+    label: "Subagent claim succession",
+    description:
+      "Fresh main session only, first call: claim the single-use succession token from your first prompt and become the supervisor.",
+    parameters: SUBAGENT_CLAIM_SUCCESSION_PARAMETERS,
+    execute: (_toolCallId, params, _signal, _onUpdate, ctx) =>
+      dispatch("subagent_claim_succession", claimSuccessionTool)(params, ctx),
+  });
 }

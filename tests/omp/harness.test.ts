@@ -97,9 +97,14 @@ describe("fake host harness", () => {
   });
   after(() => h.dispose());
 
-  test("every session registers the three extension tools", async () => {
+  test("every session registers the four extension tools", async () => {
     const main = await h.addSession({ id: "main", kind: "main" });
-    assert.deepEqual(main.toolNames().sort(), ["subagent_adopt", "subagent_handover", "subagent_ready"]);
+    assert.deepEqual(main.toolNames().sort(), [
+      "subagent_adopt",
+      "subagent_claim_succession",
+      "subagent_handover",
+      "subagent_ready",
+    ]);
   });
 
   test("lifecycle events reach only the direct parent (S2)", async () => {
