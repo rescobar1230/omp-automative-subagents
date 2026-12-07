@@ -13,6 +13,7 @@ import type { Runtime } from "../extension.ts";
 import type { BlockResult, ExtensionContext, ToolCallEvent } from "../host.ts";
 import { findCallerImplementation } from "../registry.ts";
 import { block, errorMessage } from "../results.ts";
+import { briefPath, findBoundScribe, type BriefingRecord } from "../succession-brief.ts";
 import type { HookHandler } from "./index.ts";
 import { noteRelayClaim } from "./relay-result.ts";
 
@@ -249,6 +250,57 @@ function successionFreeze(
 }
 
 /**
+ * A `succession-scribe` session may read. A bound scribe may `write` its brief
+ * path and nothing else; an unbound one is refused every mutating tool. Every
+ * other mutating tool — `edit`, `bash`, `task`, extension tools, `xd://`
+ * writes — is refused, naming the brief path when one is bound. Gate on the
+ * agent name first so no other session scans the succession records.
+ */
+function fenceScribe(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  call: EffectiveCall,
+): BlockResult | undefined {
+  if (ctx.agent.kind !== "sub" || ctx.agent.name !== "succession-scribe") return undefined;
+  const sessionFile = ctx.sessionManager.getSessionFile();
+  // An unpersisted session has no file to match against a binding: it is
+  // treated exactly like an unbound scribe (read-only only), never fail open.
+  let bound: BriefingRecord | null = null;
+  if (sessionFile) {
+    try {
+      bound = findBoundScribe(runtime.coordinationDir, ctx.agent.id, sessionFile);
+    } catch (error) {
+      return block(`Succession record unreadable; refusing scribe tools. ${errorMessage(error)}`);
+    }
+  }
+  const readOnly = Object.hasOwn(OMP_READ_ONLY_TOOLS, call.toolName);
+  if (!bound) {
+    if (readOnly) return undefined;
+    return block(
+      "This succession-scribe session is not bound to a briefing attempt: read-only tools are available, " +
+        "but every mutating tool is refused. Only the bound scribe may write the succession brief.",
+    );
+  }
+  if (readOnly) return undefined;
+  const allowed = briefPath(
+    runtime.coordinationDir,
+    bound.chain,
+    bound.record.succession?.fromTerm ?? bound.record.current.term,
+  );
+  if (
+    call.toolName === "write" &&
+    typeof call.input?.path === "string" &&
+    resolve(ctx.cwd, call.input.path) === resolve(allowed)
+  ) {
+    return undefined;
+  }
+  return block(
+    `The succession scribe may only write the succession brief at ${allowed}. ` +
+      `Tool "${call.toolName}" is refused for the bound scribe session.`,
+  );
+}
+
+/**
  * Ownership and stop fence for every tool call (pi `index.ts` 5551–5697).
  * Unmanaged sessions and the supervisor pass (invariant 8); an unreadable
  * registry blocks (fail closed).
@@ -257,6 +309,8 @@ export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
   const call = effectiveCall(event);
   const frozen = successionFreeze(ctx, runtime, call);
   if (frozen) return frozen;
+  const scribe = fenceScribe(ctx, runtime, call);
+  if (scribe) return scribe;
   let found;
   try {
     found = findCallerImplementation(ctx, runtime.coordinationDir);

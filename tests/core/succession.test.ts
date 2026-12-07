@@ -459,6 +459,7 @@ describe("succession record", () => {
               identityOnly: ["impl-3"],
               failure: null,
               steps: ["prepare", "checkpoint"],
+              scribe: null,
             },
           };
           return { result: undefined, record: next };

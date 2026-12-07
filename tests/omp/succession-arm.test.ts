@@ -511,6 +511,7 @@ describe("succession core rules (D3)", () => {
           identityOnly: [],
           failure: null,
           steps: [],
+          scribe: null,
         } },
       }));
       const before = readSuccessionRecord(h.coordinationDir, chain);
@@ -542,6 +543,7 @@ describe("succession core rules (D3)", () => {
           identityOnly: [],
           failure: null,
           steps: [],
+          scribe: null,
         } },
       }));
       const armed = armSuccession({

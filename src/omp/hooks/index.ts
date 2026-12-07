@@ -11,8 +11,8 @@ import { contextAgentEnd, contextLifecycle, contextSessionShutdown, contextSessi
 import { gateWorkerSpawn } from "./dispatch.ts";
 import { recordOwnerExit } from "./exit-diagnostics.ts";
 import { fence } from "./fence.ts";
-import { claimSupervisorSpawn } from "./launch.ts";
-import { recordWorkerLifecycle } from "./lifecycle.ts";
+import { bindScribeSession, claimSupervisorSpawn, gateScribeSpawn } from "./launch.ts";
+import { recordScribeLifecycle, recordWorkerLifecycle } from "./lifecycle.ts";
 import { managedTriggerTurnEnd } from "./managed-trigger.ts";
 import { recordRelayResult, recordStopDelivery, recordStopSending } from "./relay-result.ts";
 import { startSupervisorPoll } from "./supervisor-poll.ts";
@@ -36,7 +36,13 @@ export type HookTable = { [K in ExtensionEventName]: HookHandler<K>[] };
  * wins and later handlers are skipped. Slices append one entry each.
  */
 export const hooks: HookTable = {
-  session_start: [completeEstablishment, contextSessionStart, startSupervisorPoll, successionWatchSessionStart],
+  session_start: [
+    completeEstablishment,
+    bindScribeSession,
+    contextSessionStart,
+    startSupervisorPoll,
+    successionWatchSessionStart,
+  ],
   session_shutdown: [contextSessionShutdown],
   agent_start: [successionWatchAgentStart],
   turn_end: [contextTurnEnd, managedTriggerTurnEnd, successionWatchTurnEnd],
@@ -44,8 +50,9 @@ export const hooks: HookTable = {
   // fence first: a blocked call never records a stop delivery attempt.
   tool_call: [fence, recordStopSending],
   tool_result: [recordRelayResult, recordStopDelivery],
+  // gateScribeSpawn owns the scribe name before any launch or reservation claim;
   // claimSupervisorSpawn acts only in main sessions, gateWorkerSpawn only in the current owner.
-  before_subagent_spawn: [claimSupervisorSpawn, gateWorkerSpawn],
+  before_subagent_spawn: [gateScribeSpawn, claimSupervisorSpawn, gateWorkerSpawn],
 };
 
 export type LifecycleHandler = (
@@ -59,4 +66,9 @@ export type LifecycleHandler = (
  * session's ctx (S2: only the direct parent receives a child's events).
  * Slices append one entry each.
  */
-export const lifecycle: LifecycleHandler[] = [recordWorkerLifecycle, contextLifecycle, recordOwnerExit];
+export const lifecycle: LifecycleHandler[] = [
+  recordScribeLifecycle,
+  recordWorkerLifecycle,
+  contextLifecycle,
+  recordOwnerExit,
+];
