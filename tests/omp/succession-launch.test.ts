@@ -10,13 +10,14 @@
  * command and the poll ticks, as the brief tests do.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 
 import { getSubagentActivityFile, writeSubagentActivityFile } from "../../src/core/activity.ts";
 import {
   cancelHandover as cancelPreparedHandover,
+  coordinationPaths,
   readImplementation,
   type ImplementationState,
 } from "../../src/core/coordination.ts";
@@ -467,6 +468,53 @@ describe("launch failure paths (stories 32, 33, 34)", () => {
     );
   });
 
+  test("a split-window success after the attempt failed kills the returned pane once (D30, D32)", async () => {
+    setTmuxEnv("%7");
+    const { h, main, chain } = await readyToLaunch();
+    main.setCurrentModel({ provider: "deepseek", id: "flash" });
+    const fakeExec = main.pi.exec;
+    let resolveExec: ((result: { stdout: string; stderr: string; code: number; killed: boolean }) => void) | undefined;
+    main.pi.exec = () =>
+      new Promise((resolve) => {
+        resolveExec = resolve;
+      });
+    main.tick();
+    assert.equal(recordOf(h, chain).succession?.state, "launching");
+
+    mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => {
+      assert.ok(record.succession);
+      return {
+        result: undefined,
+        record: {
+          ...record,
+          succession: { ...record.succession, launchedAt: Date.now() - 120_000 },
+        },
+      };
+    });
+    main.tick();
+    await flush();
+    assert.equal(recordOf(h, chain).succession?.state, "failed");
+    assert.equal(
+      main.execCalls.filter((call) => call.args[0] === "kill-pane").length,
+      0,
+      "no pane id was known when the attempt failed",
+    );
+
+    main.pi.exec = fakeExec;
+    resolveExec?.({ stdout: "%9\n", stderr: "", code: 0, killed: false });
+    await flush();
+    const kills = main.execCalls.filter((call) => call.args[0] === "kill-pane");
+    assert.equal(kills.length, 1, "the late success kills the returned pane once");
+    assert.deepEqual(kills[0]!.args, ["kill-pane", "-t", "%9"]);
+    assert.equal(kills.some((call) => call.args.includes("%7")), false, "the old session's pane is not killed");
+    main.tick();
+    assert.equal(
+      main.execCalls.filter((call) => call.args[0] === "kill-pane").length,
+      1,
+      "a later tick never kills the pane twice",
+    );
+  });
+
   test("a late split-window rejection cannot fail a re-armed attempt (D29)", async () => {
     setTmuxEnv();
     const { h, main, chain } = await readyToLaunch();
@@ -670,6 +718,91 @@ describe("after the claim (stories 38, 39, 40, 41)", () => {
     const settled = recordOf(h, chain).succession;
     assert.deepEqual(settled?.owed, [], "the tick settles the stale owed entry");
     assert.equal(settled?.state, "closed", "the record closes when nothing remains owed");
+
+    await claimant.runCommand("succession");
+    assert.equal(recordOf(h, chain).succession?.state, "armed", "re-arm is possible again");
+  });
+  test("an unreadable registry keeps its owed entry and /succession stays refused (D32)", async () => {
+    setTmuxEnv();
+    const { h, main, chain } = await readyToLaunch();
+    launch(main, { thinking: "high" });
+    await flush();
+    const claimant = await h.addSession({ id: "main-b", kind: "main" });
+    const claimed = await claimant.callTool("subagent_claim_succession", { token: launchedToken(main) });
+    assert.ok(!claimed.isError, text(claimed));
+    const owedId = recordOf(h, chain).succession!.owed[0]!.handoverId;
+
+    writeFileSync(coordinationPaths(h.coordinationDir, IMPL).statePath, "{ not a registry");
+    const before = recordOf(h, chain);
+    claimant.tick();
+    const after = recordOf(h, chain);
+    assert.equal(after.revision, before.revision, "an unreadable registry writes nothing");
+    assert.equal(after.succession?.state, "claimed");
+    assert.deepEqual(after.succession?.owed, before.succession?.owed, "the owed entry stays");
+
+    await claimant.runCommand("succession");
+    const refused = recordOf(h, chain);
+    assert.equal(refused.revision, after.revision, "the refusal writes nothing");
+    assert.equal(refused.succession?.state, "claimed", "nothing is armed");
+    const notice = claimant.notifies.at(-1);
+    assert.equal(notice?.type, "warning");
+    assert.match(notice?.message ?? "", new RegExp(owedId));
+  });
+
+  test("a deleted registry directory settles its owed entry (D32)", async () => {
+    setTmuxEnv();
+    const { h, main, chain } = await readyToLaunch();
+    launch(main, { thinking: "high" });
+    await flush();
+    const claimant = await h.addSession({ id: "main-b", kind: "main" });
+    const claimed = await claimant.callTool("subagent_claim_succession", { token: launchedToken(main) });
+    assert.ok(!claimed.isError, text(claimed));
+    assert.equal(recordOf(h, chain).succession?.owed.length, 1);
+
+    rmSync(coordinationPaths(h.coordinationDir, IMPL).implementationDir, { recursive: true, force: true });
+    claimant.tick();
+    const after = recordOf(h, chain).succession;
+    assert.deepEqual(after?.owed, [], "the deleted registry settles the entry");
+    assert.equal(after?.state, "closed", "the record closes when nothing remains owed");
+  });
+
+  test("a committed handover whose settlement write failed is settled on the next tick (D32)", async () => {
+    setTmuxEnv();
+    const { h, main, owner, chain } = await readyToLaunch();
+    launch(main, { thinking: "high" });
+    await flush();
+    const claimant = await h.addSession({ id: "main-b", kind: "main" });
+    const claimed = await claimant.callTool("subagent_claim_succession", { token: launchedToken(main) });
+    assert.ok(!claimed.isError, text(claimed));
+    const owedId = recordOf(h, chain).succession!.owed[0]!.handoverId;
+
+    markOwnerSettled(owner);
+    const committed = await claimant.callTool("subagent_handover", { action: "commit", implementation: IMPL });
+    assert.equal(details(committed).status, "committed", text(committed));
+    assert.equal(recordOf(h, chain).succession?.state, "closed");
+
+    // The commit is durable but its owed-settlement write failed: the entry is
+    // still owed while the registry already shows a committed handover.
+    mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => {
+      assert.ok(record.succession);
+      return {
+        result: undefined,
+        record: {
+          ...record,
+          succession: {
+            ...record.succession,
+            state: "claimed",
+            owed: [{ implementationId: IMPL, handoverId: owedId }],
+          },
+        },
+      };
+    });
+    assert.equal(recordOf(h, chain).succession?.owed.length, 1);
+
+    claimant.tick();
+    const settled = recordOf(h, chain).succession;
+    assert.deepEqual(settled?.owed, [], "a committed handover is settled, not outstanding");
+    assert.equal(settled?.state, "closed");
 
     await claimant.runCommand("succession");
     assert.equal(recordOf(h, chain).succession?.state, "armed", "re-arm is possible again");

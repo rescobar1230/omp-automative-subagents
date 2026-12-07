@@ -13,12 +13,11 @@ import {
   isExecutionFenced,
   type ImplementationState,
 } from "../../core/coordination.ts";
-import { settleSuccessionOwed } from "../../core/succession.ts";
+import { settleOwedHandover } from "../../core/succession.ts";
 import { projectStatus } from "../../core/projection.ts";
 import { ownerAgentTarget } from "../caller.ts";
 import { markResultsDelivered } from "../delivery.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
-import { errorMessage } from "../results.ts";
 import { coordinationErrorResult } from "./continuation.ts";
 import type { ActionHandler } from "./index.ts";
 import { assertSupervisorCaller, readAddressedImplementation } from "./mandate.ts";
@@ -28,32 +27,6 @@ export interface ResumeInstruction {
   tool: "write";
   path: string;
   content: string;
-}
-
-/**
- * Settle the succession commit a handover's registry change made unnecessary.
- * The handover change is already durable, so a record that cannot be settled is
- * logged and never turns the action into an error (D26).
- */
-export function settleOwedHandover(
-  state: Pick<ImplementationState, "coordinationDir" | "implementationId" | "supervisorChain">,
-  handoverId: string,
-  action: "cancel" | "commit" | "abandon",
-): void {
-  if (state.supervisorChain == null) return;
-  try {
-    settleSuccessionOwed({
-      coordinationDir: state.coordinationDir,
-      chain: state.supervisorChain,
-      implementationId: state.implementationId,
-      handoverId,
-    });
-  } catch (error) {
-    console.error(
-      `[omp-automative-subagents] succession owed ${action} not settled for ${state.implementationId} ` +
-        `(${handoverId}): ${errorMessage(error)}`,
-    );
-  }
 }
 
 export interface CancelOutcome {
@@ -86,7 +59,13 @@ export function performCancel(
   if (cancelled.supervisorChain != null) {
     // The cancel is durable; a record that cannot be settled must not turn it
     // into an error.
-    settleOwedHandover(cancelled, handoverId, "cancel");
+    settleOwedHandover({
+      coordinationDir: cancelled.coordinationDir,
+      chain: cancelled.supervisorChain,
+      implementationId: cancelled.implementationId,
+      handoverId,
+      action: "cancel",
+    });
   }
   // The restored lease may deliver again unless stopped or exited (delivery.ts).
   markResultsDelivered(cancelled);

@@ -43,7 +43,7 @@ import {
 } from "../../core/succession.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext } from "../host.ts";
-import { supervisedImplementations } from "../registry.ts";
+import { supervisedImplementations, successionOwedOutcome } from "../registry.ts";
 import { errorMessage } from "../results.ts";
 import { sessionKey } from "../session-key.ts";
 import type { HookHandler } from "./index.ts";
@@ -110,27 +110,19 @@ export function tryArmSuccession(
   };
 
   // Resolve the chain and its attempt first: an in-progress attempt makes this
-  // call a no-op, and an armed tick must not scan the registries twice. A lazy
-  // scan runs only to decide whether a claimed attempt still owes a live
-  // handover (D26). This only reads; a chain is still created after the scribe
-  // check.
+  // call a no-op, and an armed tick must not scan the registries twice. The
+  // owed lookup reads each owed registry directly (D32). This only reads; a
+  // chain is still created after the scribe check.
   let chain: string | null;
-  let scannedStates: ImplementationState[] | null = null;
-  const statesOnce = (): ImplementationState[] => {
-    scannedStates ??= [...supervisedImplementations(ctx, coordinationDir, "succession watch")];
-    return scannedStates;
-  };
   try {
     chain = findChainForSession(coordinationDir, supervisor.sessionId);
     if (chain) {
       const record = readSuccessionRecord(coordinationDir, chain);
-      const attempt = record?.succession ?? null;
-      const needsStates = attempt?.state === "claimed" && attempt.owed.length > 0;
       const refusal = successionArmRefusal({
         chain,
-        attempt,
+        attempt: record?.succession ?? null,
         reason,
-        states: needsStates ? statesOnce() : undefined,
+        owedOutcome: (entry) => successionOwedOutcome(coordinationDir, entry),
       });
       if (refusal) {
         if (refusal.code === "owed-commits" && reason === "command") {
@@ -145,7 +137,7 @@ export function tryArmSuccession(
 
   let states: ImplementationState[];
   try {
-    states = scannedStates ?? [...supervisedImplementations(ctx, coordinationDir, "succession watch")];
+    states = [...supervisedImplementations(ctx, coordinationDir, "succession watch")];
   } catch (error) {
     return { status: "failed", message: errorMessage(error) };
   }
@@ -171,7 +163,13 @@ export function tryArmSuccession(
   }
 
   try {
-    armSuccession({ coordinationDir, chain, supervisor, reason, states });
+    armSuccession({
+      coordinationDir,
+      chain,
+      supervisor,
+      reason,
+      owedOutcome: (entry) => successionOwedOutcome(coordinationDir, entry),
+    });
     return { status: "armed", chain };
   } catch (error) {
     if (error instanceof CoordinationError && error.code === "conflict") {
