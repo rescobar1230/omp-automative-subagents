@@ -23,11 +23,12 @@ Run B ran a full live succession in real tmux, killed the successor immediately 
 | `/succession` refuses before any implementation exists | "Succession was not armed: this session supervises no implementation. Establish or adopt one first." | `owed-rerun/01-succession-before-establish.txt` |
 | `establish` reserves generation 1 and returns the task call | "Implementation rehearsal-s2t05-owed-1: generation 1 reserved..." | `owed-rerun/term1-supervisor-session.jsonl` |
 | Owner reconciles | owner `AsleepSnipe` (`mp-orchestrator`); "baseline revision 1 ... reconciled for generation 1" | `owed-rerun/implementation-established.json` |
-| Threshold arms | record `state: armed`, `reason: threshold` | `owed-rerun/record-armed.json` |
+| Threshold armed, quiet point started preparing | record `state: preparing`, `reason: threshold`, steps `prepare`, `checkpoint` (the bare `armed` state was observed live, not captured) | `owed-rerun/record-preparing.json` |
 | Preparing, ready, briefing, launching | record snapshots show the step markers `prepare`, `checkpoint`, `scribe`; `subagent_ready` acknowledged; scribe `SeniorMarten` wrote `brief.md` | `owed-rerun/record-preparing.json`, `owed-rerun/record-briefing.json`, `owed-rerun/record-launching.json`, `owed-rerun/brief.md` |
-| tmux split-window launches the successor | panes `%15` (old) and `%17` (successor); record `pane: %15`, owed list present | `owed-rerun/panes-at-launching.txt`, `owed-rerun/record-launching.json` |
+| tmux split-window launches the successor | record names the old pane `%15` and lists the owed handover; the successor pane `%17` was observed live, not captured | `owed-rerun/record-launching.json` |
 | Fresh session claims | claim result: "you are supervisor at term 2 ... Commit owed: handover h-mxdffbqe-cea0627d for "rehearsal-s2t05-owed-1"." | `owed-rerun/claimed-successor-session.jsonl` |
-| Successor killed before any commit | record `state: claimed`, term 2, owed entry present; zero `committed: generation` results in its session; handover still `prepared` | `owed-rerun/record-claimed.json`, `owed-rerun/implementation-established.json` |
+| Successor killed before any commit | record `state: claimed`, term 2, owed entry present; zero `committed: generation` results in its session; later `status` still reports the handover `prepared` | `owed-rerun/record-claimed.json`, `owed-rerun/claimed-successor-session.jsonl`, `owed-rerun/resume-status-capture.txt` |
+| Old pane killed after the claim | record step `kill-pane` with `pane: %15`; the final pane list has only `%16` | `owed-rerun/record-after-resume-status.json`, `owed-rerun/panes-final.txt` |
 | `omp --resume` keeps authority | resumed session id unchanged in the record's `current`; no commit before the manual `status` call; `status` accepted and printed the owed line | `owed-rerun/resume-status-capture.txt`, `owed-rerun/record-after-resume-status.json` |
 | Owed commit finishes the transfer | "Handover h-mxdffbqe-cea0627d committed: generation 2 is pending adoption"; record `state: closed`, `owed: []` | `owed-rerun/record-closed.json`, `owed-rerun/resumed-session-final.jsonl` |
 | Fresh owner adopts | owner `YearningCaribou`, generation 2, `adopted` | `owed-rerun/implementation-adopted.json` |
@@ -38,7 +39,7 @@ Run B ran a full live succession in real tmux, killed the successor immediately 
 2. Established `rehearsal-s2t05-owed-1` with `mp-orchestrator`, issued the returned task call, recorded a mandate revision 1, and sent the returned reconcile instruction to the owner. The owner `AsleepSnipe` reconciled and parked.
 3. At the next turn end the threshold armed the chain. The driver moved through the quiet point, `prepare`, the checkpoint `write` and the owner's `subagent_ready`, then `briefing`; the scribe `SeniorMarten` wrote a five-section `brief.md` and the record entered `launching`.
 4. The driver issued the token and ran `tmux split-window`, creating successor pane `%17`. The record snapshot at launch named the old pane and listed the owed handover.
-5. The operator polled the record every 0.1 s. On `state: claimed` (about 3.5 s after the launch was observed), it sent Escape to `%17` and killed the pane immediately. The claimed session contains no `committed: generation` result, and the implementation handover was still `prepared`; the owed entry was intact.
+5. The operator polled the record every 0.1 s. The record's `launchedAt` is 15:32:17.973 Z and the successful claim result landed at 15:32:28.928 Z. The operator killed `%17` immediately after that claim result; the kill instant itself was observed live, not captured. The claimed session contains no `committed: generation` result, and the resumed `status` still reported the handover `prepared`; the owed entry was intact.
 6. The spare pane resumed the claimed session:
 
 ```sh
