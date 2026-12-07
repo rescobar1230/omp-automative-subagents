@@ -306,6 +306,8 @@ describe("commit (hand 433, 2024, 3992 commit/cancel/reload)", () => {
       coordinationDir: h.coordinationDir,
       automaticHandoverAgents: DEFAULT_AUTOMATIC_HANDOVER_AGENTS,
       handoverThresholdTokens: CONTEXT_HANDOVER_TOKENS,
+      successionThresholdTokens: 127_000,
+      agentsDir: join(h.root, "agents"),
       now: Date.now,
       sendMessage: () => {},
     };

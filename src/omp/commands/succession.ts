@@ -21,38 +21,38 @@ export function runSuccessionCommand(ctx: ExtensionContext, runtime: Runtime): v
   try {
     outcome = tryArmSuccession(ctx, runtime, "command");
   } catch (error) {
-    ctx.ui?.notify(`Succession was not armed: ${errorMessage(error)}`, "warning");
+    ctx.ui.notify(`Succession was not armed: ${errorMessage(error)}`, "warning");
     return;
   }
 
   switch (outcome.status) {
     case "armed":
-      ctx.ui?.notify(
+      ctx.ui.notify(
         `Succession armed for supervisor chain ${outcome.chain}; waiting for the quiet point before any further step.`,
         "info",
       );
       return;
     case "no-implementations":
-      ctx.ui?.notify(
+      ctx.ui.notify(
         "Succession was not armed: this session supervises no implementation. Establish or adopt one first.",
         "warning",
       );
       return;
     case "in-progress":
-      ctx.ui?.notify(
+      ctx.ui.notify(
         "Succession was not armed: a succession attempt is already in progress on this session's chain.",
         "warning",
       );
       return;
     case "scribe-missing":
-      ctx.ui?.notify(
+      ctx.ui.notify(
         `Succession was not armed: the succession scribe definition is missing at ${outcome.path}. ` +
           "Install it in the agents directory, then run /succession again.",
         "error",
       );
       return;
     case "failed":
-      ctx.ui?.notify(`Succession was not armed: ${outcome.message}`, "warning");
+      ctx.ui.notify(`Succession was not armed: ${outcome.message}`, "warning");
       return;
     default:
       // not-main/off/below-threshold are impossible for the command path.

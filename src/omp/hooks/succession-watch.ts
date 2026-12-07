@@ -6,9 +6,10 @@
  * and on each supervisor poll tick it samples `ctx.getContextUsage()`, and only
  * a main session at or above `runtime.successionThresholdTokens` scans the
  * registries it supervises. Reaching the threshold only ARMS succession — it
- * records an `armed` attempt on the session's chain and attaches every legacy
- * registry that chain now owns. Nothing after `armed` runs here; later tickets
- * add the quiet point and the steps.
+ * first attaches every legacy registry that chain will own (authority-neutral
+ * at term 1) and only then records an `armed` attempt. An attach refusal aborts
+ * the arming with no attempt written. Nothing after `armed` runs here; later
+ * tickets add the quiet point and the steps.
  *
  * The scan is deliberately behind three cheap gates (main session, threshold
  * on, reading at or above it), so an ordinary turn costs one context sample and
@@ -20,7 +21,6 @@
  * the quiet-point reasons without changing the escalation.
  */
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 
 import {
@@ -46,12 +46,6 @@ import { errorMessage } from "../results.ts";
 import { sessionKey } from "../session-key.ts";
 import type { HookHandler } from "./index.ts";
 import type { SupervisorTickCheck } from "./supervisor-poll.ts";
-
-/**
- * Default threshold in estimated current context tokens. Exported through
- * `extension.ts` as the public default; unset or invalid env keeps it.
- */
-export const DEFAULT_SUCCESSION_THRESHOLD_TOKENS = 127_000;
 
 /** Agent definition the arming path requires before any write (D16). */
 export const SUCCESSION_SCRIBE_FILENAME = "succession-scribe.md";
@@ -87,13 +81,14 @@ export function successionScribePath(agentsDir: string): string {
   return join(agentsDir, SUCCESSION_SCRIBE_FILENAME);
 }
 
-/** Default agents directory; named for the path the README install step copies into. */
-const DEFAULT_AGENTS_DIR = join(homedir(), ".omp", "agent", "agents");
-
 /**
  * Evaluate one arming attempt. `threshold` gates on the context sample and
  * refuses a failed attempt (no automatic retry); `command` ignores both and
  * re-arms a failed attempt. Neither writes anything before the scribe check.
+ *
+ * Legacy attach runs before the `armed` write and fails closed: if any
+ * supervised registry cannot attach, no attempt is written and the outcome
+ * names that registry.
  */
 export function tryArmSuccession(
   ctx: ExtensionContext,
@@ -103,18 +98,14 @@ export function tryArmSuccession(
   if (ctx.agent.kind !== "main") return { status: "not-main" };
 
   if (reason === "threshold") {
-    const threshold =
-      runtime.successionThresholdTokens === undefined
-        ? DEFAULT_SUCCESSION_THRESHOLD_TOKENS
-        : runtime.successionThresholdTokens;
-    if (threshold === null) return { status: "off" };
+    if (runtime.successionThresholdTokens === null) return { status: "off" };
+    // Same source as managed-trigger.ts: omp's ctx carries `model`, which
+    // host.ts does not declare, so narrow it structurally.
+    const model = "model" in ctx && ctx.model && typeof ctx.model === "object" ? ctx.model : undefined;
     const decision = evaluateManagedHandoverThreshold({
-      reading: resolveContextSample(
-        { getContextUsage: () => ctx.getContextUsage(), model: ctx.models?.current() },
-        runtime.now(),
-      ),
+      reading: resolveContextSample({ getContextUsage: () => ctx.getContextUsage(), model }, runtime.now()),
       now: runtime.now(),
-      thresholdTokens: threshold,
+      thresholdTokens: runtime.successionThresholdTokens,
     });
     if (!decision.trigger) return { status: "below-threshold" };
   }
@@ -128,8 +119,7 @@ export function tryArmSuccession(
   }
   if (states.length === 0) return { status: "no-implementations" };
 
-  const agentsDir = runtime.agentsDir ?? DEFAULT_AGENTS_DIR;
-  const scribePath = successionScribePath(agentsDir);
+  const scribePath = successionScribePath(runtime.agentsDir);
   // Arming must not write a chain or an attempt without its scribe (D16).
   if (!existsSync(scribePath)) return { status: "scribe-missing", path: scribePath };
 
@@ -138,10 +128,11 @@ export function tryArmSuccession(
     sessionFile: ctx.sessionManager.getSessionFile() ?? null,
   };
 
+  let chain: string;
   try {
-    let chain = findChainForSession(coordinationDir, supervisor.sessionId);
-    if (chain) {
-      const record = readSuccessionRecord(coordinationDir, chain);
+    const existing = findChainForSession(coordinationDir, supervisor.sessionId);
+    if (existing) {
+      const record = readSuccessionRecord(coordinationDir, existing);
       const attempt = record?.succession;
       // A failed attempt is not retried by the threshold (the Spec excludes
       // automatic retry); `/succession` may replace it. Both may replace an
@@ -150,27 +141,39 @@ export function tryArmSuccession(
         reason === "threshold"
           ? attempt?.state === "claimed" || attempt?.state === "closed"
           : attempt?.state === "failed" || attempt?.state === "claimed" || attempt?.state === "closed";
-      if (attempt && !replaceable) return { status: "in-progress", chain };
+      if (attempt && !replaceable) return { status: "in-progress", chain: existing };
+      chain = existing;
     } else {
       chain = ensureChainForSession({ coordinationDir, supervisor }).chain;
     }
+  } catch (error) {
+    return { status: "failed", message: errorMessage(error) };
+  }
 
-    armSuccession({ coordinationDir, chain, supervisor, reason });
+  // Attach first: an armed attempt must never claim a registry that stayed
+  // legacy. Attach is authority-neutral at term 1, so a later arm refusal
+  // leaves only a harmless chain reference behind.
+  try {
     attachSupervisedRegistries(coordinationDir, states, chain, supervisor.sessionId);
+  } catch (error) {
+    return { status: "failed", message: errorMessage(error) };
+  }
+
+  try {
+    armSuccession({ coordinationDir, chain, supervisor, reason });
     return { status: "armed", chain };
   } catch (error) {
     if (error instanceof CoordinationError && error.code === "conflict") {
-      return { status: "in-progress", chain: findChainForSession(coordinationDir, supervisor.sessionId) };
+      return { status: "in-progress", chain };
     }
     return { status: "failed", message: errorMessage(error) };
   }
 }
 
 /**
- * Best-effort attach of every legacy registry this session supervises. The
- * armed attempt is already the authority, so one registry another writer
- * changed is logged and skipped: its authority is unchanged either way, and
- * `status` reports the legacy fields.
+ * Attach every legacy registry this session supervises, before the armed
+ * attempt is written. Fails closed on the first refusal: the outcome names the
+ * registry so the caller can report it, and no attempt is armed.
  */
 function attachSupervisedRegistries(
   coordinationDir: string,
@@ -188,8 +191,10 @@ function attachSupervisedRegistries(
         supervisorSessionId,
       });
     } catch (error) {
-      console.error(
-        `[omp-automative-subagents] succession attach skipped registry ${state.implementationId}: ${errorMessage(error)}`,
+      throw new CoordinationError(
+        "conflict",
+        `Registry "${state.implementationId}" could not attach to chain "${chain}": ${errorMessage(error)}`,
+        { recoverable: false },
       );
     }
   }
@@ -202,7 +207,7 @@ function notifyMissingScribeOnce(ctx: ExtensionContext, path: string): void {
   const key = sessionKey(ctx);
   if (scribeNotified.has(key)) return;
   scribeNotified.add(key);
-  ctx.ui?.notify(
+  ctx.ui.notify(
     `Succession was not armed: the succession scribe definition is missing at ${path}. ` +
       "Install it in the agents directory, then arm again.",
     "error",
@@ -258,7 +263,7 @@ export const checkSuccessionWaiting: SupervisorTickCheck = ({ ctx, runtime, key 
     const noticeKey = [key, armed.chain, attempt.fromTerm, attempt.updatedAt, reason.id, severity].join("\u0000");
     if (waitingNotified.has(noticeKey)) continue;
     waitingNotified.add(noticeKey);
-    ctx.ui?.notify(
+    ctx.ui.notify(
       `Succession is armed and ${reason.text} (armed for ${age}). Nothing beyond arming has run; ` +
         "the next step waits for the quiet point.",
       severity,

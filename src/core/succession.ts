@@ -29,6 +29,13 @@ import { acquireLock, type LockTarget } from "./lock.ts";
 
 export type SuccessionState = "armed" | "preparing" | "briefing" | "launching" | "claimed" | "closed" | "failed";
 
+/**
+ * Default supervisor-succession threshold in estimated current context tokens.
+ * Unset or invalid `OMP_SUCCESSION_THRESHOLD_TOKENS` keeps it; `extension.ts`
+ * exports it under the ticket's public name.
+ */
+export const DEFAULT_SUCCESSION_THRESHOLD_TOKENS = 127_000;
+
 export interface SupervisorTerm {
   term: number; // 1-based, advanced only by a claim
   sessionId: string;

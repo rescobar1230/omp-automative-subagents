@@ -9,16 +9,21 @@
  * the harness's temp agents directory.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
 
 import {
+  attachSupervisorChain,
+  CoordinationError,
+  coordinationPaths,
   establishImplementation,
   ownerFromInput,
   readImplementation,
 } from "../../src/core/coordination.ts";
 import {
+  armSuccession,
+  createChain,
   findChainForSession,
   mutateSuccessionRecord,
   readSuccessionRecord,
@@ -39,20 +44,18 @@ const THRESHOLD = 127_000;
 
 const harnesses: Harness[] = [];
 
-async function setup(
-  options: HarnessOptions = {},
+function establishLegacy(
+  h: Harness,
+  supervisor: FakeSession,
+  owner: FakeSession,
+  implementation: string = IMPL,
   ownerAgent: string = OWNER_AGENT,
-): Promise<{ h: Harness; main: FakeSession; owner: FakeSession; otherMain: FakeSession }> {
-  const h = await createHarness(options);
-  harnesses.push(h);
-  const main = await h.addSession({ id: "main", kind: "main" });
-  const otherMain = await h.addSession({ id: "other-main", kind: "main" });
-  const owner = await h.addSession({ id: "Owner", kind: "sub", parent: main, agentName: ownerAgent });
+): void {
   establishImplementation({
     coordinationDir: h.coordinationDir,
-    implementationId: IMPL,
-    supervisorSessionId: main.sessionId,
-    supervisorSessionFile: main.sessionFile,
+    implementationId: implementation,
+    supervisorSessionId: supervisor.sessionId,
+    supervisorSessionFile: supervisor.sessionFile,
     owner: ownerFromInput(
       {
         generation: 1,
@@ -71,6 +74,18 @@ async function setup(
       Date.now(),
     ),
   });
+}
+
+async function setup(
+  options: HarnessOptions = {},
+  ownerAgent: string = OWNER_AGENT,
+): Promise<{ h: Harness; main: FakeSession; owner: FakeSession; otherMain: FakeSession }> {
+  const h = await createHarness(options);
+  harnesses.push(h);
+  const main = await h.addSession({ id: "main", kind: "main" });
+  const otherMain = await h.addSession({ id: "other-main", kind: "main" });
+  const owner = await h.addSession({ id: "Owner", kind: "sub", parent: main, agentName: ownerAgent });
+  establishLegacy(h, main, owner, IMPL, ownerAgent);
   return { h, main, owner, otherMain };
 }
 
@@ -185,17 +200,21 @@ describe("arming supervisor succession", () => {
     const { h, main } = await setup();
     installScribe(h);
     setContext(main, THRESHOLD);
+    const armedNotBefore = Date.now();
     await main.fire("turn_end", {});
+    const armedNotAfter = Date.now();
 
     const record = recordOf(h, main);
     assert.equal(record.current.term, 1);
     assert.equal(record.current.sessionId, main.sessionId);
-    assert.deepEqual(record.succession, {
-      state: "armed",
-      fromTerm: 1,
-      tokenDigest: null,
-      updatedAt: record.succession?.updatedAt,
-    });
+    assert.ok(record.succession);
+    assert.equal(record.succession.state, "armed");
+    assert.equal(record.succession.fromTerm, 1);
+    assert.equal(record.succession.tokenDigest, null);
+    assert.ok(
+      record.succession.updatedAt >= armedNotBefore && record.succession.updatedAt <= armedNotAfter,
+      `armed updatedAt ${record.succession.updatedAt} is the harness clock between ${armedNotBefore} and ${armedNotAfter}`,
+    );
     assert.deepEqual(chainRecords(h), [record.chain]);
   });
 
@@ -285,29 +304,64 @@ describe("arming supervisor succession", () => {
     assert.equal(details(refusedMandate).code, "forbidden", text(refusedMandate));
   });
 
+  test("an attach refusal leaves no armed attempt and names the registry (story 27)", async () => {
+    const { h, main, owner } = await setup();
+    installScribe(h);
+    establishLegacy(h, main, owner, "impl-2");
+    const blocked = coordinationPaths(h.coordinationDir, "impl-2").implementationDir;
+    setContext(main, THRESHOLD);
+    // A read-only registry directory makes the attach's locked write fail.
+    chmodSync(blocked, 0o555);
+    try {
+      await main.fire("turn_end", {});
+    } finally {
+      chmodSync(blocked, 0o755);
+    }
+
+    const chain = chainOf(h, main);
+    assert.equal(readSuccessionRecord(h.coordinationDir, chain)?.succession, null, "no armed attempt");
+    assert.equal(readImplementation(h.coordinationDir, IMPL)?.supervisorChain, chain, "the earlier registry attached");
+    assert.equal(readImplementation(h.coordinationDir, "impl-2")?.supervisorChain, null, "the refused registry stayed legacy");
+    assert.equal(main.notifies.length, 0, "the threshold path logs the refusal instead of notifying");
+  });
+
   test("the waiting warning grows from info to warning to error without repeating a severity (story 10)", async () => {
     const { h, main } = await setup();
     installScribe(h);
     setContext(main, THRESHOLD);
     await main.fire("turn_end", {});
     const chain = chainOf(h, main);
+    const types = () => warnings(main).map((notice) => notice.type);
 
     main.tick();
-    assert.deepEqual(warnings(main).map((notice) => notice.type), ["info"]);
+    assert.deepEqual(types(), ["info"]);
     main.tick();
-    assert.deepEqual(warnings(main).map((notice) => notice.type), ["info"], "no repeat at info");
+    assert.deepEqual(types(), ["info"], "no repeat at info");
 
-    backdateArmedAttempt(h, chain, 6 * 60_000);
+    // Just under 5 minutes armed stays info.
+    backdateArmedAttempt(h, chain, 5 * 60_000 - 1_000);
     main.tick();
-    assert.deepEqual(warnings(main).map((notice) => notice.type), ["info", "warning"]);
+    assert.equal(types().at(-1), "info", "just under 5 minutes stays info");
+    const atInfo = types().length;
     main.tick();
-    assert.deepEqual(warnings(main).map((notice) => notice.type), ["info", "warning"], "no repeat at warning");
+    assert.equal(types().length, atInfo, "no repeat at the same severity");
 
-    backdateArmedAttempt(h, chain, 16 * 60_000);
+    // Exactly 5 minutes armed escalates to warning.
+    backdateArmedAttempt(h, chain, 5 * 60_000);
     main.tick();
-    assert.deepEqual(warnings(main).map((notice) => notice.type), ["info", "warning", "error"]);
+    assert.equal(types().at(-1), "warning", "5 minutes armed warns");
+    const atWarning = types().length;
     main.tick();
-    assert.deepEqual(warnings(main).map((notice) => notice.type), ["info", "warning", "error"], "no repeat at error");
+    assert.equal(types().length, atWarning, "no repeat at warning");
+
+    // Exactly 15 minutes armed escalates to error.
+    backdateArmedAttempt(h, chain, 15 * 60_000);
+    main.tick();
+    assert.equal(types().at(-1), "error", "15 minutes armed errors");
+    const atError = types().length;
+    main.tick();
+    assert.equal(types().length, atError, "no repeat at error");
+
     assert.ok(warnings(main).every((notice) => /quiet point/.test(notice.message)));
   });
 
@@ -321,6 +375,16 @@ describe("arming supervisor succession", () => {
     assert.equal(main.notifies.length, 1);
     assert.equal(main.notifies[0]!.type, "info");
     assert.match(main.notifies[0]!.message, /quiet point/);
+  });
+
+  test("/succession with the scribe missing writes nothing and names the file (D16)", async () => {
+    const { h, main } = await setup();
+    await main.runCommand("succession");
+
+    assert.deepEqual(chainRecords(h), [], "nothing was written");
+    const errors = main.notifies.filter((notice) => notice.type === "error");
+    assert.equal(errors.length, 1);
+    assert.match(errors[0]!.message, new RegExp(successionScribePath(h.agentsDir).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   });
 
   test("/succession refuses with a notice when the session supervises nothing (story 12)", async () => {
@@ -378,5 +442,116 @@ describe("arming supervisor succession", () => {
 
     await main.runCommand("succession");
     assert.equal(readSuccessionRecord(h.coordinationDir, chain)?.succession?.state, "armed");
+  });
+});
+
+describe("succession core rules (D3)", () => {
+  const supervisorA = { sessionId: "session-a", sessionFile: "/tmp/a.jsonl" };
+  const supervisorB = { sessionId: "session-b", sessionFile: "/tmp/b.jsonl" };
+
+  async function chainFor(supervisor = supervisorA): Promise<{ h: Harness; chain: string }> {
+    const h = await createHarness();
+    harnesses.push(h);
+    const chain = createChain({ coordinationDir: h.coordinationDir, supervisor }).chain;
+    return { h, chain };
+  }
+
+  function isCoordinationError(code: string) {
+    return (error: unknown) => error instanceof CoordinationError && error.code === code;
+  }
+
+  test("armSuccession refuses a non-current term and writes nothing", async () => {
+    const { h, chain } = await chainFor();
+    const before = readSuccessionRecord(h.coordinationDir, chain);
+    assert.ok(before);
+    assert.throws(
+      () => armSuccession({ coordinationDir: h.coordinationDir, chain, supervisor: supervisorB, reason: "threshold" }),
+      isCoordinationError("forbidden"),
+    );
+    const after = readSuccessionRecord(h.coordinationDir, chain);
+    assert.equal(after?.revision, before.revision, "a refusal writes nothing");
+    assert.equal(after?.succession, null);
+  });
+
+  test("armSuccession refuses every in-progress state and writes nothing", async () => {
+    const { h, chain } = await chainFor();
+    for (const state of ["armed", "preparing", "briefing", "launching"] as const) {
+      mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => ({
+        result: undefined,
+        record: { ...record, succession: { state, fromTerm: 1, tokenDigest: null, updatedAt: Date.now() } },
+      }));
+      const before = readSuccessionRecord(h.coordinationDir, chain);
+      assert.ok(before);
+      assert.throws(
+        () => armSuccession({ coordinationDir: h.coordinationDir, chain, supervisor: supervisorA, reason: "command" }),
+        isCoordinationError("conflict"),
+        state,
+      );
+      const after = readSuccessionRecord(h.coordinationDir, chain);
+      assert.equal(after?.revision, before.revision, `${state} refusal writes nothing`);
+      assert.equal(after?.succession?.state, state);
+    }
+  });
+
+  test("armSuccession replaces a claimed or closed attempt", async () => {
+    const { h, chain } = await chainFor();
+    for (const state of ["claimed", "closed"] as const) {
+      mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => ({
+        result: undefined,
+        record: { ...record, succession: { state, fromTerm: 1, tokenDigest: null, updatedAt: Date.now() } },
+      }));
+      const armed = armSuccession({
+        coordinationDir: h.coordinationDir,
+        chain,
+        supervisor: supervisorA,
+        reason: "command",
+      });
+      assert.equal(armed.succession?.state, "armed", `${state} is replaced`);
+      const after = readSuccessionRecord(h.coordinationDir, chain);
+      assert.equal(after?.succession?.state, "armed");
+      assert.equal(after?.succession?.fromTerm, 1);
+      assert.equal(after?.succession?.tokenDigest, null);
+    }
+  });
+
+  test("attachSupervisorChain refuses an already-chained registry and another session's registry", async () => {
+    const { h, main, owner, otherMain } = await setup();
+    const chainA = createChain({
+      coordinationDir: h.coordinationDir,
+      supervisor: { sessionId: main.sessionId, sessionFile: main.sessionFile },
+    }).chain;
+    attachSupervisorChain({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      chain: chainA,
+      supervisorSessionId: main.sessionId,
+    });
+    const chainB = createChain({
+      coordinationDir: h.coordinationDir,
+      supervisor: { sessionId: otherMain.sessionId, sessionFile: otherMain.sessionFile },
+    }).chain;
+    assert.throws(
+      () =>
+        attachSupervisorChain({
+          coordinationDir: h.coordinationDir,
+          implementationId: IMPL,
+          chain: chainB,
+          supervisorSessionId: main.sessionId,
+        }),
+      isCoordinationError("conflict"),
+    );
+
+    establishLegacy(h, main, owner, "impl-2");
+    assert.throws(
+      () =>
+        attachSupervisorChain({
+          coordinationDir: h.coordinationDir,
+          implementationId: "impl-2",
+          chain: chainA,
+          supervisorSessionId: otherMain.sessionId,
+        }),
+      isCoordinationError("forbidden"),
+    );
+    assert.equal(readImplementation(h.coordinationDir, "impl-2")?.supervisorChain, null);
   });
 });

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { CONTEXT_HANDOVER_TOKENS } from "../core/context-policy.ts";
 import { defaultCoordinationDir } from "../core/coordination.ts";
 import type { OwnerIdentity } from "../core/owner-identity.ts";
+import { DEFAULT_SUCCESSION_THRESHOLD_TOKENS } from "../core/succession.ts";
 import { ACTIONS, actions, ownerTools, type Action, type ActionHandler, type OwnerTool } from "./actions/index.ts";
 import { runSuccessionCommand, SUCCESSION_COMMAND } from "./commands/succession.ts";
 import type {
@@ -19,7 +20,6 @@ import type {
 } from "./host.ts";
 import { SUBAGENT_LIFECYCLE_CHANNEL } from "./host.ts";
 import { hooks, lifecycle, type HookHandler } from "./hooks/index.ts";
-import { DEFAULT_SUCCESSION_THRESHOLD_TOKENS } from "./hooks/succession-watch.ts";
 import { errorMessage, errorResult, refusal } from "./results.ts";
 import {
   SUBAGENT_ADOPT_PARAMETERS,
@@ -104,12 +104,11 @@ export interface Runtime {
   handoverThresholdTokens: number;
   /**
    * Current context tokens at which the supervisor arms succession; `null`
-   * turns succession off. Optional only so a hand-built test runtime that never
-   * watches succession stays assignable; `register` always sets it.
+   * turns succession off.
    */
-  successionThresholdTokens?: number | null;
+  successionThresholdTokens: number | null;
   /** Agents directory the succession watch reads the scribe definition from. */
-  agentsDir?: string;
+  agentsDir: string;
   now: () => number;
   /** This session's `pi.sendMessage`; hooks deliver messages into their own session only. */
   sendMessage: ExtensionAPI["sendMessage"];
@@ -229,7 +228,7 @@ function register(
       runtime ? runHooks(name, event, ctx, runtime) : undefined) as never);
   }
 
-  pi.registerCommand?.(SUCCESSION_COMMAND, {
+  pi.registerCommand(SUCCESSION_COMMAND, {
     description: "Arm supervisor succession now (still waits for the quiet point).",
     handler: (_args, ctx) => {
       if (!runtime) return;

@@ -2800,13 +2800,14 @@ export function readImplementation(
  * Attach one legacy registry to its supervisor's chain (Spec "Chain reference
  * and migration", story 27).
  *
- * Runs under the registry's own lock, after the chain's `armed` attempt is
- * written. The attempt is the single authority that succession is pending, so
- * the attach never races the arm decision; a registry another writer already
- * chained, or one whose establishment evidence names another session, refuses
- * instead of overwriting authority. The chain's term 1 names the same session
- * and session file, so the resolver returns the same identity before and after;
- * `supervisorSessionId`/`supervisorSessionFile` stay as establishment evidence.
+ * This runs BEFORE the chain's `armed` attempt is written: arming must fail
+ * closed if any supervised registry cannot attach, so no attempt ever claims a
+ * registry that stayed legacy. It runs under the registry's own lock; a
+ * registry another writer already chained, or one whose establishment evidence
+ * names another session, refuses instead of overwriting authority. The chain's
+ * term 1 names the same session and session file, so attaching changes no
+ * authority; `supervisorSessionId`/`supervisorSessionFile` stay as
+ * establishment evidence.
  */
 export function attachSupervisorChain(params: {
   coordinationDir: string;
