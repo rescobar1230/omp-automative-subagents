@@ -13,6 +13,7 @@ import {
   isExecutionFenced,
   type ImplementationState,
 } from "../../core/coordination.ts";
+import { settleSuccessionOwed } from "../../core/succession.ts";
 import { projectStatus } from "../../core/projection.ts";
 import { ownerAgentTarget } from "../caller.ts";
 import { markResultsDelivered } from "../delivery.ts";
@@ -55,6 +56,14 @@ export function performCancel(
     isSubagentProcess: false,
     handoverId,
   });
+  if (cancelled.supervisorChain != null) {
+    settleSuccessionOwed({
+      coordinationDir: cancelled.coordinationDir,
+      chain: cancelled.supervisorChain,
+      implementationId: cancelled.implementationId,
+      handoverId,
+    });
+  }
   // The restored lease may deliver again unless stopped or exited (delivery.ts).
   markResultsDelivered(cancelled);
   const owner = cancelled.owner;

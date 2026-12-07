@@ -59,6 +59,15 @@ export interface SuccessionAttempt {
   reason: "threshold" | "command";
   /** When the attempt entered `preparing`; the ready timeout runs from it. */
   preparedAt: number | null;
+  /** `runtime.now()` when the launch issued the token; the claim deadline runs from it. */
+  launchedAt: number | null;
+  /**
+   * The tmux pane this attempt launched the fresh supervisor in, from the old
+   * session's `$TMUX_PANE`. The old session kills that pane after the claim.
+   */
+  pane: string | null;
+  /** Handovers the claimed supervisor still owes a commit for; closed when empty. */
+  owed: Array<{ implementationId: string; handoverId: string }>;
   /** Handovers this attempt prepared; never a handover another attempt or actor owns. */
   handovers: SuccessionPreparedHandover[];
   /** Implementation ids that transfer supervisor identity only (stopped or no live owner). */
@@ -112,6 +121,13 @@ const TOKEN_SECRET_LENGTH = 43;
 const TOKEN_SECRET_RE = new RegExp(`^[A-Za-z0-9_-]{${TOKEN_SECRET_LENGTH}}$`);
 /** Index of supervisor session id digest to the chain it heads; not a chain. */
 const SESSION_INDEX_DIR = "by-session";
+/**
+ * The fresh supervisor must claim within this time of `split-window`
+ * (Spec #44 "Timeouts", decision D9). Measured from the attempt's `launchedAt`;
+ * a claim at or past it is refused with no state change.
+ */
+export const SUCCESSION_CLAIM_TIMEOUT_MS = 120_000;
+
 const SUCCESSION_STATES: readonly SuccessionState[] = [
   "armed",
   "preparing",
@@ -252,6 +268,31 @@ function validateAttempt(value: unknown): SuccessionAttempt | null {
   if (preparedAt !== null && (typeof preparedAt !== "number" || !Number.isFinite(preparedAt))) {
     throw corrupt("succession preparedAt is invalid");
   }
+  const launchedAt = attempt.launchedAt ?? null;
+  if (launchedAt !== null && (typeof launchedAt !== "number" || !Number.isFinite(launchedAt))) {
+    throw corrupt("succession launchedAt is invalid");
+  }
+  const pane = attempt.pane ?? null;
+  if (pane !== null && (typeof pane !== "string" || !pane.trim())) {
+    throw corrupt("succession pane is invalid");
+  }
+  const owedValue = attempt.owed ?? [];
+  if (!Array.isArray(owedValue)) throw corrupt("succession owed commits are not an array");
+  const owed: SuccessionAttempt["owed"] = owedValue.map((entry) => {
+    if (entry == null || typeof entry !== "object" || Array.isArray(entry)) {
+      throw corrupt("succession owed commit is not an object");
+    }
+    const record = entry as Record<string, unknown>;
+    for (const field of ["implementationId", "handoverId"] as const) {
+      if (typeof record[field] !== "string" || !(record[field] as string).trim()) {
+        throw corrupt(`succession owed commit ${field} is invalid`);
+      }
+    }
+    return {
+      implementationId: record.implementationId as string,
+      handoverId: record.handoverId as string,
+    };
+  });
   const handoversValue = attempt.handovers ?? [];
   if (!Array.isArray(handoversValue)) throw corrupt("succession handovers are not an array");
   const handovers: SuccessionPreparedHandover[] = handoversValue.map((entry) => {
@@ -289,6 +330,9 @@ function validateAttempt(value: unknown): SuccessionAttempt | null {
     updatedAt: attempt.updatedAt as number,
     reason,
     preparedAt,
+    launchedAt,
+    pane,
+    owed,
     handovers,
     identityOnly: identityOnlyValue as string[],
     failure,
@@ -501,6 +545,25 @@ export function findChainForSession(
 }
 
 /**
+ * The chain in which `sessionId` was superseded by a claim. Unlike
+ * `findChainForSession` this keeps naming the chain after authority moved, so
+ * the old supervisor's poll can kill its pane. A session that still heads the
+ * chain, or that no record lists as superseded, is not returned.
+ */
+export function findChainForSupersededSession(
+  coordinationDir: string,
+  sessionId: string,
+  io: CoordinationIo = nodeCoordinationIo,
+): string | null {
+  if (typeof sessionId !== "string" || !sessionId.trim()) return null;
+  const chain = readSessionIndex(coordinationDir, sessionId, io);
+  if (!chain) return null;
+  const record = requireRecord(coordinationDir, chain, io);
+  if (record.current.sessionId === sessionId) return null;
+  return record.supersededSessionIds.includes(sessionId) ? chain : null;
+}
+
+/**
  * Whether a claim superseded this session's term in any chain. `establish` of a
  * new implementation has no registry to resolve, so this history is its only
  * authority evidence (story 38). A session that is some chain's current term is
@@ -615,6 +678,10 @@ export function issueSuccessionToken(params: {
   coordinationDir: string;
   chain: string;
   supervisor: SupervisorIdentity;
+  /** `runtime.now()` at the launch; the claim deadline runs from it. */
+  launchedAt?: number | null;
+  /** The old session's `$TMUX_PANE`: the pane the launch split from and later kills. */
+  pane?: string | null;
   io?: CoordinationIo;
 }): { token: string; record: SuccessionRecord } {
   const io = params.io ?? nodeCoordinationIo;
@@ -643,6 +710,13 @@ export function issueSuccessionToken(params: {
           updatedAt: io.now(),
           reason: previous?.reason ?? "command",
           preparedAt: previous?.preparedAt ?? null,
+          launchedAt: params.launchedAt ?? null,
+          pane: params.pane ?? null,
+          // The claim's owed commits are exactly the handovers the brief froze.
+          owed: (previous?.handovers ?? []).map(({ implementationId, handoverId }) => ({
+            implementationId,
+            handoverId,
+          })),
           handovers: previous?.handovers ?? [],
           identityOnly: previous?.identityOnly ?? [],
           failure: previous?.failure ?? null,
@@ -711,6 +785,19 @@ export function claimSuccession(params: {
           { recoverable: false },
         );
       }
+      // D9: the deadline runs from `split-window`. A late claim must not move
+      // authority, so it is refused before any write.
+      if (
+        attempt.launchedAt !== null &&
+        io.now() - attempt.launchedAt >= SUCCESSION_CLAIM_TIMEOUT_MS
+      ) {
+        throw new CoordinationError(
+          "conflict",
+          `The succession token for chain "${chain}" expired: no claim arrived within ` +
+            `${Math.round(SUCCESSION_CLAIM_TIMEOUT_MS / 1000)} s of its launch.`,
+          { recoverable: false },
+        );
+      }
       // D13: one supervisor heads one chain. A claimant that already heads a
       // chain, this one included, would otherwise split authority across two.
       if (record.current.sessionId === claimant.sessionId) {
@@ -740,10 +827,59 @@ export function claimSuccession(params: {
           sessionFile: claimant.sessionFile,
           startedAt: now,
         },
-        succession: { ...attempt, state: "claimed", updatedAt: now },
+        // A launched succession that froze no handover owes no commit, so it is
+        // complete the moment the claim lands (D17).
+        succession: {
+          ...attempt,
+          state: attempt.launchedAt !== null && attempt.owed.length === 0 ? "closed" : "claimed",
+          updatedAt: now,
+        },
         supersededSessionIds,
       };
       return { result: next, record: next };
+    },
+    { io },
+  );
+}
+
+/**
+ * Remove one settled owed commit: the handover was committed or cancelled.
+ * Returns false, writing nothing, when the chain has no such owed entry. When
+ * the last entry of a `claimed` attempt is removed the record moves to
+ * `closed` (D17); `closed` is the durable proof that nothing is owed.
+ */
+export function settleSuccessionOwed(params: {
+  coordinationDir: string;
+  chain: string;
+  implementationId: string;
+  handoverId: string;
+  io?: CoordinationIo;
+}): boolean {
+  const io = params.io ?? nodeCoordinationIo;
+  if (!readSuccessionRecord(params.coordinationDir, params.chain, io)) return false;
+  return mutateSuccessionRecord<boolean>(
+    params.coordinationDir,
+    params.chain,
+    (record) => {
+      const attempt = record.succession;
+      if (!attempt) return { result: false };
+      const index = attempt.owed.findIndex(
+        (entry) =>
+          entry.implementationId === params.implementationId && entry.handoverId === params.handoverId,
+      );
+      if (index < 0) return { result: false };
+      const owed = attempt.owed.filter((_, at) => at !== index);
+      return {
+        result: true,
+        record: {
+          ...record,
+          succession: {
+            ...attempt,
+            owed,
+            state: attempt.state === "claimed" && owed.length === 0 ? "closed" : attempt.state,
+          },
+        },
+      };
     },
     { io },
   );
@@ -807,6 +943,9 @@ export function armSuccession(params: {
           updatedAt: io.now(),
           reason: params.reason,
           preparedAt: null,
+          launchedAt: null,
+          pane: null,
+          owed: [],
           handovers: [],
           identityOnly: [],
           failure: null,

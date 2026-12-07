@@ -30,10 +30,12 @@ import {
   ensureChainForSession,
   failSuccession,
   findChainForSession,
+  findChainForSupersededSession,
   issueSuccessionToken,
   readSuccessionRecord,
   resolveSupervisor,
   mutateSuccessionRecord,
+  settleSuccessionOwed,
   successionChainDir,
   successionTermDir,
   type SuccessionRecord,
@@ -455,6 +457,9 @@ describe("succession record", () => {
               state: "preparing",
               reason: "command",
               preparedAt,
+              launchedAt: null,
+              pane: null,
+              owed: [],
               handovers,
               identityOnly: ["impl-3"],
               failure: null,
@@ -504,6 +509,177 @@ describe("succession record", () => {
       assert.deepEqual(failed.succession?.identityOnly, ["impl-3"]);
       assert.deepEqual(failed.succession?.steps, ["prepare", "checkpoint"]);
       assert.deepEqual(readSuccessionRecord(coordinationDir, created.chain, io)?.succession, failed.succession);
+    });
+  });
+
+  it("removes each owed handover on settlement, names the superseded session, and closes when none remain (D17)", async () => {
+    await withTempDir("core-succession-owed", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
+      const fresh: SupervisorIdentity = { sessionId: "session-fresh", sessionFile: null };
+      const created = createChain({ coordinationDir, supervisor: alice, io });
+      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", io });
+      mutateSuccessionRecord<void>(
+        coordinationDir,
+        created.chain,
+        (record) => {
+          assert.ok(record.succession);
+          return {
+            result: undefined,
+            record: {
+              ...record,
+              succession: {
+                ...record.succession,
+                handovers: [
+                  { implementationId: "impl-1", handoverId: "handover-1", owner: "OwnerOne" },
+                  { implementationId: "impl-2", handoverId: "handover-2", owner: "OwnerTwo" },
+                ],
+              },
+            },
+          };
+        },
+        { io },
+      );
+      const { token, record: launched } = issueSuccessionToken({
+        coordinationDir,
+        chain: created.chain,
+        supervisor: alice,
+        launchedAt: io.now(),
+        pane: "%3",
+        io,
+      });
+      assert.deepEqual(launched.succession?.owed, [
+        { implementationId: "impl-1", handoverId: "handover-1" },
+        { implementationId: "impl-2", handoverId: "handover-2" },
+      ]);
+
+      const claimed = claimSuccession({
+        coordinationDir,
+        token,
+        claimant: fresh,
+        io,
+      });
+      assert.equal(claimed.succession?.state, "claimed");
+      assert.equal(findChainForSession(coordinationDir, alice.sessionId, io), null);
+      assert.equal(findChainForSupersededSession(coordinationDir, alice.sessionId, io), created.chain);
+      assert.equal(findChainForSupersededSession(coordinationDir, fresh.sessionId, io), null);
+
+      assert.equal(
+        settleSuccessionOwed({
+          coordinationDir,
+          chain: created.chain,
+          implementationId: "impl-1",
+          handoverId: "handover-1",
+          io,
+        }),
+        true,
+      );
+      const afterFirst = readSuccessionRecord(coordinationDir, created.chain, io);
+      assert.deepEqual(afterFirst?.succession?.owed, [{ implementationId: "impl-2", handoverId: "handover-2" }]);
+      assert.equal(afterFirst?.succession?.state, "claimed", "one owed commit still keeps the attempt open");
+
+      assert.equal(
+        settleSuccessionOwed({
+          coordinationDir,
+          chain: created.chain,
+          implementationId: "impl-1",
+          handoverId: "handover-1",
+          io,
+        }),
+        false,
+        "a handover already settled writes nothing",
+      );
+      assert.equal(readSuccessionRecord(coordinationDir, created.chain, io)?.revision, afterFirst?.revision);
+
+      assert.equal(
+        settleSuccessionOwed({
+          coordinationDir,
+          chain: created.chain,
+          implementationId: "impl-2",
+          handoverId: "handover-2",
+          io,
+        }),
+        true,
+      );
+      const closed = readSuccessionRecord(coordinationDir, created.chain, io);
+      assert.deepEqual(closed?.succession?.owed, []);
+      assert.equal(closed?.succession?.state, "closed", "the record closes when nothing is owed");
+    });
+  });
+
+  it("refuses a claim at or past the 120 s launch deadline and accepts one just before (D9)", async () => {
+    await withTempDir("core-succession-claim-deadline", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
+      const bob: SupervisorIdentity = { sessionId: "session-bob", sessionFile: null };
+      const earlyClaimant: SupervisorIdentity = { sessionId: "session-early", sessionFile: null };
+      const lateClaimant: SupervisorIdentity = { sessionId: "session-late", sessionFile: null };
+      const early = createChain({ coordinationDir, supervisor: alice, io });
+      const late = createChain({ coordinationDir, supervisor: bob, io });
+      for (const [chain, supervisor] of [
+        [early.chain, alice],
+        [late.chain, bob],
+      ] as const) {
+        armSuccession({ coordinationDir, chain, supervisor, reason: "command", io });
+        mutateSuccessionRecord<void>(
+          coordinationDir,
+          chain,
+          (record) => {
+            assert.ok(record.succession);
+            return {
+              result: undefined,
+              record: {
+                ...record,
+                succession: {
+                  ...record.succession,
+                  handovers: [{ implementationId: `impl-${chain}`, handoverId: `handover-${chain}`, owner: "Owner" }],
+                },
+              },
+            };
+          },
+          { io },
+        );
+      }
+      const launchedAt = io.now();
+      const { token: earlyToken } = issueSuccessionToken({
+        coordinationDir,
+        chain: early.chain,
+        supervisor: alice,
+        launchedAt,
+        pane: "%1",
+        io,
+      });
+      const { token: lateToken } = issueSuccessionToken({
+        coordinationDir,
+        chain: late.chain,
+        supervisor: bob,
+        launchedAt,
+        pane: "%2",
+        io,
+      });
+      const lateBefore = readSuccessionRecord(coordinationDir, late.chain, io);
+      assert.ok(lateBefore);
+
+      clock.advance(120_000 - 1);
+      const claimed = claimSuccession({ coordinationDir, token: earlyToken, claimant: earlyClaimant, io });
+      assert.equal(claimed.succession?.state, "claimed");
+      assert.equal(claimed.succession?.owed.length, 1, "the launched attempt carries its owed commits");
+
+      clock.advance(1);
+      const error = expectError(
+        () => claimSuccession({ coordinationDir, token: lateToken, claimant: lateClaimant, io }),
+        "conflict",
+      );
+      assert.match(error.message, /120|expired|deadline/i);
+      assert.deepEqual(
+        readSuccessionRecord(coordinationDir, late.chain, io),
+        lateBefore,
+        "a claim at the deadline writes nothing",
+      );
     });
   });
 

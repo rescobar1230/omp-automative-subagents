@@ -24,6 +24,7 @@ import {
   ownerFromInput,
   type ImplementationState,
 } from "../../core/coordination.ts";
+import { settleSuccessionOwed } from "../../core/succession.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
 import { ownerQuiescence } from "../quiescence.ts";
@@ -202,6 +203,14 @@ export function commitPreparedHandover(state: ImplementationState, ctx: Extensio
       committedAt: runtime.now(),
       usedAt: null,
     });
+    if (committed.supervisorChain != null) {
+      settleSuccessionOwed({
+        coordinationDir,
+        chain: committed.supervisorChain,
+        implementationId: committed.implementationId,
+        handoverId: handover.id,
+      });
+    }
     const taskCall = { agent: old.agent, task: freshOwnerTask(committed, token) };
     return {
       content: [
