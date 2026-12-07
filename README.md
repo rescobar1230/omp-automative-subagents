@@ -6,10 +6,11 @@ omp port of the managed-orchestration extension from [`rescobar1230/pi-automativ
 - a durable stop that fences the owner's tools and accounts for every worker;
 - an explicit restart against a renewed mandate;
 - a handover from a tired owner to a fresh one (prepare → ready → commit → adopt), which also fires automatically when an allowlisted owner's context reaches 127,000 tokens (by default);
+- a succession from a tired supervisor to a fresh main session, which keeps supervisor authority over the same implementations and hands each running owner to a fresh generation;
 - candidate-bound check, review and acceptance evidence;
 - context-pressure warnings from each subagent to its direct parent.
 
-State lives in a file registry under `~/.omp/agent/coordination/implementations/<id>/`, so it survives reloads and restarts. The design and every difference from pi are in [`docs/port-plan.md`](docs/port-plan.md). The live rehearsal against real omp is recorded in [`docs/verification/`](docs/verification/).
+State lives in a file registry under `~/.omp/agent/coordination/implementations/<id>/`, so it survives reloads and restarts. Supervisor authority lives separately in a succession record under `~/.omp/agent/coordination/successions/<chain>/record.json`. The design and every difference from pi are in [`docs/port-plan.md`](docs/port-plan.md). The live rehearsal against real omp is recorded in [`docs/verification/`](docs/verification/).
 
 ## Install
 
@@ -22,11 +23,31 @@ extensions:
 
 For a single run, use `omp -e /home/rigo/projects/omp-automative-subagents` instead.
 
+Load the extension once per process: either from `extensions:` in `config.yml` or with `-e`, never both, because the successor pane loads the configured extensions itself.
+
 omp's default compaction trigger sits far above the default 127,000-token handover threshold (690,000 tokens on 1M-context models), so the managed handover fires first without any per-agent compaction override. Leave `task.agentCompactionThresholdOverrides` unset for the owner agent: an override below the default only makes omp compact the owner earlier.
 
 Automatic handover applies only to the owner agents named in `OMP_AUTOMATIC_HANDOVER_AGENTS` (comma-separated). Unset means `mp-orchestrator`; empty turns it off for every agent.
 
 `OMP_HANDOVER_THRESHOLD_TOKENS` (a positive integer) lowers or raises the 127,000-token trigger, for example to force a handover in a rehearsal. Unset or invalid keeps 127,000.
+
+## Supervisor succession
+
+When the supervisor's own context fills, it can hand authority to a fresh main session and keep supervising the same implementations from there. The extension arms a succession automatically at the threshold, or on demand with `/succession`.
+
+`OMP_SUCCESSION_THRESHOLD_TOKENS` (a positive decimal integer of current context tokens) sets the automatic trigger. Unset, or anything that is not a positive decimal integer (`0`, `-3`, `1e5`, `abc` included), keeps the 127,000-token default. Set but empty or whitespace only turns succession off, so a user can opt out without a code change.
+
+`/succession` arms succession now. A main session only; subagents have no command surface. It ignores the context threshold and the off switch, so a rehearsal or a re-arm after a failure needs no environment change. It still only arms: the successor starts at the next quiet point, when the supervisor's turn has ended and no owner handover, stop delivery, running worker, or unspawned establishment is in flight. A refusal arms nothing and sends one notice: this session supervises no implementation, an attempt is already in progress, the succession scribe is missing, or arming failed (for example, a claimed succession still owes commits, or a succession record write failed).
+
+Install the succession scribe once by copying `agents/succession-scribe.md` from this repository to `~/.omp/agent/agents/`. Without it, `/succession` refuses and names the missing path; the threshold path sends one error notice per session instead of arming.
+
+Succession requires tmux and has no fallback. The launch needs `$TMUX` and `$TMUX_PANE` and fails before any token exists when either is missing. The old supervisor splits its own pane with `tmux split-window`, in the same working directory, forwards every `OMP_*` variable and the CLI extension paths (`-e`), and starts a fresh `omp` whose first prompt carries the single-use succession token. The fresh session claims it with `subagent_claim_succession`. The token is accepted once, within 120 seconds of the split, and only its digest is stored. Because the fresh pane is a new omp process and `--no-extensions` is not forwarded, it loads extensions from the config omp loads there: the user and project config, plus any overlay files named by `PI_CONFIG_FILES` (a platform path-list of `config.yml`-style overlays loaded for that process).
+
+After the claim, the old supervisor kills its own pane, and its session keeps no authority: its tools refuse every implementation mutation. The succession brief is written by the scribe at `successions/<chain>/<term>/brief.md`; the succession record is `successions/<chain>/record.json`.
+
+Succession does not retry or resume by itself. If the fresh process crashes after the claim, run `omp --resume <new supervisor session>` with the session id prefix or the session file. That session id keeps its authority, and `successions/<chain>/record.json` names it in `current.sessionId` and `current.sessionFile`.
+
+The claim lists every handover the fresh supervisor owes a commit. It commits each one with `subagent_handover action=commit` and issues the returned task call, where the fresh owner adopts. Succession never stops an owner. The glossary defines the roles and terms used here: succession, term, supervisor chain, succession brief, succession token and succession scribe.
 
 ## Tools
 
@@ -45,9 +66,13 @@ omp has no API to spawn or message an agent from an extension. Wherever pi sent 
 
 ```mermaid
 sequenceDiagram
-  participant S as Supervisor (main)
+  participant S as Supervisor (term 1)
   participant O as Owner gen 1
+  participant Sc as Succession scribe
+  participant P as tmux pane
+  participant T as Supervisor (term 2)
   participant N as Owner gen 2
+  participant N3 as Owner gen 3
   S->>S: establish → returns task call
   S->>O: task (mp-orchestrator)
   S->>S: mandate
@@ -62,6 +87,20 @@ sequenceDiagram
   S->>N: task (mp-orchestrator)
   N->>N: subagent_adopt, status, reconcile
   S->>S: record check / acceptance
+  S->>S: armed (/succession or threshold)
+  S->>S: quiet point: turn ended, no handover, stop, worker or reservation in flight
+  S->>S: prepare per running owner
+  S->>N: write agent:// (checkpoint request, per owner)
+  N->>S: subagent_ready (per owner)
+  S->>Sc: task (succession brief)
+  Sc->>S: brief.md with the five required sections
+  S->>P: tmux split-window (fresh omp; token in its first prompt)
+  P->>T: omp session_start
+  T->>T: subagent_claim_succession
+  S->>S: old pane killed after the claim
+  T->>T: commit each owed handover
+  T->>N3: task (fresh owner)
+  N3->>T: subagent_adopt, status, reconcile
 ```
 
 Rules that differ from pi, because omp behaves differently:

@@ -29,6 +29,7 @@ import {
   type ImplementationState,
 } from "../../core/coordination.ts";
 import { projectStatus } from "../../core/projection.ts";
+import { settleOwedHandover } from "../../core/succession.ts";
 import type { ExtensionContext } from "../host.ts";
 import { cancelResult, performCancel } from "./cancel.ts";
 import { buildContinuation, continuationStatusText, coordinationErrorResult, ownerLaunchText } from "./continuation.ts";
@@ -160,6 +161,17 @@ function abandon(params: Record<string, unknown>, ctx: ExtensionContext, state: 
     reason: reasonParam(params, "abandoned by supervisor"),
     abandon: true,
   });
+  if (abandoned.supervisorChain != null) {
+    // An abandoned handover can never be committed or cancelled, so it settles
+    // its owed succession commit here. The abandon itself stays durable.
+    settleOwedHandover({
+      coordinationDir: abandoned.coordinationDir,
+      chain: abandoned.supervisorChain,
+      implementationId: abandoned.implementationId,
+      handoverId,
+      action: "abandon",
+    });
+  }
   return {
     content: [
       {

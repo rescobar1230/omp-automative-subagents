@@ -8,9 +8,12 @@ import {
   type ImplementationState,
   type OwnerLease,
 } from "../../core/coordination.ts";
+import { findChainForSession, readSuccessionRecord, type SuccessionState } from "../../core/succession.ts";
+import type { Runtime } from "../extension.ts";
 import type { BlockResult, ExtensionContext, ToolCallEvent } from "../host.ts";
 import { findCallerImplementation } from "../registry.ts";
 import { block, errorMessage } from "../results.ts";
+import { briefPath, findBoundScribe, type BriefingRecord } from "../succession-brief.ts";
 import type { HookHandler } from "./index.ts";
 import { noteRelayClaim } from "./relay-result.ts";
 
@@ -197,12 +200,117 @@ function fenceWorker(call: EffectiveCall, state: ImplementationState, workerId: 
   );
 }
 
+/** Supervisor actions frozen from `preparing` until the attempt is claimed or fails. */
+const SUCCESSION_FROZEN_ACTIONS: Record<string, true> = {
+  establish: true,
+  mandate: true,
+  record: true,
+  stop: true,
+  restart: true,
+  recover: true,
+  commit: true,
+};
+
+/** `prepare`, `cancel`, `status` and `reconcile` deliberately stay open. */
+const SUCCESSION_FROZEN_STATES: Partial<Record<SuccessionState, true>> = {
+  preparing: true,
+  briefing: true,
+  launching: true,
+};
+
+/**
+ * The succession freeze: while this main session's chain is `preparing`,
+ * `briefing` or `launching`, its mutating supervisor actions are refused with a
+ * reason naming the chain and state. Runs before the supervisor early return and
+ * also when no registry is found, so `establish` of a brand-new id is covered.
+ */
+function successionFreeze(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  call: EffectiveCall,
+): BlockResult | undefined {
+  if (ctx.agent.kind !== "main") return undefined;
+  if (call.toolName !== "subagent_handover" || !call.input) return undefined;
+  const action = call.input.action;
+  if (typeof action !== "string" || !Object.hasOwn(SUCCESSION_FROZEN_ACTIONS, action)) return undefined;
+  let state: SuccessionState | null | undefined;
+  let chain: string | null;
+  try {
+    chain = findChainForSession(runtime.coordinationDir, ctx.sessionManager.getSessionId());
+    if (!chain) return undefined;
+    state = readSuccessionRecord(runtime.coordinationDir, chain)?.succession?.state;
+  } catch (error) {
+    return block(`Succession record unreadable; refusing to run tools. ${errorMessage(error)}`);
+  }
+  if (!state || !Object.hasOwn(SUCCESSION_FROZEN_STATES, state)) return undefined;
+  return block(
+    `Succession chain "${chain}" is ${state}: action "${action}" is frozen for the old supervisor until the ` +
+      "succession is claimed or fails. prepare, cancel, status and reconcile stay open.",
+  );
+}
+
+/**
+ * A `succession-scribe` session may read. A bound scribe may `write` its brief
+ * path and nothing else; an unbound one is refused every mutating tool. Every
+ * other mutating tool — `edit`, `bash`, `task`, extension tools, `xd://`
+ * writes — is refused, naming the brief path when one is bound. Gate on the
+ * agent name first so no other session scans the succession records.
+ */
+function fenceScribe(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  call: EffectiveCall,
+): BlockResult | undefined {
+  if (ctx.agent.kind !== "sub" || ctx.agent.name !== "succession-scribe") return undefined;
+  const sessionFile = ctx.sessionManager.getSessionFile();
+  // An unpersisted session has no file to match against a binding: it is
+  // treated exactly like an unbound scribe (read-only only), never fail open.
+  let bound: BriefingRecord | null = null;
+  if (sessionFile) {
+    try {
+      bound = findBoundScribe(runtime.coordinationDir, ctx.agent.id, sessionFile);
+    } catch (error) {
+      return block(`Succession record unreadable; refusing scribe tools. ${errorMessage(error)}`);
+    }
+  }
+  const readOnly = Object.hasOwn(OMP_READ_ONLY_TOOLS, call.toolName);
+  if (!bound) {
+    if (readOnly) return undefined;
+    return block(
+      "This succession-scribe session is not bound to a briefing attempt: read-only tools are available, " +
+        "but every mutating tool is refused. Only the bound scribe may write the succession brief.",
+    );
+  }
+  if (readOnly) return undefined;
+  const allowed = briefPath(
+    runtime.coordinationDir,
+    bound.chain,
+    bound.record.succession?.fromTerm ?? bound.record.current.term,
+  );
+  if (
+    call.toolName === "write" &&
+    typeof call.input?.path === "string" &&
+    resolve(ctx.cwd, call.input.path) === resolve(allowed)
+  ) {
+    return undefined;
+  }
+  return block(
+    `The succession scribe may only write the succession brief at ${allowed}. ` +
+      `Tool "${call.toolName}" is refused for the bound scribe session.`,
+  );
+}
+
 /**
  * Ownership and stop fence for every tool call (pi `index.ts` 5551–5697).
  * Unmanaged sessions and the supervisor pass (invariant 8); an unreadable
  * registry blocks (fail closed).
  */
 export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
+  const call = effectiveCall(event);
+  const frozen = successionFreeze(ctx, runtime, call);
+  if (frozen) return frozen;
+  const scribe = fenceScribe(ctx, runtime, call);
+  if (scribe) return scribe;
   let found;
   try {
     found = findCallerImplementation(ctx, runtime.coordinationDir);
@@ -211,7 +319,6 @@ export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
   }
   if (!found || found.caller === "supervisor") return;
   const { state } = found;
-  const call = effectiveCall(event);
   if (found.caller === "worker") return fenceWorker(call, state, found.workerId ?? "");
 
   // A retired owner holds an older generation: core `canDispatch` refuses it as

@@ -17,10 +17,17 @@ import {
   type ImplementationStatus,
   type OwnerExitDiagnosticsProjection,
 } from "../../core/projection.ts";
+import { readSuccessionRecord } from "../../core/succession.ts";
 import { assertSupervisorSessionFile, classifyCaller } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
-import { buildContinuation, continuationStatusText, coordinationErrorResult, ownerLaunchText } from "./continuation.ts";
+import {
+  buildContinuation,
+  continuationStatusText,
+  coordinationErrorResult,
+  ownerLaunchText,
+  type ContinuationView,
+} from "./continuation.ts";
 import { readPendingEstablishment, type PendingEstablishment } from "./establish.ts";
 
 /** Owner lease states with exact durable identity; exited/paused leases have none. */
@@ -51,6 +58,47 @@ function assertMayInspect(ctx: ExtensionContext, state: ImplementationState): vo
   );
 }
 
+/**
+ * The succession commit this implementation still owes the claimed supervisor,
+ * as one status line. Only a `claimed` attempt owes commits; `closed` means
+ * every one was committed or cancelled.
+ */
+function successionOwedText(state: ImplementationState): string | null {
+  if (state.supervisorChain == null) return null;
+  const attempt = readSuccessionRecord(state.coordinationDir, state.supervisorChain)?.succession;
+  if (attempt?.state !== "claimed") return null;
+  const owed = attempt.owed.find((entry) => entry.implementationId === state.implementationId);
+  return owed ? `succession commit owed (handover ${owed.handoverId})` : null;
+}
+
+function renderImplementationStatus(
+  state: ImplementationState,
+  snapshot: ImplementationStatus,
+  pendingOwner: PendingEstablishment | null,
+  continuation: ContinuationView,
+): string {
+  return (
+    `${handoverStatusText(snapshot, ownerLaunchText(state), pendingOwner, successionOwedText(state))}\n\n` +
+    `${continuationStatusText(continuation)}`
+  );
+}
+
+/**
+ * The `status` text without the caller gate, for the succession snapshots.
+ * `status()` keeps `assertMayInspect`; the snapshot writer is the extension
+ * itself, which supervises every state it snapshots.
+ */
+export function implementationStatusText(state: ImplementationState, worktree: string | null = null): string {
+  return renderImplementationStatus(
+    state,
+    projectStatus(state),
+    state.owner
+      ? null
+      : readPendingEstablishment(state.coordinationDir, state.implementationId, state.generationHighWater),
+    buildContinuation(state, worktree),
+  );
+}
+
 export async function status(
   params: Record<string, unknown>,
   ctx: ExtensionContext,
@@ -72,14 +120,7 @@ export async function status(
       : readPendingEstablishment(runtime.coordinationDir, state.implementationId, state.generationHighWater);
     const continuation = buildContinuation(state, typeof params.worktree === "string" ? params.worktree : null);
     return {
-      content: [
-        {
-          type: "text",
-          text:
-            `${handoverStatusText(snapshot, ownerLaunchText(state), pendingOwner)}\n\n` +
-            `${continuationStatusText(continuation)}`,
-        },
-      ],
+      content: [{ type: "text", text: renderImplementationStatus(state, snapshot, pendingOwner, continuation) }],
       details: { status: "ok", ...snapshot, pendingOwner, continuation },
     };
   } catch (error) {
@@ -116,6 +157,7 @@ function handoverStatusText(
   status: ImplementationStatus,
   launch: string,
   pendingOwner: PendingEstablishment | null,
+  owed: string | null,
 ): string {
   const owner = status.owner
     ? `generation ${status.owner.generation}, ${status.owner.status}, session ${status.owner.sessionFile}`
@@ -150,6 +192,7 @@ function handoverStatusText(
       ? `Owner exit: ${formatOwnerExitDiagnostics(status.owner.exitDiagnostics)}`
       : "",
     `Checkpoint: ${status.checkpointPath ?? "none"}`,
+    owed ?? "",
     `Workers: ${workers}`,
     `Events: ${eventSummary}`,
     accounting

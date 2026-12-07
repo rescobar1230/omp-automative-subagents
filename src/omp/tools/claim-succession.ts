@@ -14,6 +14,7 @@ import { claimSuccession } from "../../core/succession.ts";
 import { coordinationErrorResult } from "../actions/continuation.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
+import { briefPath } from "../succession-brief.ts";
 
 export const claimSuccessionTool = async (
   params: Record<string, unknown>,
@@ -44,13 +45,22 @@ export const claimSuccessionTool = async (
         sessionFile: ctx.sessionManager.getSessionFile() ?? null,
       },
     });
+    const succession = claimed.succession;
+    const brief = succession ? briefPath(runtime.coordinationDir, claimed.chain, succession.fromTerm) : null;
+    const owed = succession?.owed ?? [];
+    const owedText =
+      owed.length === 0
+        ? "No handover commit is owed."
+        : `Commit owed: ${owed.map((entry) => `handover ${entry.handoverId} for "${entry.implementationId}"`).join(", ")}.`;
     return {
       content: [
         {
           type: "text",
           text:
             `Claimed supervisor succession for chain "${claimed.chain}": you are supervisor at term ` +
-            `${claimed.current.term}. Reconcile the succession brief before dispatching further work.`,
+            `${claimed.current.term}. ` +
+            (brief ? `Read the succession brief at ${brief} and reconcile it before dispatching further work. ` : "") +
+            owedText,
         },
       ],
       details: { status: "claimed", chain: claimed.chain, term: claimed.current.term },

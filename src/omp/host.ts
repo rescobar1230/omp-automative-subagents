@@ -20,6 +20,14 @@ export interface AgentInfo {
   parentId?: string;
 }
 
+/** `pi.exec()` result (omp://extensions.md "Extension API"); argv form, no shell. */
+export interface ExecResult {
+  stdout: string;
+  stderr: string;
+  code: number;
+  killed: boolean;
+}
+
 /** `ctx.getContextUsage()` as observed in subagents at `turn_end` (S6). */
 export interface ContextUsage {
   /** UNCERTAIN: may be null when no estimate exists yet (not observed). */
@@ -42,6 +50,10 @@ export interface ExtensionContext {
   cwd: string;
   agent: AgentInfo;
   sessionManager: SessionManagerView;
+  /** Read-only model facade (omp://extensions.md "Handler context"). */
+  models: { current(): { provider: string; id: string } | undefined };
+  /** omp UI notices (`info` by default). */
+  ui: { notify(message: string, type?: "info" | "warning" | "error"): void };
   /** UNCERTAIN: may return undefined before the first model response. */
   getContextUsage(): ContextUsage | undefined;
   setInterval(fn: () => void, ms: number): TimerHandle;
@@ -54,6 +66,8 @@ export interface ExtensionContext {
 export type SessionStartEvent = object;
 export type SessionShutdownEvent = object;
 export type TurnEndEvent = object;
+/** UNCERTAIN: shape not observed directly; the port reads no fields. */
+export type AgentStartEvent = object;
 export interface AgentEndEvent {
   willContinue?: boolean;
 }
@@ -93,6 +107,7 @@ export interface BeforeSubagentSpawnEvent {
 export interface ExtensionEvents {
   session_start: SessionStartEvent;
   session_shutdown: SessionShutdownEvent;
+  agent_start: AgentStartEvent;
   turn_end: TurnEndEvent;
   agent_end: AgentEndEvent;
   tool_call: ToolCallEvent;
@@ -104,6 +119,7 @@ export interface ExtensionEvents {
 export interface ExtensionEventResults {
   session_start: void;
   session_shutdown: void;
+  agent_start: void;
   turn_end: void;
   agent_end: void;
   tool_call: BlockResult | void;
@@ -201,6 +217,19 @@ export interface SendMessageOptions {
 
 export interface ExtensionAPI {
   registerTool(tool: ToolDefinition): void;
+  /** Run a command by argv, never through a shell (omp://extensions.md). */
+  exec(
+    command: string,
+    args: string[],
+    options?: { timeout?: number; cwd?: string; signal?: AbortSignal },
+  ): Promise<ExecResult>;
+  /** Register a slash command; `args` is everything after the command name. */
+  registerCommand(
+    name: string,
+    spec: { description?: string; handler(args: string, ctx: ExtensionContext): Promise<void> | void },
+  ): void;
+  /** UNCERTAIN: undefined when no concrete effort applies. */
+  getThinkingLevel(): string | undefined;
   on<K extends ExtensionEventName>(event: K, handler: ExtensionHandler<K>): void;
   events: EventBus;
   sendMessage(message: CustomMessage, options?: SendMessageOptions): void;
