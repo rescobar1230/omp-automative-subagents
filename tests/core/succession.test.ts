@@ -14,13 +14,22 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CoordinationError } from "../../src/core/coordination.ts";
+import {
+  beginHandover,
+  CoordinationError,
+  establishImplementation,
+  ownerFromInput,
+  readImplementation,
+  requestStop,
+  setMandateBaseline,
+} from "../../src/core/coordination.ts";
 import {
   claimSuccession,
   createChain,
   findChainForSession,
   issueSuccessionToken,
   readSuccessionRecord,
+  resolveSupervisor,
   mutateSuccessionRecord,
   successionChainDir,
   successionTermDir,
@@ -308,6 +317,181 @@ describe("succession record", () => {
       assert.equal(record?.current.sessionId, winners[0].sessionId);
       assert.equal(record?.succession?.state, "claimed");
       assert.ok(!existsSync(join(successionChainDir(coordinationDir, created.chain), "record.lock")));
+    });
+  });
+});
+
+describe("supervisor resolution", () => {
+  it("reads the chain's current term, and legacy registries from their establishment fields (stories 27, 44)", async () => {
+    await withTempDir("core-resolve-supervisor", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: join(root, "alice.jsonl") };
+      const bob: SupervisorIdentity = { sessionId: "session-bob", sessionFile: join(root, "bob.jsonl") };
+      const legacy = {
+        coordinationDir,
+        supervisorChain: null,
+        supervisorSessionId: alice.sessionId,
+        supervisorSessionFile: alice.sessionFile,
+      };
+
+      assert.deepEqual(resolveSupervisor(legacy, io), alice);
+      assert.deepEqual(
+        resolveSupervisor({ ...legacy, supervisorSessionFile: null }, io),
+        { sessionId: alice.sessionId, sessionFile: null },
+        "a legacy registry with no stored file keeps its establishment id and no file",
+      );
+
+      const chain = createChain({ coordinationDir, supervisor: alice, io });
+      const chained = { ...legacy, supervisorChain: chain.chain };
+      assert.deepEqual(resolveSupervisor(chained, io), alice);
+
+      const { token } = issueSuccessionToken({ coordinationDir, chain: chain.chain, supervisor: alice, io });
+      claimSuccession({ coordinationDir, token, claimant: bob, io });
+      assert.deepEqual(
+        resolveSupervisor(chained, io),
+        bob,
+        "the chain's current term decides authority, not the copied establishment id",
+      );
+    });
+  });
+
+  it("fails closed when the named chain has no record (stories 27, 44)", async () => {
+    await withTempDir("core-resolve-supervisor", async (root) => {
+      const io = clockedCoordinationIo(createFakeClock());
+      const state = {
+        coordinationDir: join(root, "coord"),
+        supervisorChain: "missing-chain",
+        supervisorSessionId: "session-alice",
+        supervisorSessionFile: null,
+      };
+      expectError(() => resolveSupervisor(state, io), "corrupt");
+    });
+  });
+});
+
+describe("core refusal after a claim", () => {
+  function mandatePacket(): Record<string, unknown> {
+    return {
+      briefRef: "brief.md#approved-scope",
+      frontierRef: "frontier/ticket-5",
+      frontierContractIds: ["contract-core"],
+      contracts: [{ id: "contract-core", revision: "r1" }],
+      decisions: ["decision-use-existing-lifecycle-seam"],
+      unresolvedChoices: [],
+      integrated: ["candidate-integrated-1"],
+      candidates: ["candidate-next-1"],
+      assignments: [],
+      nextActions: ["complete the approved frontier"],
+      exclusions: ["no push, main merge, or unrelated ticket work"],
+    };
+  }
+
+  it("refuses the old supervisor and accepts the claimed one inside core mutations (stories 38, 40)", async () => {
+    await withTempDir("core-claim-refusal", async (root) => {
+      const io = clockedCoordinationIo(createFakeClock());
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: join(root, "alice.jsonl") };
+      const bob: SupervisorIdentity = { sessionId: "session-bob", sessionFile: join(root, "bob.jsonl") };
+      const chain = createChain({ coordinationDir, supervisor: alice, io });
+      establishImplementation({
+        coordinationDir,
+        implementationId: "impl",
+        supervisorSessionId: alice.sessionId,
+        supervisorSessionFile: alice.sessionFile,
+        supervisorChain: chain.chain,
+        owner: ownerFromInput(
+          {
+            generation: 1,
+            name: "Owner",
+            agent: "mp-orchestrator",
+            runtimeId: "Owner",
+            surface: "Owner",
+            sessionFile: join(root, "alice", "Owner.jsonl"),
+            sessionId: "Owner",
+            activityFile: null,
+            contextStateFile: null,
+            task: "brief",
+            loadout: null,
+          },
+          1_700_000_000_000,
+        ),
+        io,
+      });
+      const { token } = issueSuccessionToken({ coordinationDir, chain: chain.chain, supervisor: alice, io });
+      claimSuccession({ coordinationDir, token, claimant: bob, io });
+
+      const expectedRevision = readImplementation(coordinationDir, "impl", io)?.revision;
+      assert.ok(expectedRevision !== undefined);
+
+      expectError(
+        () =>
+          beginHandover({
+            coordinationDir,
+            implementationId: "impl",
+            supervisorSessionId: alice.sessionId,
+            isSubagentProcess: false,
+            io,
+          }),
+        "forbidden",
+      );
+      expectError(
+        () =>
+          requestStop({
+            coordinationDir,
+            implementationId: "impl",
+            supervisorSessionId: alice.sessionId,
+            supervisorSessionFile: alice.sessionFile,
+            isSubagentProcess: false,
+            io,
+          }),
+        "forbidden",
+      );
+      expectError(
+        () =>
+          setMandateBaseline({
+            coordinationDir,
+            implementationId: "impl",
+            supervisorSessionId: alice.sessionId,
+            supervisorSessionFile: alice.sessionFile,
+            packet: mandatePacket(),
+            io,
+          }),
+        "forbidden",
+      );
+      assert.equal(
+        readImplementation(coordinationDir, "impl", io)?.revision,
+        expectedRevision,
+        "refused core mutations write nothing",
+      );
+
+      const prepared = beginHandover({
+        coordinationDir,
+        implementationId: "impl",
+        supervisorSessionId: bob.sessionId,
+        isSubagentProcess: false,
+        io,
+      });
+      assert.equal(prepared.handover?.phase, "prepared");
+      requestStop({
+        coordinationDir,
+        implementationId: "impl",
+        supervisorSessionId: bob.sessionId,
+        supervisorSessionFile: bob.sessionFile,
+        isSubagentProcess: false,
+        reason: "succession",
+        io,
+      });
+      setMandateBaseline({
+        coordinationDir,
+        implementationId: "impl",
+        supervisorSessionId: bob.sessionId,
+        supervisorSessionFile: bob.sessionFile,
+        packet: mandatePacket(),
+        io,
+      });
+      assert.notEqual(readImplementation(coordinationDir, "impl", io)?.revision, expectedRevision);
     });
   });
 });

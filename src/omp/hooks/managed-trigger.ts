@@ -30,6 +30,7 @@
  * session, and a commit is attempted at most once per handover per session.
  */
 import { evaluateManagedHandoverThreshold, resolveContextSample } from "../../core/context-policy.ts";
+import { resolveSupervisor } from "../../core/succession.ts";
 import {
   beginHandover,
   contextHandoverTargets,
@@ -91,10 +92,13 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
   const threshold = runtime.handoverThresholdTokens.toLocaleString("en-US");
   let prepared;
   try {
+    // D8: the owner acts for the resolved supervisor, not the establishment id
+    // copied into the registry. Core re-resolves and refuses a foreign caller.
+    const supervisor = resolveSupervisor(state);
     prepared = beginHandover({
       coordinationDir: runtime.coordinationDir,
       implementationId: state.implementationId,
-      supervisorSessionId: state.supervisorSessionId,
+      supervisorSessionId: supervisor.sessionId,
       isSubagentProcess: false,
       reason:
         `automatic managed handover: estimated current context reached ${tokens} of ` +

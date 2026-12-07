@@ -30,8 +30,14 @@ import {
   reserveManagedEstablishment,
   type ImplementationState,
 } from "../../core/coordination.ts";
-import { classifyCaller } from "../caller.ts";
+import { classifyCaller, supervisorArtifactsDir } from "../caller.ts";
 import { findCommittedLaunch } from "../registry.ts";
+import {
+  createChain,
+  findChainForSession,
+  resolveSupervisor,
+  type SupervisorIdentity,
+} from "../../core/succession.ts";
 import { errorMessage } from "../results.ts";
 import type { Runtime } from "../extension.ts";
 import type { BeforeSubagentSpawnEvent, ExtensionContext, SessionStartEvent, ToolResult } from "../host.ts";
@@ -215,6 +221,17 @@ export async function establish(
       implementationId,
       supervisorSessionId,
       supervisorSessionFile,
+      // Find-or-create before the reservation and without nesting locks: the
+      // chain read/write takes no lock, and the registry lock is acquired only
+      // afterwards. A refused reservation can leave a freshly created empty
+      // chain; that is harmless because this session reuses it next time, and
+      // no registry named it.
+      supervisorChain:
+        findChainForSession(runtime.coordinationDir, supervisorSessionId) ??
+        createChain({
+          coordinationDir: runtime.coordinationDir,
+          supervisor: { sessionId: supervisorSessionId, sessionFile: supervisorSessionFile },
+        }).chain,
     });
     writeReservation(runtime.coordinationDir, {
       implementationId,
@@ -272,8 +289,20 @@ export function completeEstablishment(
   const sessionDir = resolve(dirname(sessionFile));
   for (const { state, reservation } of openReservations(runtime.coordinationDir)) {
     if (reservation.spawnObservedAt === null || reservation.agent !== ctx.agent.name) continue;
-    if (!state.supervisorSessionFile) continue;
-    if (resolve(state.supervisorSessionFile.replace(/\.jsonl$/, "")) !== sessionDir) continue;
+    // D8: the child completes an establishment on behalf of the resolved
+    // supervisor. A chained record may name a different session than the one
+    // that reserved it, and the child lives in the current supervisor's dir.
+    let supervisor: SupervisorIdentity;
+    try {
+      supervisor = resolveSupervisor(state);
+    } catch (error) {
+      console.error(
+        `[omp-automative-subagents] establishment skipped registry ${state.implementationId}: ${errorMessage(error)}`,
+      );
+      continue;
+    }
+    const supervisorDir = supervisorArtifactsDir(supervisor);
+    if (!supervisorDir || resolve(supervisorDir) !== sessionDir) continue;
     const agentId = ctx.agent.id;
     const owner = ownerFromInput(
       {
@@ -296,8 +325,8 @@ export function completeEstablishment(
       establishImplementation({
         coordinationDir: runtime.coordinationDir,
         implementationId: state.implementationId,
-        supervisorSessionId: state.supervisorSessionId,
-        supervisorSessionFile: state.supervisorSessionFile,
+        supervisorSessionId: supervisor.sessionId,
+        supervisorSessionFile: supervisor.sessionFile,
         owner,
         expectedGeneration: reservation.generation,
       });
