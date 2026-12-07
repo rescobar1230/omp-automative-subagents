@@ -310,19 +310,41 @@ describe("arming supervisor succession", () => {
     establishLegacy(h, main, owner, "impl-2");
     const blocked = coordinationPaths(h.coordinationDir, "impl-2").implementationDir;
     setContext(main, THRESHOLD);
+    const logged: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map((arg) => String(arg)).join(" "));
+    };
     // A read-only registry directory makes the attach's locked write fail.
     chmodSync(blocked, 0o555);
     try {
       await main.fire("turn_end", {});
     } finally {
       chmodSync(blocked, 0o755);
+      console.error = originalError;
     }
+
+    assert.ok(
+      logged.some((line) => line.includes("impl-2")),
+      `the threshold path's log names the refused registry: ${logged.join("\n")}`,
+    );
+    assert.equal(main.notifies.length, 0, "the threshold path logs the refusal instead of notifying");
+
+    // `/succession` reports the same refusal as a notice naming the registry.
+    chmodSync(blocked, 0o555);
+    try {
+      await main.runCommand("succession");
+    } finally {
+      chmodSync(blocked, 0o755);
+    }
+    assert.equal(main.notifies.length, 1);
+    assert.equal(main.notifies[0]!.type, "warning");
+    assert.match(main.notifies[0]!.message, /impl-2/);
 
     const chain = chainOf(h, main);
     assert.equal(readSuccessionRecord(h.coordinationDir, chain)?.succession, null, "no armed attempt");
     assert.equal(readImplementation(h.coordinationDir, IMPL)?.supervisorChain, chain, "the earlier registry attached");
     assert.equal(readImplementation(h.coordinationDir, "impl-2")?.supervisorChain, null, "the refused registry stayed legacy");
-    assert.equal(main.notifies.length, 0, "the threshold path logs the refusal instead of notifying");
   });
 
   test("the waiting warning grows from info to warning to error without repeating a severity (story 10)", async () => {
