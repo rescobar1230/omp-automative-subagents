@@ -500,7 +500,18 @@ describe("succession core rules (D3)", () => {
     for (const state of ["armed", "preparing", "briefing", "launching"] as const) {
       mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => ({
         result: undefined,
-        record: { ...record, succession: { state, fromTerm: 1, tokenDigest: null, updatedAt: Date.now() } },
+        record: { ...record, succession: {
+          state,
+          fromTerm: 1,
+          tokenDigest: null,
+          updatedAt: Date.now(),
+          reason: "threshold",
+          preparedAt: null,
+          handovers: [],
+          identityOnly: [],
+          failure: null,
+          steps: [],
+        } },
       }));
       const before = readSuccessionRecord(h.coordinationDir, chain);
       assert.ok(before);
@@ -520,7 +531,18 @@ describe("succession core rules (D3)", () => {
     for (const state of ["claimed", "closed"] as const) {
       mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => ({
         result: undefined,
-        record: { ...record, succession: { state, fromTerm: 1, tokenDigest: null, updatedAt: Date.now() } },
+        record: { ...record, succession: {
+          state,
+          fromTerm: 1,
+          tokenDigest: null,
+          updatedAt: Date.now(),
+          reason: "threshold",
+          preparedAt: null,
+          handovers: [],
+          identityOnly: [],
+          failure: null,
+          steps: [],
+        } },
       }));
       const armed = armSuccession({
         coordinationDir: h.coordinationDir,

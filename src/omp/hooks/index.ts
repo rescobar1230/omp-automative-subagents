@@ -16,7 +16,12 @@ import { recordWorkerLifecycle } from "./lifecycle.ts";
 import { managedTriggerTurnEnd } from "./managed-trigger.ts";
 import { recordRelayResult, recordStopDelivery, recordStopSending } from "./relay-result.ts";
 import { startSupervisorPoll } from "./supervisor-poll.ts";
-import { successionWatchTurnEnd } from "./succession-watch.ts";
+import {
+  successionWatchAgentEnd,
+  successionWatchAgentStart,
+  successionWatchSessionStart,
+  successionWatchTurnEnd,
+} from "./succession-watch.ts";
 
 export type HookHandler<K extends ExtensionEventName> = (
   event: ExtensionEvents[K],
@@ -31,10 +36,11 @@ export type HookTable = { [K in ExtensionEventName]: HookHandler<K>[] };
  * wins and later handlers are skipped. Slices append one entry each.
  */
 export const hooks: HookTable = {
-  session_start: [completeEstablishment, contextSessionStart, startSupervisorPoll],
+  session_start: [completeEstablishment, contextSessionStart, startSupervisorPoll, successionWatchSessionStart],
   session_shutdown: [contextSessionShutdown],
+  agent_start: [successionWatchAgentStart],
   turn_end: [contextTurnEnd, managedTriggerTurnEnd, successionWatchTurnEnd],
-  agent_end: [contextAgentEnd],
+  agent_end: [contextAgentEnd, successionWatchAgentEnd],
   // fence first: a blocked call never records a stop delivery attempt.
   tool_call: [fence, recordStopSending],
   tool_result: [recordRelayResult, recordStopDelivery],

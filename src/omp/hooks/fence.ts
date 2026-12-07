@@ -8,6 +8,8 @@ import {
   type ImplementationState,
   type OwnerLease,
 } from "../../core/coordination.ts";
+import { findChainForSession, readSuccessionRecord, type SuccessionState } from "../../core/succession.ts";
+import type { Runtime } from "../extension.ts";
 import type { BlockResult, ExtensionContext, ToolCallEvent } from "../host.ts";
 import { findCallerImplementation } from "../registry.ts";
 import { block, errorMessage } from "../results.ts";
@@ -197,12 +199,64 @@ function fenceWorker(call: EffectiveCall, state: ImplementationState, workerId: 
   );
 }
 
+/** Supervisor actions frozen from `preparing` until the attempt is claimed or fails. */
+const SUCCESSION_FROZEN_ACTIONS: Record<string, true> = {
+  establish: true,
+  mandate: true,
+  record: true,
+  stop: true,
+  restart: true,
+  recover: true,
+  commit: true,
+};
+
+/** `prepare`, `cancel`, `status` and `reconcile` deliberately stay open. */
+const SUCCESSION_FROZEN_STATES: Partial<Record<SuccessionState, true>> = {
+  preparing: true,
+  briefing: true,
+  launching: true,
+};
+
+/**
+ * The succession freeze: while this main session's chain is `preparing`,
+ * `briefing` or `launching`, its mutating supervisor actions are refused with a
+ * reason naming the chain and state. Runs before the supervisor early return and
+ * also when no registry is found, so `establish` of a brand-new id is covered.
+ */
+function successionFreeze(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  call: EffectiveCall,
+): BlockResult | undefined {
+  if (ctx.agent.kind !== "main") return undefined;
+  if (call.toolName !== "subagent_handover" || !call.input) return undefined;
+  const action = call.input.action;
+  if (typeof action !== "string" || !Object.hasOwn(SUCCESSION_FROZEN_ACTIONS, action)) return undefined;
+  let state: SuccessionState | null | undefined;
+  let chain: string | null;
+  try {
+    chain = findChainForSession(runtime.coordinationDir, ctx.sessionManager.getSessionId());
+    if (!chain) return undefined;
+    state = readSuccessionRecord(runtime.coordinationDir, chain)?.succession?.state;
+  } catch (error) {
+    return block(`Succession record unreadable; refusing to run tools. ${errorMessage(error)}`);
+  }
+  if (!state || !Object.hasOwn(SUCCESSION_FROZEN_STATES, state)) return undefined;
+  return block(
+    `Succession chain "${chain}" is ${state}: action "${action}" is frozen for the old supervisor until the ` +
+      "succession is claimed or fails. prepare, cancel, status and reconcile stay open.",
+  );
+}
+
 /**
  * Ownership and stop fence for every tool call (pi `index.ts` 5551–5697).
  * Unmanaged sessions and the supervisor pass (invariant 8); an unreadable
  * registry blocks (fail closed).
  */
 export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
+  const call = effectiveCall(event);
+  const frozen = successionFreeze(ctx, runtime, call);
+  if (frozen) return frozen;
   let found;
   try {
     found = findCallerImplementation(ctx, runtime.coordinationDir);
@@ -211,7 +265,6 @@ export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
   }
   if (!found || found.caller === "supervisor") return;
   const { state } = found;
-  const call = effectiveCall(event);
   if (found.caller === "worker") return fenceWorker(call, state, found.workerId ?? "");
 
   // A retired owner holds an older generation: core `canDispatch` refuses it as

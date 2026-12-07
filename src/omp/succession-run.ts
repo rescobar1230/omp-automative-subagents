@@ -1,0 +1,404 @@
+/**
+ * Succession step driver (Spec #44 story 11, "Driving the steps").
+ *
+ * The supervisor poll ticks this module. While the chain's attempt is `armed`
+ * and its quiet point holds, the record moves to `preparing` and the extension
+ * sends the old supervisor one `followUp` with `triggerTurn`: first the exact
+ * `prepare` calls for every running owner, then the checkpoint `write`s those
+ * calls return. Each step's message is sent once per attempt, and the durable
+ * `steps` markers survive a reload.
+ *
+ * The poll advances the record from the registries' evidence: every target
+ * owner showing a prepared handover records the attempt's `handovers`, and
+ * every recorded handover carrying its `readyAck` moves the attempt to
+ * `briefing`. A `preparing` attempt whose owners do not acknowledge within
+ * `SUCCESSION_READY_TIMEOUT_MS` of `preparedAt` takes the failure path.
+ *
+ * The extension never calls `prepare` itself and never stops an owner.
+ */
+import { performCancel, type ResumeInstruction } from "./actions/cancel.ts";
+import { openUnspawnedReservationIds } from "./actions/establish.ts";
+import { checkpointRequest } from "./actions/prepare.ts";
+import { ownerAgentTarget } from "./caller.ts";
+import { isExecutionFenced, type ImplementationState } from "../core/coordination.ts";
+import {
+  failSuccession,
+  findChainForSession,
+  mutateSuccessionRecord,
+  readSuccessionRecord,
+  type SuccessionAttempt,
+  type SuccessionState,
+} from "../core/succession.ts";
+import type { Runtime } from "./extension.ts";
+import type { ExtensionContext } from "./host.ts";
+import { supervisedImplementations } from "./registry.ts";
+import { errorMessage } from "./results.ts";
+import { evaluateQuietPoint } from "./succession-quiet.ts";
+import { notifySuccessionWaiting, successionTurnEnded } from "./hooks/succession-watch.ts";
+import type { SupervisorScanCheck } from "./hooks/supervisor-poll.ts";
+
+/** Every prepared owner acknowledges `subagent_ready` within this time. */
+export const SUCCESSION_READY_TIMEOUT_MS = 600_000;
+
+/** Custom message type of every succession step follow-up. */
+const SUCCESSION_STEP_CUSTOM_TYPE = "omp-succession";
+
+/** A running owner is active and not under durable stop intent. */
+function hasLiveOwner(state: ImplementationState): boolean {
+  return state.owner?.status === "active" && !isExecutionFenced(state);
+}
+
+/** The exact bare command the supervisor must run for one owner. */
+function prepareCommand(implementationId: string): string {
+  return `subagent_handover -j '{"action":"prepare","implementation":"${implementationId}","reason":"supervisor succession"}'`;
+}
+
+function sendFollowUp(runtime: Runtime, content: string): void {
+  runtime.sendMessage(
+    { customType: SUCCESSION_STEP_CUSTOM_TYPE, content, display: true },
+    { deliverAs: "followUp", triggerTurn: true },
+  );
+}
+
+/**
+ * Mark one step sent, durably and once per attempt. Returns true only for the
+ * caller that added it, so exactly one message is sent even across a reload
+ * (at-most-once: the marker precedes the send).
+ */
+function markStep(
+  coordinationDir: string,
+  chain: string,
+  step: string,
+  expectedState: SuccessionState,
+): boolean {
+  return mutateSuccessionRecord<boolean>(coordinationDir, chain, (record) => {
+    const attempt = record.succession;
+    if (!attempt || attempt.state !== expectedState || attempt.steps.includes(step)) {
+      return { result: false };
+    }
+    return {
+      result: true,
+      record: { ...record, succession: { ...attempt, steps: [...attempt.steps, step] } },
+    };
+  });
+}
+
+function moveToBriefing(coordinationDir: string, chain: string): void {
+  mutateSuccessionRecord<void>(coordinationDir, chain, (record) => {
+    const attempt = record.succession;
+    if (!attempt || attempt.state !== "preparing") return { result: undefined };
+    return { result: undefined, record: { ...record, succession: { ...attempt, state: "briefing" } } };
+  });
+}
+
+/**
+ * Armed → preparing at the quiet point, then the prepare follow-up. A chain
+ * with no running owner transfers identity only and goes straight to briefing.
+ */
+function beginPreparing(
+  runtime: Runtime,
+  chain: string,
+  states: ImplementationState[],
+): void {
+  const targets = states.filter(hasLiveOwner);
+  const identityOnly = states
+    .filter((state) => !hasLiveOwner(state))
+    .map((state) => state.implementationId);
+  const preparedAt = runtime.now();
+  const transitioned = mutateSuccessionRecord<boolean>(runtime.coordinationDir, chain, (record) => {
+    const attempt = record.succession;
+    if (!attempt || attempt.state !== "armed") return { result: false };
+    return {
+      result: true,
+      record: {
+        ...record,
+        succession: {
+          ...attempt,
+          state: "preparing",
+          preparedAt,
+          handovers: [],
+          identityOnly,
+          failure: null,
+          steps: [],
+        },
+      },
+    };
+  });
+  if (!transitioned) return;
+
+  if (targets.length === 0) {
+    moveToBriefing(runtime.coordinationDir, chain);
+    return;
+  }
+  if (!markStep(runtime.coordinationDir, chain, "prepare", "preparing")) return;
+  sendFollowUp(
+    runtime,
+    `Succession is preparing (chain "${chain}"). Run each prepare call once, then wait for the next step:\n\n` +
+      targets.map((state) => prepareCommand(state.implementationId)).join("\n") +
+      "\n\nWhile succession prepares, establish, mandate, record, stop, restart, recover and commit are frozen. " +
+      "Succession never stops an owner.",
+  );
+}
+
+/** Record the prepared handovers once every target shows one. */
+function recordHandovers(
+  coordinationDir: string,
+  chain: string,
+  attempt: SuccessionAttempt,
+  targets: ImplementationState[],
+): SuccessionAttempt | null {
+  if (attempt.handovers.length > 0) return attempt;
+  const recorded = mutateSuccessionRecord<boolean>(coordinationDir, chain, (record) => {
+    const current = record.succession;
+    if (!current || current.state !== "preparing" || current.handovers.length > 0) {
+      return { result: false };
+    }
+    return {
+      result: true,
+      record: {
+        ...record,
+        succession: {
+          ...current,
+          handovers: targets.map((state) => ({
+            implementationId: state.implementationId,
+            handoverId: state.handover!.id,
+            owner: ownerAgentTarget(state.owner!),
+          })),
+        },
+      },
+    };
+  });
+  if (!recorded) return null;
+  return readSuccessionRecord(coordinationDir, chain)?.succession ?? null;
+}
+
+function checkpointFollowUp(chain: string, attempt: SuccessionAttempt, states: ImplementationState[]): string {
+  const byId = new Map(states.map((state) => [state.implementationId, state]));
+  const writes = attempt.handovers.map((entry) => {
+    const handover = byId.get(entry.implementationId)?.handover;
+    if (!handover || handover.id !== entry.handoverId) {
+      throw new Error(`handover ${entry.handoverId} is no longer the prepared handover of "${entry.implementationId}"`);
+    }
+    return `write ${entry.owner}\n${checkpointRequest(handover)}`;
+  });
+  return (
+    `Succession is preparing (chain "${chain}"). Send each checkpoint request once with the exact write:\n\n` +
+    writes.join("\n\n") +
+    "\n\nThen wait for every owner's subagent_ready acknowledgement."
+  );
+}
+
+function readyTimeoutReason(): string {
+  return (
+    `ready acknowledgement timeout: not every prepared owner acknowledged within ` +
+    `${Math.round(SUCCESSION_READY_TIMEOUT_MS / 1000)} s of preparing`
+  );
+}
+
+/** Preparing → briefing once every handover this attempt prepared has its ack. */
+function advancePreparing(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  chain: string,
+  attempt: SuccessionAttempt,
+  states: ImplementationState[],
+): void {
+  const targets = states.filter((state) => !attempt.identityOnly.includes(state.implementationId));
+  if (targets.length === 0) {
+    moveToBriefing(runtime.coordinationDir, chain);
+    return;
+  }
+  const byId = new Map(states.map((state) => [state.implementationId, state]));
+  for (const entry of attempt.handovers) {
+    const handover = byId.get(entry.implementationId)?.handover;
+    if (!handover || handover.id !== entry.handoverId || handover.phase !== "prepared") {
+      const detail = !handover
+        ? "is missing"
+        : handover.id !== entry.handoverId
+          ? `was replaced by "${handover.id}" (${handover.phase})`
+          : `is ${handover.phase}`;
+      failSuccessionAttempt(
+        ctx,
+        runtime,
+        chain,
+        `handover "${entry.handoverId}" for "${entry.implementationId}" ${detail} while preparing`,
+        states,
+      );
+      return;
+    }
+  }
+  const timedOut =
+    attempt.preparedAt !== null && runtime.now() - attempt.preparedAt >= SUCCESSION_READY_TIMEOUT_MS;
+  if (!targets.every((state) => state.handover?.phase === "prepared")) {
+    if (timedOut) failSuccessionAttempt(ctx, runtime, chain, readyTimeoutReason(), states);
+    return;
+  }
+
+  const withHandovers = recordHandovers(runtime.coordinationDir, chain, attempt, targets);
+  if (!withHandovers) {
+    if (timedOut) failSuccessionAttempt(ctx, runtime, chain, readyTimeoutReason(), states);
+    return;
+  }
+
+  const ackFor = (entry: SuccessionAttempt["handovers"][number]) => {
+    const handover = byId.get(entry.implementationId)?.handover;
+    return handover?.id === entry.handoverId ? handover.readyAck : null;
+  };
+  // The deadline falls on the acknowledgement, not on the tick that observes it:
+  // an ack that landed within 600 s reaches briefing even when this poll runs
+  // after the deadline. Only a missing ack after the deadline, or an ack whose
+  // own timestamp is past it, fails the attempt.
+  if (withHandovers.preparedAt !== null) {
+    const deadline = withHandovers.preparedAt + SUCCESSION_READY_TIMEOUT_MS;
+    const lateAck = withHandovers.handovers.some((entry) => {
+      const ack = ackFor(entry);
+      return ack != null && ack.acknowledgedAt > deadline;
+    });
+    const missingAck = withHandovers.handovers.some((entry) => ackFor(entry) == null);
+    if (lateAck || (missingAck && runtime.now() >= deadline)) {
+      failSuccessionAttempt(ctx, runtime, chain, readyTimeoutReason(), states);
+      return;
+    }
+  }
+
+  const allAcked = withHandovers.handovers.every((entry) => ackFor(entry) != null);
+  if (allAcked) {
+    moveToBriefing(runtime.coordinationDir, chain);
+    return;
+  }
+
+  if (!withHandovers.steps.includes("checkpoint")) {
+    let content: string;
+    try {
+      content = checkpointFollowUp(chain, withHandovers, states);
+    } catch (error) {
+      console.error(`[omp-automative-subagents] succession checkpoint step failed: ${errorMessage(error)}`);
+      return;
+    }
+    if (markStep(runtime.coordinationDir, chain, "checkpoint", "preparing")) sendFollowUp(runtime, content);
+  }
+}
+
+/**
+ * Failure path shared with later succession tickets. Cancels every prepared
+ * handover this attempt owns through the existing core cancel path, then marks
+ * the attempt failed with its reason (plus any cancellation failure) and
+ * revokes the token. Tells the supervisor to resume the restored owners and
+ * emits exactly one error notice. The old supervisor keeps authority; nothing
+ * re-arms itself.
+ */
+export function failSuccessionAttempt(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  chain: string,
+  reason: string,
+  states?: readonly ImplementationState[],
+): void {
+  const before = readSuccessionRecord(runtime.coordinationDir, chain)?.succession;
+  if (!before || before.state === "failed" || before.state === "claimed" || before.state === "closed") return;
+
+  let scannedStates: readonly ImplementationState[] = states ?? [];
+  let scanFailure: string | null = null;
+  if (!states) {
+    try {
+      scannedStates = [...supervisedImplementations(ctx, runtime.coordinationDir, "succession failure")];
+    } catch (error) {
+      scanFailure = errorMessage(error);
+      console.error(`[omp-automative-subagents] succession failure scan failed: ${scanFailure}`);
+    }
+  }
+
+  const resume: ResumeInstruction[] = [];
+  const cancelFailures: string[] = [];
+  for (const state of scannedStates) {
+    const handover = state.handover;
+    if (!handover || handover.phase !== "prepared") continue;
+    // With a recorded list, cancel exactly those handovers. Without one (a crash
+    // after the prepare step but before its evidence), cancel only handovers
+    // requested at or after this attempt entered preparing.
+    const belongs =
+      before.handovers.length > 0
+        ? before.handovers.some(
+            (entry) => entry.implementationId === state.implementationId && entry.handoverId === handover.id,
+          )
+        : before.preparedAt !== null && handover.requestedAt >= before.preparedAt;
+    if (!belongs) continue;
+    try {
+      const outcome = performCancel({ handover_id: handover.id }, ctx, state);
+      if (outcome.instruction) resume.push(outcome.instruction);
+    } catch (error) {
+      const failure = `${state.implementationId} (${handover.id}): ${errorMessage(error)}`;
+      cancelFailures.push(failure);
+      console.error(`[omp-automative-subagents] succession could not cancel handover ${handover.id}: ${errorMessage(error)}`);
+    }
+  }
+
+  const failureNotes: string[] = [];
+  if (cancelFailures.length > 0) failureNotes.push(`cancellation failed for ${cancelFailures.join("; ")}`);
+  if (scanFailure !== null) {
+    failureNotes.push(`cancellation could not be confirmed: the registry scan failed (${scanFailure})`);
+  }
+  const failureReason = failureNotes.length === 0 ? reason : `${reason}; ${failureNotes.join("; ")}`;
+  try {
+    failSuccession({ coordinationDir: runtime.coordinationDir, chain, reason: failureReason });
+  } catch (error) {
+    console.error(`[omp-automative-subagents] succession failure record not written: ${errorMessage(error)}`);
+    ctx.ui.notify(
+      `Succession failure for chain "${chain}" could not be recorded: ${errorMessage(error)}. ` +
+        "Check the succession record before arming again.",
+      "error",
+    );
+    return;
+  }
+
+  if (resume.length > 0) {
+    sendFollowUp(
+      runtime,
+      `Succession failed (chain "${chain}"): ${failureReason}. This supervisor keeps authority. ` +
+        "Send each resume message once:\n\n" +
+        resume.map((instruction) => `write ${instruction.path}\n${instruction.content}`).join("\n\n"),
+    );
+  }
+  const cancellation =
+    scanFailure !== null
+      ? `Cancellation could not be confirmed because the registry scan failed (${scanFailure}); inspect those handovers`
+      : cancelFailures.length === 0
+        ? "Every prepared handover was cancelled"
+        : `Cancellation failed for ${cancelFailures.join("; ")}; inspect those handovers`;
+  ctx.ui.notify(
+    `Succession failed (chain "${chain}"): ${failureReason}. ${cancellation}. This supervisor keeps authority ` +
+      "and no retry starts automatically. Re-arm with /succession when ready.",
+    "error",
+  );
+}
+
+/**
+ * Supervisor poll tick, on the tick's single registry scan: reads the attempt
+ * after the arming check, then runs one quiet-point evaluation that feeds both
+ * the step driver and the armed waiting notice. The quiet point's unspawned
+ * reservation ids are read from that same scan; this never re-lists the
+ * registries.
+ */
+export const checkSuccession: SupervisorScanCheck = ({ ctx, runtime, key }, states) => {
+  if (ctx.agent.kind !== "main") return;
+  const chain = findChainForSession(runtime.coordinationDir, ctx.sessionManager.getSessionId());
+  if (!chain) return;
+  const record = readSuccessionRecord(runtime.coordinationDir, chain);
+  const attempt = record?.succession;
+  if (!attempt || (attempt.state !== "armed" && attempt.state !== "preparing")) return;
+
+  if (attempt.state === "armed") {
+    const point = evaluateQuietPoint({
+      turnEnded: successionTurnEnded(ctx),
+      states,
+      unspawnedReservationIds: openUnspawnedReservationIds(states, runtime.coordinationDir),
+    });
+    if (!point.quiet) {
+      notifySuccessionWaiting(ctx, runtime, key, chain, attempt, point.reasons);
+      return;
+    }
+    beginPreparing(runtime, chain, states);
+    return;
+  }
+  advancePreparing(ctx, runtime, chain, attempt, states);
+};

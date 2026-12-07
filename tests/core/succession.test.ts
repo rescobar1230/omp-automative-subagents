@@ -24,9 +24,11 @@ import {
   setMandateBaseline,
 } from "../../src/core/coordination.ts";
 import {
+  armSuccession,
   claimSuccession,
   createChain,
   ensureChainForSession,
+  failSuccession,
   findChainForSession,
   issueSuccessionToken,
   readSuccessionRecord,
@@ -424,6 +426,128 @@ describe("succession record", () => {
       assert.equal(record?.current.sessionId, winners[0].sessionId);
       assert.equal(record?.succession?.state, "claimed");
       assert.ok(!existsSync(join(successionChainDir(coordinationDir, created.chain), "record.lock")));
+    });
+  });
+
+  it("round-trips every attempt field and fails an attempt with its reason (stories 34, 35, 36)", async () => {
+    await withTempDir("core-succession-attempt", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: join(root, "alice.jsonl") };
+      const created = createChain({ coordinationDir, supervisor: alice, io });
+      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", io });
+
+      const preparedAt = io.now() - 1_000;
+      const handovers = [
+        { implementationId: "impl-1", handoverId: "handover-a", owner: "Orch" },
+        { implementationId: "impl-2", handoverId: "handover-b", owner: "WorkerOwner" },
+      ];
+      mutateSuccessionRecord(
+        coordinationDir,
+        created.chain,
+        (record) => {
+          assert.ok(record.succession);
+          const next: SuccessionRecord = {
+            ...record,
+            succession: {
+              ...record.succession,
+              state: "preparing",
+              reason: "command",
+              preparedAt,
+              handovers,
+              identityOnly: ["impl-3"],
+              failure: null,
+              steps: ["prepare", "checkpoint"],
+            },
+          };
+          return { result: undefined, record: next };
+        },
+        { io },
+      );
+
+      const stored = readSuccessionRecord(coordinationDir, created.chain, io)?.succession;
+      assert.ok(stored);
+      assert.equal(stored.state, "preparing");
+      assert.equal(stored.reason, "command");
+      assert.equal(stored.preparedAt, preparedAt);
+      assert.deepEqual(stored.handovers, handovers);
+      assert.deepEqual(stored.identityOnly, ["impl-3"]);
+      assert.equal(stored.failure, null);
+      assert.deepEqual(stored.steps, ["prepare", "checkpoint"]);
+
+      const { record: launched } = issueSuccessionToken({
+        coordinationDir,
+        chain: created.chain,
+        supervisor: alice,
+        io,
+      });
+      assert.equal(launched.succession?.state, "launching");
+      assert.equal(launched.succession?.preparedAt, preparedAt, "issuing a token keeps the preparing evidence");
+      assert.deepEqual(launched.succession?.handovers, handovers);
+      assert.deepEqual(launched.succession?.identityOnly, ["impl-3"]);
+      assert.deepEqual(launched.succession?.steps, ["prepare", "checkpoint"]);
+      assert.match(launched.succession?.tokenDigest ?? "", /^[0-9a-f]{64}$/);
+
+      const failed = failSuccession({
+        coordinationDir,
+        chain: created.chain,
+        reason: "ready acknowledgement timed out",
+        io,
+      });
+      assert.equal(failed.succession?.state, "failed");
+      assert.equal(failed.succession?.failure, "ready acknowledgement timed out");
+      assert.equal(failed.succession?.tokenDigest, null, "failure revokes the token");
+      assert.equal(failed.succession?.preparedAt, preparedAt);
+      assert.deepEqual(failed.succession?.handovers, handovers);
+      assert.deepEqual(failed.succession?.identityOnly, ["impl-3"]);
+      assert.deepEqual(failed.succession?.steps, ["prepare", "checkpoint"]);
+      assert.deepEqual(readSuccessionRecord(coordinationDir, created.chain, io)?.succession, failed.succession);
+    });
+  });
+
+  it("refuses to fail a missing or terminal attempt and writes nothing (stories 34, 35, 36)", async () => {
+    await withTempDir("core-succession-fail-refusal", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
+      const created = createChain({ coordinationDir, supervisor: alice, io });
+
+      const empty = readSuccessionRecord(coordinationDir, created.chain, io);
+      assert.ok(empty);
+      expectError(() => failSuccession({ coordinationDir, chain: created.chain, reason: "no attempt", io }), "conflict");
+      assert.deepEqual(readSuccessionRecord(coordinationDir, created.chain, io), empty, "a missing attempt writes nothing");
+
+      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", io });
+      for (const state of ["claimed", "closed", "failed"] as const) {
+        mutateSuccessionRecord(
+          coordinationDir,
+          created.chain,
+          (record) => {
+            assert.ok(record.succession);
+            return {
+              result: undefined,
+              record: {
+                ...record,
+                succession: { ...record.succession, state, failure: state === "failed" ? "earlier failure" : null },
+              },
+            };
+          },
+          { io },
+        );
+        const before = readSuccessionRecord(coordinationDir, created.chain, io);
+        assert.ok(before);
+        expectError(
+          () => failSuccession({ coordinationDir, chain: created.chain, reason: "again", io }),
+          "conflict",
+        );
+        assert.deepEqual(
+          readSuccessionRecord(coordinationDir, created.chain, io),
+          before,
+          `${state} refusal writes nothing`,
+        );
+      }
     });
   });
 });
