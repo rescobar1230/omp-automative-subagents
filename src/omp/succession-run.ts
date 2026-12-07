@@ -45,10 +45,9 @@ import {
   mutateSuccessionRecord,
   readSuccessionRecord,
   recordSuccessionLaunchedPane,
-  settleSuccessionOwed,
+  settleOwedHandover,
   SUCCESSION_CLAIM_TIMEOUT_MS,
   successionAttemptIdentity,
-  successionOwedOutstanding,
   type SuccessionAttempt,
   type SuccessionAttemptIdentity,
   type SuccessionRecord,
@@ -56,7 +55,7 @@ import {
 } from "../core/succession.ts";
 import type { Runtime } from "./extension.ts";
 import type { ExtensionContext } from "./host.ts";
-import { supervisedImplementations } from "./registry.ts";
+import { supervisedImplementations, successionOwedOutcome } from "./registry.ts";
 import { errorMessage } from "./results.ts";
 import { evaluateQuietPoint } from "./succession-quiet.ts";
 import { cliExtensionPaths, firstPrompt, splitWindowArgs } from "./succession-launch.ts";
@@ -294,12 +293,15 @@ function launchSuccessor(
       const paneId = result.stdout.trim().split(/\s+/)[0];
       if (!paneId) return;
       try {
-        recordSuccessionLaunchedPane({
+        const outcome = recordSuccessionLaunchedPane({
           coordinationDir: runtime.coordinationDir,
           chain,
           expected,
           pane: paneId,
         });
+        if (outcome === "failed" || outcome === "replaced") {
+          killLaunchedPaneOnce(runtime, chain, paneId);
+        }
       } catch (error) {
         console.error(
           `[omp-automative-subagents] succession launched pane ${paneId} not recorded: ${errorMessage(error)}`,
@@ -699,17 +701,23 @@ function expireLaunch(
   if (failed) killLaunchedPaneOnce(runtime, chain, attempt.pane);
 }
 
-/** Best-effort kill of the fresh pane a failed launch opened; at most once (D30). */
+/**
+ * Best-effort kill of a pane opened by a launch that no live attempt owns; at
+ * most once per pane (D30, D32). A claimed or closed attempt owns its pane and
+ * is never killed here.
+ */
 function killLaunchedPaneOnce(runtime: Runtime, chain: string, pane: string | null): void {
   if (pane === null) return;
+  const marker = `kill-launched-pane:${pane}`;
   const marked = mutateSuccessionRecord<boolean>(runtime.coordinationDir, chain, (record) => {
     const attempt = record.succession;
-    if (!attempt || attempt.state !== "failed" || attempt.steps.includes("kill-failed-pane")) {
+    if (!attempt || attempt.state === "claimed" || attempt.state === "closed") {
       return { result: false };
     }
+    if (attempt.steps.includes(marker)) return { result: false };
     return {
       result: true,
-      record: { ...record, succession: { ...attempt, steps: [...attempt.steps, "kill-failed-pane"] } },
+      record: { ...record, succession: { ...attempt, steps: [...attempt.steps, marker] } },
     };
   });
   if (!marked) return;
@@ -770,31 +778,22 @@ function killPaneOnce(runtime: Runtime, chain: string, attempt: SuccessionAttemp
 }
 
 /**
- * Settle every owed commit whose handover is no longer prepared or committed on
- * its registry, or whose registry is gone (D26). Each settlement is one locked
- * record write; the last one closes a claimed attempt.
+ * Settle every owed commit whose registry shows it can no longer be issued
+ * (D32). Each owed implementation's registry is read directly: a committed,
+ * adopted or cancelled handover, a mismatched id, or a deleted registry
+ * directory settles the entry; an unreadable registry keeps it owed. Each
+ * settlement is one locked record write; the last one closes a claimed attempt.
  */
-function settleStaleOwed(
-  runtime: Runtime,
-  chain: string,
-  attempt: SuccessionAttempt,
-  states: ImplementationState[],
-): void {
+function settleStaleOwed(runtime: Runtime, chain: string, attempt: SuccessionAttempt): void {
   for (const entry of attempt.owed) {
-    if (successionOwedOutstanding(entry, states)) continue;
-    try {
-      settleSuccessionOwed({
-        coordinationDir: runtime.coordinationDir,
-        chain,
-        implementationId: entry.implementationId,
-        handoverId: entry.handoverId,
-      });
-    } catch (error) {
-      console.error(
-        `[omp-automative-subagents] succession stale owed commit not settled for ` +
-          `${entry.implementationId} (${entry.handoverId}): ${errorMessage(error)}`,
-      );
-    }
+    if (successionOwedOutcome(runtime.coordinationDir, entry) !== "settled") continue;
+    settleOwedHandover({
+      coordinationDir: runtime.coordinationDir,
+      chain,
+      implementationId: entry.implementationId,
+      handoverId: entry.handoverId,
+      action: "settle",
+    });
   }
 }
 
@@ -827,7 +826,7 @@ export const checkSuccession: SupervisorScanCheck = ({ ctx, runtime, key }, stat
     killPaneOnce(runtime, chain, attempt);
     return;
   }
-  if (attempt.owed.length > 0) settleStaleOwed(runtime, chain, attempt, states);
+  if (attempt.owed.length > 0) settleStaleOwed(runtime, chain, attempt);
   if (attempt.state === "launching") {
     expireLaunch(ctx, runtime, chain, attempt, states);
     return;

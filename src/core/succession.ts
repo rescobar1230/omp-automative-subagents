@@ -700,11 +700,20 @@ function matchesAttemptIdentity(attempt: SuccessionAttempt, expected: Succession
   );
 }
 
+/** Why a late `split-window` pane id was not recorded. */
+export type SuccessionLaunchedPaneOutcome =
+  | "recorded"
+  | "unchanged"
+  | "failed"
+  | "replaced"
+  | "claimed";
+
 /**
  * Record the fresh pane `split-window` created, from its printed pane id. The
  * write is pinned to the launching attempt: a claim or a later attempt changes
- * the identity, so the result is discarded instead of overwriting newer state.
- * Returns true only when this call wrote the pane.
+ * the identity, so the result reports why the id was not kept. "failed" and
+ * "replaced" mean the returned pane belongs to no live attempt and may be
+ * killed (D32); "claimed" means it is the successor and must not be.
  */
 export function recordSuccessionLaunchedPane(params: {
   coordinationDir: string;
@@ -712,23 +721,24 @@ export function recordSuccessionLaunchedPane(params: {
   expected: SuccessionAttemptIdentity;
   pane: string;
   io?: CoordinationIo;
-}): boolean {
+}): SuccessionLaunchedPaneOutcome {
   const io = params.io ?? nodeCoordinationIo;
   const chain = assertImplementationId(params.chain);
   const pane = params.pane.trim();
   if (!pane) throw invalid("A launched succession pane id is required.");
-  if (!readSuccessionRecord(params.coordinationDir, chain, io)) return false;
-  return mutateSuccessionRecord<boolean>(
+  if (!readSuccessionRecord(params.coordinationDir, chain, io)) return "replaced";
+  return mutateSuccessionRecord<SuccessionLaunchedPaneOutcome>(
     params.coordinationDir,
     chain,
     (record) => {
       const attempt = record.succession;
-      if (!attempt || attempt.state !== "launching" || !matchesAttemptIdentity(attempt, params.expected)) {
-        return { result: false };
-      }
-      if (attempt.pane === pane) return { result: false };
+      if (!attempt) return { result: "replaced" };
+      if (attempt.state === "failed") return { result: "failed" };
+      if (attempt.state === "claimed" || attempt.state === "closed") return { result: "claimed" };
+      if (!matchesAttemptIdentity(attempt, params.expected)) return { result: "replaced" };
+      if (attempt.pane === pane) return { result: "unchanged" };
       return {
-        result: true,
+        result: "recorded",
         record: { ...record, succession: { ...attempt, pane } },
       };
     },
@@ -968,17 +978,44 @@ export function settleSuccessionOwed(params: {
 }
 
 /**
- * Whether one owed handover still has a prepared or committed handover on its
- * registry (D26). A settled, mismatched, or absent registry handover owes
- * nothing more.
+ * Settle one owed commit after the handover change that made it unnecessary.
+ * The handover change is already durable, so a record that cannot be settled is
+ * logged and never fails the action (D26). Shared by cancel, commit, recover and
+ * the supervisor poll's stale-entry settlement.
  */
-export function successionOwedOutstanding(
-  entry: SuccessionAttempt["owed"][number],
-  states: readonly Pick<ImplementationState, "implementationId" | "handover">[],
-): boolean {
-  const handover = states.find((state) => state.implementationId === entry.implementationId)?.handover;
-  return handover?.id === entry.handoverId && (handover.phase === "prepared" || handover.phase === "committed");
+export function settleOwedHandover(params: {
+  coordinationDir: string;
+  chain: string | null;
+  implementationId: string;
+  handoverId: string;
+  action: "cancel" | "commit" | "abandon" | "settle";
+}): boolean {
+  if (params.chain == null) return false;
+  try {
+    return settleSuccessionOwed({
+      coordinationDir: params.coordinationDir,
+      chain: params.chain,
+      implementationId: params.implementationId,
+      handoverId: params.handoverId,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(
+      `[omp-automative-subagents] succession owed ${params.action} not settled for ` +
+        `${params.implementationId} (${params.handoverId}): ${message}`,
+    );
+    return false;
+  }
 }
+
+/**
+ * How one owed handover stands on its registry (D32). `settled` means the
+ * commit can never be issued for it; `unreadable` keeps the obligation because
+ * a corrupt registry must never drop an owed commit.
+ */
+export type SuccessionOwedOutcome = "outstanding" | "settled" | "unreadable";
+
+export type SuccessionOwedLookup = (entry: SuccessionAttempt["owed"][number]) => SuccessionOwedOutcome;
 
 /** Why an attempt may not replace the current one; null means it may. */
 export interface SuccessionArmRefusal {
@@ -987,22 +1024,22 @@ export interface SuccessionArmRefusal {
 }
 
 /**
- * The one armability predicate (D26, D29): a claimed attempt blocks re-arming
- * only while one of its owed handovers is still prepared or committed on a
- * registry, and the remaining state rule is the same for the core write and the
- * `/succession` adapter. `states` absent keeps every owed entry outstanding.
+ * The one armability predicate (D26, D29, D32): a claimed attempt blocks
+ * re-arming until every owed handover is settled on its registry. An
+ * outstanding or unreadable lookup blocks; an absent lookup treats every owed
+ * entry as outstanding.
  */
 export function successionArmRefusal(params: {
   chain: string;
   attempt: SuccessionAttempt | null;
   reason: "threshold" | "command";
-  states?: readonly Pick<ImplementationState, "implementationId" | "handover">[];
+  owedOutcome?: SuccessionOwedLookup;
 }): SuccessionArmRefusal | null {
   const attempt = params.attempt;
   if (!attempt) return null;
   if (attempt.state === "claimed" && attempt.owed.length > 0) {
-    const outstanding = params.states
-      ? attempt.owed.filter((entry) => successionOwedOutstanding(entry, params.states!))
+    const outstanding = params.owedOutcome
+      ? attempt.owed.filter((entry) => params.owedOutcome!(entry) !== "settled")
       : attempt.owed;
     if (outstanding.length > 0) {
       return {
@@ -1043,8 +1080,8 @@ export function armSuccession(params: {
   chain: string;
   supervisor: SupervisorIdentity;
   reason: "threshold" | "command";
-  /** Registry states: an owed handover they no longer show does not block (D26). */
-  states?: readonly Pick<ImplementationState, "implementationId" | "handover">[];
+  /** Direct registry outcomes: an owed handover settled elsewhere does not block (D26, D32). */
+  owedOutcome?: SuccessionOwedLookup;
   io?: CoordinationIo;
 }): SuccessionRecord {
   const io = params.io ?? nodeCoordinationIo;
@@ -1068,7 +1105,7 @@ export function armSuccession(params: {
         chain,
         attempt: record.succession,
         reason: params.reason,
-        states: params.states,
+        owedOutcome: params.owedOutcome,
       });
       if (refusal) {
         throw new CoordinationError("conflict", refusal.message, { recoverable: false });

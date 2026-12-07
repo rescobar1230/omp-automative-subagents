@@ -1,10 +1,14 @@
+import { existsSync } from "node:fs";
+
 import {
+  coordinationPaths,
   listImplementationIds,
   readImplementation,
   type HandoverRecord,
   type ImplementationState,
   type OwnerLease,
 } from "../core/coordination.ts";
+import type { SuccessionOwedOutcome } from "../core/succession.ts";
 import { classifyCaller, holdsLease, type CallerClass } from "./caller.ts";
 import type { ExtensionContext } from "./host.ts";
 import { errorMessage } from "./results.ts";
@@ -80,6 +84,33 @@ export interface CommittedLaunch {
   state: ImplementationState;
   handover: HandoverRecord;
   toOwner: OwnerLease;
+}
+
+/**
+ * Read one owed implementation's registry directly (D32). A missing
+ * implementation directory settles the entry; an unreadable registry keeps it
+ * owed; a handover that is committed, adopted or cancelled, or whose id no
+ * longer matches, settles it. A prepared handover or any other phase keeps it
+ * outstanding.
+ */
+export function successionOwedOutcome(
+  coordinationDir: string,
+  entry: { implementationId: string; handoverId: string },
+): SuccessionOwedOutcome {
+  const paths = coordinationPaths(coordinationDir, entry.implementationId);
+  if (!existsSync(paths.implementationDir)) return "settled";
+  let state: ImplementationState | null;
+  try {
+    state = readImplementation(coordinationDir, entry.implementationId);
+  } catch {
+    return "unreadable";
+  }
+  if (!state) return "unreadable";
+  const handover = state.handover;
+  if (!handover || handover.id !== entry.handoverId) return "settled";
+  return handover.phase === "committed" || handover.phase === "adopted" || handover.phase === "cancelled"
+    ? "settled"
+    : "outstanding";
 }
 
 /**
