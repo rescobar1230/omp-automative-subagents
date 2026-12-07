@@ -23,6 +23,7 @@ import {
 } from "../../src/core/coordination.ts";
 import {
   findChainForSession,
+  issueSuccessionToken,
   mutateSuccessionRecord,
   readSuccessionRecord,
   type SuccessionRecord,
@@ -515,6 +516,69 @@ describe("launch failure paths (stories 32, 33, 34)", () => {
     );
   });
 
+  test("a late success for an older attempt after a newer claim kills the returned pane (D32)", async () => {
+    setTmuxEnv("%7");
+    const { h, main, chain } = await readyToLaunch();
+    main.setCurrentModel({ provider: "deepseek", id: "flash" });
+    const fakeExec = main.pi.exec;
+    let resolveExec: ((result: { stdout: string; stderr: string; code: number; killed: boolean }) => void) | undefined;
+    main.pi.exec = () =>
+      new Promise((resolve) => {
+        resolveExec = resolve;
+      });
+    main.tick();
+    assert.equal(recordOf(h, chain).succession?.state, "launching");
+
+    mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => {
+      assert.ok(record.succession);
+      return {
+        result: undefined,
+        record: {
+          ...record,
+          succession: { ...record.succession, launchedAt: Date.now() - 120_000 },
+        },
+      };
+    });
+    main.tick();
+    await flush();
+    assert.equal(recordOf(h, chain).succession?.state, "failed");
+
+    await main.runCommand("succession");
+    assert.equal(recordOf(h, chain).succession?.state, "armed");
+    mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => {
+      assert.ok(record.succession);
+      return {
+        result: undefined,
+        record: {
+          ...record,
+          succession: {
+            ...record.succession,
+            handovers: [{ implementationId: IMPL, handoverId: "handover-next", owner: "Owner" }],
+          },
+        },
+      };
+    });
+    const { token } = issueSuccessionToken({
+      coordinationDir: h.coordinationDir,
+      chain,
+      supervisor: { sessionId: main.sessionId, sessionFile: main.sessionFile },
+      launchedAt: Date.now(),
+    });
+    const next = await h.addSession({ id: "main-c", kind: "main" });
+    const claimedNext = await next.callTool("subagent_claim_succession", { token });
+    assert.ok(!claimedNext.isError, text(claimedNext));
+    assert.equal(recordOf(h, chain).succession?.state, "claimed");
+
+    main.pi.exec = fakeExec;
+    resolveExec?.({ stdout: "%9\n", stderr: "", code: 0, killed: false });
+    await flush();
+
+    const kills = main.execCalls.filter((call) => call.args[0] === "kill-pane");
+    assert.equal(kills.length, 1, "the older attempt's returned pane is killed once");
+    assert.deepEqual(kills[0]!.args, ["kill-pane", "-t", "%9"]);
+    assert.equal(kills.some((call) => call.args.includes("%7")), false, "the old session's own pane is not killed");
+  });
+
   test("a late split-window rejection cannot fail a re-armed attempt (D29)", async () => {
     setTmuxEnv();
     const { h, main, chain } = await readyToLaunch();
@@ -802,6 +866,51 @@ describe("after the claim (stories 38, 39, 40, 41)", () => {
     claimant.tick();
     const settled = recordOf(h, chain).succession;
     assert.deepEqual(settled?.owed, [], "a committed handover is settled, not outstanding");
+    assert.equal(settled?.state, "closed");
+
+    await claimant.runCommand("succession");
+    assert.equal(recordOf(h, chain).succession?.state, "armed", "re-arm is possible again");
+  });
+  test("an abandoned handover whose settlement write was skipped is settled on the next tick (D26)", async () => {
+    setTmuxEnv();
+    const { h, main, chain } = await readyToLaunch();
+    launch(main, { thinking: "high" });
+    await flush();
+    const claimant = await h.addSession({ id: "main-b", kind: "main" });
+    const claimed = await claimant.callTool("subagent_claim_succession", { token: launchedToken(main) });
+    assert.ok(!claimed.isError, text(claimed));
+    const owedId = recordOf(h, chain).succession!.owed[0]!.handoverId;
+
+    const abandoned = await claimant.callTool("subagent_handover", {
+      action: "recover",
+      mode: "abandon",
+      confirm: true,
+      implementation: IMPL,
+      handover_id: owedId,
+    });
+    assert.equal(details(abandoned).status, "abandoned", text(abandoned));
+    assert.equal(registry(h).handover?.phase, "failed");
+
+    // The abandon is durable but its owed-settlement write did not land.
+    mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => {
+      assert.ok(record.succession);
+      return {
+        result: undefined,
+        record: {
+          ...record,
+          succession: {
+            ...record.succession,
+            state: "claimed",
+            owed: [{ implementationId: IMPL, handoverId: owedId }],
+          },
+        },
+      };
+    });
+    assert.equal(recordOf(h, chain).succession?.owed.length, 1);
+
+    claimant.tick();
+    const settled = recordOf(h, chain).succession;
+    assert.deepEqual(settled?.owed, [], "a failed handover is terminal and settles its owed commit");
     assert.equal(settled?.state, "closed");
 
     await claimant.runCommand("succession");
