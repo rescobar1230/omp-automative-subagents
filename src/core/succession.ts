@@ -59,11 +59,17 @@ export interface SuccessionAttempt {
   reason: "threshold" | "command";
   /** When the attempt entered `preparing`; the ready timeout runs from it. */
   preparedAt: number | null;
+  /**
+   * When the attempt entered `briefing`; the scribe deadline also covers an
+   * attempt whose scribe task call was never observed (D28).
+   */
+  briefingAt: number | null;
   /** `runtime.now()` when the launch issued the token; the claim deadline runs from it. */
   launchedAt: number | null;
   /**
-   * The tmux pane this attempt launched the fresh supervisor in, from the old
-   * session's `$TMUX_PANE`. The old session kills that pane after the claim.
+   * The tmux pane `split-window` created for the fresh supervisor, from its
+   * printed pane id; null until the launch returns it. A failed launch kills
+   * this pane; after a claim the old session kills its own `$TMUX_PANE`.
    */
   pane: string | null;
   /** Handovers the claimed supervisor still owes a commit for; closed when empty. */
@@ -84,6 +90,19 @@ export interface SuccessionAttempt {
    * reads as null.
    */
   scribe: SuccessionScribe | null;
+}
+
+/**
+ * The fields that identify one attempt across a concurrent claim or re-arm
+ * (D29). A failure is written only while the record's attempt still carries
+ * all of them.
+ */
+export interface SuccessionAttemptIdentity {
+  state: SuccessionState;
+  fromTerm: number;
+  preparedAt: number | null;
+  launchedAt: number | null;
+  tokenDigest: string | null;
 }
 
 /** The bound succession scribe of one attempt. */
@@ -268,6 +287,10 @@ function validateAttempt(value: unknown): SuccessionAttempt | null {
   if (preparedAt !== null && (typeof preparedAt !== "number" || !Number.isFinite(preparedAt))) {
     throw corrupt("succession preparedAt is invalid");
   }
+  const briefingAt = attempt.briefingAt ?? null;
+  if (briefingAt !== null && (typeof briefingAt !== "number" || !Number.isFinite(briefingAt))) {
+    throw corrupt("succession briefingAt is invalid");
+  }
   const launchedAt = attempt.launchedAt ?? null;
   if (launchedAt !== null && (typeof launchedAt !== "number" || !Number.isFinite(launchedAt))) {
     throw corrupt("succession launchedAt is invalid");
@@ -330,6 +353,7 @@ function validateAttempt(value: unknown): SuccessionAttempt | null {
     updatedAt: attempt.updatedAt as number,
     reason,
     preparedAt,
+    briefingAt,
     launchedAt,
     pane,
     owed,
@@ -655,6 +679,63 @@ function digestToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
+/** The identity a failure pins itself to before it takes the record lock (D29). */
+export function successionAttemptIdentity(attempt: SuccessionAttempt): SuccessionAttemptIdentity {
+  return {
+    state: attempt.state,
+    fromTerm: attempt.fromTerm,
+    preparedAt: attempt.preparedAt,
+    launchedAt: attempt.launchedAt,
+    tokenDigest: attempt.tokenDigest,
+  };
+}
+
+function matchesAttemptIdentity(attempt: SuccessionAttempt, expected: SuccessionAttemptIdentity): boolean {
+  return (
+    attempt.state === expected.state &&
+    attempt.fromTerm === expected.fromTerm &&
+    attempt.preparedAt === expected.preparedAt &&
+    attempt.launchedAt === expected.launchedAt &&
+    attempt.tokenDigest === expected.tokenDigest
+  );
+}
+
+/**
+ * Record the fresh pane `split-window` created, from its printed pane id. The
+ * write is pinned to the launching attempt: a claim or a later attempt changes
+ * the identity, so the result is discarded instead of overwriting newer state.
+ * Returns true only when this call wrote the pane.
+ */
+export function recordSuccessionLaunchedPane(params: {
+  coordinationDir: string;
+  chain: string;
+  expected: SuccessionAttemptIdentity;
+  pane: string;
+  io?: CoordinationIo;
+}): boolean {
+  const io = params.io ?? nodeCoordinationIo;
+  const chain = assertImplementationId(params.chain);
+  const pane = params.pane.trim();
+  if (!pane) throw invalid("A launched succession pane id is required.");
+  if (!readSuccessionRecord(params.coordinationDir, chain, io)) return false;
+  return mutateSuccessionRecord<boolean>(
+    params.coordinationDir,
+    chain,
+    (record) => {
+      const attempt = record.succession;
+      if (!attempt || attempt.state !== "launching" || !matchesAttemptIdentity(attempt, params.expected)) {
+        return { result: false };
+      }
+      if (attempt.pane === pane) return { result: false };
+      return {
+        result: true,
+        record: { ...record, succession: { ...attempt, pane } },
+      };
+    },
+    { io },
+  );
+}
+
 /** `<chain>.<secret>`; the chain may itself contain dots, so split at the last one. */
 function parseToken(token: unknown): { chain: string; digest: string } {
   if (typeof token !== "string") throw invalid("A succession token is required.");
@@ -680,7 +761,7 @@ export function issueSuccessionToken(params: {
   supervisor: SupervisorIdentity;
   /** `runtime.now()` at the launch; the claim deadline runs from it. */
   launchedAt?: number | null;
-  /** The old session's `$TMUX_PANE`: the pane the launch split from and later kills. */
+  /** The old session's `$TMUX_PANE`: the pane the launch split from. */
   pane?: string | null;
   io?: CoordinationIo;
 }): { token: string; record: SuccessionRecord } {
@@ -710,6 +791,7 @@ export function issueSuccessionToken(params: {
           updatedAt: io.now(),
           reason: previous?.reason ?? "command",
           preparedAt: previous?.preparedAt ?? null,
+          briefingAt: previous?.briefingAt ?? null,
           launchedAt: params.launchedAt ?? null,
           pane: params.pane ?? null,
           // The claim's owed commits are exactly the handovers the brief froze.
@@ -885,12 +967,66 @@ export function settleSuccessionOwed(params: {
   );
 }
 
-/** Attempt states a new succession may replace: failed, closed, or already claimed. */
-const REPLACEABLE_ATTEMPT_STATES: Partial<Record<SuccessionState, true>> = {
-  failed: true,
-  closed: true,
-  claimed: true,
-};
+/**
+ * Whether one owed handover still has a prepared or committed handover on its
+ * registry (D26). A settled, mismatched, or absent registry handover owes
+ * nothing more.
+ */
+export function successionOwedOutstanding(
+  entry: SuccessionAttempt["owed"][number],
+  states: readonly Pick<ImplementationState, "implementationId" | "handover">[],
+): boolean {
+  const handover = states.find((state) => state.implementationId === entry.implementationId)?.handover;
+  return handover?.id === entry.handoverId && (handover.phase === "prepared" || handover.phase === "committed");
+}
+
+/** Why an attempt may not replace the current one; null means it may. */
+export interface SuccessionArmRefusal {
+  code: "in-progress" | "owed-commits";
+  message: string;
+}
+
+/**
+ * The one armability predicate (D26, D29): a claimed attempt blocks re-arming
+ * only while one of its owed handovers is still prepared or committed on a
+ * registry, and the remaining state rule is the same for the core write and the
+ * `/succession` adapter. `states` absent keeps every owed entry outstanding.
+ */
+export function successionArmRefusal(params: {
+  chain: string;
+  attempt: SuccessionAttempt | null;
+  reason: "threshold" | "command";
+  states?: readonly Pick<ImplementationState, "implementationId" | "handover">[];
+}): SuccessionArmRefusal | null {
+  const attempt = params.attempt;
+  if (!attempt) return null;
+  if (attempt.state === "claimed" && attempt.owed.length > 0) {
+    const outstanding = params.states
+      ? attempt.owed.filter((entry) => successionOwedOutstanding(entry, params.states!))
+      : attempt.owed;
+    if (outstanding.length > 0) {
+      return {
+        code: "owed-commits",
+        message:
+          `Chain "${params.chain}" cannot be armed: its claimed succession still owes commits for handover(s) ` +
+          `${outstanding.map((entry) => entry.handoverId).join(", ")}; commit or cancel them first.`,
+      };
+    }
+  }
+  const replaceable =
+    params.reason === "threshold"
+      ? attempt.state === "claimed" || attempt.state === "closed"
+      : attempt.state === "failed" || attempt.state === "claimed" || attempt.state === "closed";
+  if (!replaceable) {
+    return {
+      code: "in-progress",
+      message:
+        `Chain "${params.chain}" already has a succession attempt in state "${attempt.state}", ` +
+        "so it cannot be armed.",
+    };
+  }
+  return null;
+}
 
 /**
  * Arm succession for one chain: record an `armed` attempt awaiting the quiet
@@ -907,6 +1043,8 @@ export function armSuccession(params: {
   chain: string;
   supervisor: SupervisorIdentity;
   reason: "threshold" | "command";
+  /** Registry states: an owed handover they no longer show does not block (D26). */
+  states?: readonly Pick<ImplementationState, "implementationId" | "handover">[];
   io?: CoordinationIo;
 }): SuccessionRecord {
   const io = params.io ?? nodeCoordinationIo;
@@ -926,23 +1064,14 @@ export function armSuccession(params: {
           { recoverable: false },
         );
       }
-      const attempt = record.succession;
-      // The record keeps owed commits until the new supervisor issued them, so
-      // a claimed attempt with work outstanding is not replaceable.
-      if (attempt?.state === "claimed" && attempt.owed.length > 0) {
-        throw new CoordinationError(
-          "conflict",
-          `Chain "${chain}" cannot be armed: its claimed succession still owes commits for handover(s) ` +
-            `${attempt.owed.map((entry) => entry.handoverId).join(", ")}; commit or cancel them first.`,
-          { recoverable: false },
-        );
-      }
-      if (attempt && !REPLACEABLE_ATTEMPT_STATES[attempt.state]) {
-        throw new CoordinationError(
-          "conflict",
-          `Chain "${chain}" already has a succession attempt in state "${attempt.state}", so it cannot be armed.`,
-          { recoverable: false },
-        );
+      const refusal = successionArmRefusal({
+        chain,
+        attempt: record.succession,
+        reason: params.reason,
+        states: params.states,
+      });
+      if (refusal) {
+        throw new CoordinationError("conflict", refusal.message, { recoverable: false });
       }
       const next: SuccessionRecord = {
         ...record,
@@ -953,6 +1082,7 @@ export function armSuccession(params: {
           updatedAt: io.now(),
           reason: params.reason,
           preparedAt: null,
+          briefingAt: null,
           launchedAt: null,
           pane: null,
           owed: [],
@@ -970,16 +1100,19 @@ export function armSuccession(params: {
 }
 
 /**
- * Mark the chain's attempt failed with its reason and revoke any token. The
- * attempt's prepared-handover evidence, identity-only ids and step markers stay
- * durable: the failure path reads them to cancel handovers and to avoid
- * repeating a step. `failed` is terminal for the attempt; `/succession` arms a
- * new one.
+ * Mark the chain's attempt failed with its reason and revoke any token, but
+ * only while the record still carries the attempt the caller decided to fail
+ * (D29). The expected identity is compared under the record lock, so a claim or
+ * a re-armed attempt that wins the race keeps its state. The attempt's
+ * prepared-handover evidence, identity-only ids and step markers stay durable:
+ * the failure path reads them to cancel handovers and to avoid repeating a
+ * step. `failed` is terminal for the attempt; `/succession` arms a new one.
  */
 export function failSuccession(params: {
   coordinationDir: string;
   chain: string;
   reason: string;
+  expected: SuccessionAttemptIdentity;
   io?: CoordinationIo;
 }): SuccessionRecord {
   const io = params.io ?? nodeCoordinationIo;
@@ -995,6 +1128,13 @@ export function failSuccession(params: {
         throw new CoordinationError(
           "conflict",
           `Chain "${chain}" has no succession attempt to fail.`,
+          { recoverable: false },
+        );
+      }
+      if (!matchesAttemptIdentity(attempt, params.expected)) {
+        throw new CoordinationError(
+          "conflict",
+          `Chain "${chain}" no longer holds the succession attempt this failure was raised for; nothing was changed.`,
           { recoverable: false },
         );
       }

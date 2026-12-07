@@ -438,11 +438,14 @@ describe("arming supervisor succession", () => {
     assert.match(main.notifies.at(-1)!.message, /already in progress/);
   });
 
-  test("/succession reports the owed re-arm refusal and arms nothing (D17, story 12)", async () => {
+  test("/succession reports the owed re-arm refusal and arms nothing (D17, D26, story 12)", async () => {
     const { h, main, otherMain } = await setup();
     installScribe(h);
     await main.runCommand("succession");
     const chain = chainOf(h, main);
+    const prepared = await handover(main, "prepare", { reason: "supervisor succession" });
+    assert.equal(details(prepared).status, "prepared", text(prepared));
+    const owedHandoverId = details(prepared).handoverId as string;
     mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => {
       assert.ok(record.succession);
       return {
@@ -452,7 +455,7 @@ describe("arming supervisor succession", () => {
           succession: {
             ...record.succession,
             state: "launching",
-            handovers: [{ implementationId: IMPL, handoverId: "handover-owed", owner: "Owner" }],
+            handovers: [{ implementationId: IMPL, handoverId: owedHandoverId, owner: "Owner" }],
           },
         },
       };
@@ -477,7 +480,7 @@ describe("arming supervisor succession", () => {
     assert.deepEqual(after?.succession?.owed, before?.succession?.owed);
     const notice = otherMain.notifies.at(-1);
     assert.equal(notice?.type, "warning");
-    assert.match(notice?.message ?? "", /handover-owed/);
+    assert.match(notice?.message ?? "", new RegExp(owedHandoverId));
     assert.match(notice?.message ?? "", /commit or cancel/i);
   });
 
@@ -551,6 +554,7 @@ describe("succession core rules (D3)", () => {
           updatedAt: Date.now(),
           reason: "threshold",
           preparedAt: null,
+          briefingAt: null,
           launchedAt: null,
           pane: null,
           owed: [],
@@ -586,6 +590,7 @@ describe("succession core rules (D3)", () => {
           updatedAt: Date.now(),
           reason: "threshold",
           preparedAt: null,
+          briefingAt: null,
           launchedAt: null,
           pane: null,
           owed: [],
