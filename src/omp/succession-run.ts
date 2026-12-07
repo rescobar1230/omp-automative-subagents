@@ -242,7 +242,7 @@ function launchSuccessor(
     env: process.env,
     model,
     thinking: runtime.getThinkingLevel(),
-    extensions: cliExtensionPaths(process.argv, process.cwd()),
+    extensions: cliExtensionPaths(process.argv, ctx.cwd),
     firstPrompt: firstPrompt({
       briefPath: briefPath(runtime.coordinationDir, chain, attempt.fromTerm),
       token: issued.token,
@@ -262,7 +262,10 @@ function launchSuccessor(
       }
     })
     .catch((error: unknown) => {
-      failSuccessionAttempt(ctx, runtime, chain, `tmux split-window failed: ${errorMessage(error)}`, states);
+      // The rejection may quote the argv, which carries the token; the token is
+      // a credential that must never reach the failure record, a notice or a log.
+      const message = errorMessage(error).split(issued.token).join("<redacted token>");
+      failSuccessionAttempt(ctx, runtime, chain, `tmux split-window failed: ${message}`, states);
     });
 }
 

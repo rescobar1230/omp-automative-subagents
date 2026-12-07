@@ -243,9 +243,6 @@ describe("the split-window launch (stories 29, 30, 31, 45)", () => {
   test("forwards the pane, cwd, OMP_ variables, model, thinking, extensions and a claimable prompt", async () => {
     setTmuxEnv();
     setForwardedOmpEnv();
-    const extensionPath = resolve(process.cwd(), "src/omp/extension.ts");
-    const attachedExtension = resolve(process.cwd(), "src/other.ts");
-    const hookPath = resolve(process.cwd(), "hooks/hook.ts");
     process.argv = [
       "node",
       "omp",
@@ -261,6 +258,12 @@ describe("the split-window launch (stories 29, 30, 31, 45)", () => {
       "./ignored.ts",
     ];
     const { h, main, chain } = await readyToLaunch();
+    // Extensions resolve against the old session's cwd, the same cwd passed to
+    // the split-window `-c`; in the harness that cwd is not the test process's cwd.
+    assert.notEqual(main.ctx.cwd, process.cwd(), "the harness cwd differs from process.cwd()");
+    const extensionPath = resolve(main.ctx.cwd, "src/omp/extension.ts");
+    const attachedExtension = resolve(main.ctx.cwd, "src/other.ts");
+    const hookPath = resolve(main.ctx.cwd, "hooks/hook.ts");
     launch(main, { thinking: "high" });
     await flush();
 
@@ -367,6 +370,31 @@ describe("launch failure paths (stories 32, 33, 34)", () => {
     );
   });
 
+  test("an exec rejection that quotes argv never leaks the token into the failure or notices", async () => {
+    setTmuxEnv();
+    const { h, main, chain } = await readyToLaunch();
+    main.setCurrentModel({ provider: "deepseek", id: "flash" });
+    main.setThinkingLevel("high");
+    let argv: string[] = [];
+    main.pi.exec = async (_command, args) => {
+      argv = [...args];
+      throw new Error(`spawn failed: ${args.join(" ")}`);
+    };
+    main.tick();
+    await flush();
+
+    const token = /subagent_claim_succession \{"token":"([^"]+)"\}/.exec(argv.at(-1) ?? "")?.[1];
+    assert.ok(token, "the rejected argv carried the token");
+    const failed = recordOf(h, chain).succession;
+    assert.equal(failed?.state, "failed");
+    assert.match(failed?.failure ?? "", /split-window failed/);
+    assert.equal((failed?.failure ?? "").includes(token), false, "the failure reason never stores the token");
+    assert.ok(main.notifies.length >= 1, "the failure is reported once");
+    for (const notice of main.notifies) {
+      assert.equal(notice.message.includes(token), false, "no notice echoes the token");
+    }
+  });
+
   test("the old supervisor fails a launching attempt after 120 s and refuses the late claim", async () => {
     setTmuxEnv();
     const { h, main, chain } = await readyToLaunch();
@@ -413,6 +441,11 @@ describe("after the claim (stories 38, 39, 40, 41)", () => {
 
     const owedId = recordOf(h, chain).succession!.owed[0]!.handoverId;
 
+    const claimText = text(claimed);
+    assert.ok(claimText.includes(briefPath(h.coordinationDir, chain, 1)), `the claim names the brief: ${claimText}`);
+    assert.ok(claimText.includes(owedId), `the claim names each owed handover: ${claimText}`);
+    assert.equal(claimText.includes(token), false, "the claim result never echoes the token");
+
     main.tick();
     const kills = main.execCalls.filter((call) => call.args[0] === "kill-pane");
     assert.equal(kills.length, 1, "the old session kills its own pane once");
@@ -453,6 +486,32 @@ describe("after the claim (stories 38, 39, 40, 41)", () => {
     assert.ok(!adopted.isError, text(adopted));
     assert.equal(registry(h).owner?.sessionFile, fresh.sessionFile, "the fresh owner is the claimed supervisor's child");
     assert.equal(registry(h).owner?.generation, 2);
+  });
+
+  test("cancelling the owed handover closes the record and the old session still kills its pane", async () => {
+    setTmuxEnv();
+    const { h, main, chain } = await readyToLaunch();
+    launch(main, { thinking: "high" });
+    await flush();
+    const claimant = await h.addSession({ id: "main-b", kind: "main" });
+    const claimed = await claimant.callTool("subagent_claim_succession", { token: launchedToken(main) });
+    assert.ok(!claimed.isError, text(claimed));
+    const owedId = recordOf(h, chain).succession!.owed[0]!.handoverId;
+
+    const cancelled = await claimant.callTool("subagent_handover", {
+      action: "cancel",
+      implementation: IMPL,
+      handover_id: owedId,
+    });
+    assert.equal(details(cancelled).status, "cancelled", text(cancelled));
+    const after = recordOf(h, chain).succession;
+    assert.deepEqual(after?.owed, [], "the cancelled handover is no longer owed");
+    assert.equal(after?.state, "closed", "a claim that owes nothing after the cancel is complete");
+
+    main.tick();
+    const kills = main.execCalls.filter((call) => call.args[0] === "kill-pane");
+    assert.equal(kills.length, 1, "the superseded session kills its pane even when the record is closed");
+    assert.deepEqual(kills[0]!.args, ["kill-pane", "-t", PANE]);
   });
 });
 

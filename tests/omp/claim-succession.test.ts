@@ -218,7 +218,7 @@ describe("subagent_claim_succession", () => {
     assert.ok(after);
     assert.equal(after.current.term, before.current.term + 1);
     assert.equal(after.revision, before.revision + 1, "only the winning claim wrote the record");
-    assert.equal(after.succession?.state, "claimed");
+    assert.equal(after.succession?.state, "closed", "a claim that owes nothing is complete");
     assert.ok(
       after.current.sessionId === supervisorB.sessionId || after.current.sessionId === supervisorC.sessionId,
       "the record names the winning session",

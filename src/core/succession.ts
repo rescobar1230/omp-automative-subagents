@@ -827,11 +827,11 @@ export function claimSuccession(params: {
           sessionFile: claimant.sessionFile,
           startedAt: now,
         },
-        // A launched succession that froze no handover owes no commit, so it is
-        // complete the moment the claim lands (D17).
+        // A succession that froze no handover owes no commit, so it is complete
+        // the moment the claim lands (D17).
         succession: {
           ...attempt,
-          state: attempt.launchedAt !== null && attempt.owed.length === 0 ? "closed" : "claimed",
+          state: attempt.owed.length === 0 ? "closed" : "claimed",
           updatedAt: now,
         },
         supersededSessionIds,
@@ -927,6 +927,16 @@ export function armSuccession(params: {
         );
       }
       const attempt = record.succession;
+      // The record keeps owed commits until the new supervisor issued them, so
+      // a claimed attempt with work outstanding is not replaceable.
+      if (attempt?.state === "claimed" && attempt.owed.length > 0) {
+        throw new CoordinationError(
+          "conflict",
+          `Chain "${chain}" cannot be armed: its claimed succession still owes commits for handover(s) ` +
+            `${attempt.owed.map((entry) => entry.handoverId).join(", ")}; commit or cancel them first.`,
+          { recoverable: false },
+        );
+      }
       if (attempt && !REPLACEABLE_ATTEMPT_STATES[attempt.state]) {
         throw new CoordinationError(
           "conflict",
@@ -1001,6 +1011,7 @@ export function failSuccession(params: {
           ...attempt,
           state: "failed",
           tokenDigest: null,
+          owed: [],
           failure: reason,
           updatedAt: io.now(),
         },

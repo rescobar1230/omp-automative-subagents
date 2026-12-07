@@ -143,7 +143,7 @@ describe("succession record", () => {
       assert.equal(claimed.current.term, 2);
       assert.equal(claimed.current.sessionId, fresh.sessionId);
       assert.equal(claimed.current.sessionFile, fresh.sessionFile);
-      assert.equal(claimed.succession?.state, "claimed");
+      assert.equal(claimed.succession?.state, "closed", "a claim that owes nothing is complete");
       assert.equal(claimed.succession?.fromTerm, 1);
 
       expectError(() => claimSuccession({ coordinationDir, token, claimant: fresh, io }), "conflict");
@@ -426,7 +426,7 @@ describe("succession record", () => {
       const record = readSuccessionRecord(coordinationDir, created.chain);
       assert.equal(record?.current.term, 2);
       assert.equal(record?.current.sessionId, winners[0].sessionId);
-      assert.equal(record?.succession?.state, "claimed");
+      assert.equal(record?.succession?.state, "closed", "a claim that owes nothing is complete");
       assert.ok(!existsSync(join(successionChainDir(coordinationDir, created.chain), "record.lock")));
     });
   });
@@ -504,6 +504,7 @@ describe("succession record", () => {
       assert.equal(failed.succession?.state, "failed");
       assert.equal(failed.succession?.failure, "ready acknowledgement timed out");
       assert.equal(failed.succession?.tokenDigest, null, "failure revokes the token");
+      assert.deepEqual(failed.succession?.owed, [], "a failed attempt owes nothing");
       assert.equal(failed.succession?.preparedAt, preparedAt);
       assert.deepEqual(failed.succession?.handovers, handovers);
       assert.deepEqual(failed.succession?.identityOnly, ["impl-3"]);
@@ -606,6 +607,72 @@ describe("succession record", () => {
       const closed = readSuccessionRecord(coordinationDir, created.chain, io);
       assert.deepEqual(closed?.succession?.owed, []);
       assert.equal(closed?.succession?.state, "closed", "the record closes when nothing is owed");
+    });
+  });
+
+  it("refuses to re-arm a claimed attempt that still owes commits (D17)", async () => {
+    await withTempDir("core-succession-owed-rearm", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
+      const fresh: SupervisorIdentity = { sessionId: "session-fresh", sessionFile: null };
+      const created = createChain({ coordinationDir, supervisor: alice, io });
+      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", io });
+      mutateSuccessionRecord<void>(
+        coordinationDir,
+        created.chain,
+        (record) => {
+          assert.ok(record.succession);
+          return {
+            result: undefined,
+            record: {
+              ...record,
+              succession: {
+                ...record.succession,
+                handovers: [
+                  { implementationId: "impl-1", handoverId: "handover-1", owner: "OwnerOne" },
+                  { implementationId: "impl-2", handoverId: "handover-2", owner: "OwnerTwo" },
+                ],
+              },
+            },
+          };
+        },
+        { io },
+      );
+      const { token } = issueSuccessionToken({
+        coordinationDir,
+        chain: created.chain,
+        supervisor: alice,
+        launchedAt: io.now(),
+        pane: "%3",
+        io,
+      });
+      claimSuccession({ coordinationDir, token, claimant: fresh, io });
+      const before = readSuccessionRecord(coordinationDir, created.chain, io);
+      assert.ok(before);
+      assert.equal(before.succession?.state, "claimed");
+      assert.equal(before.succession?.owed.length, 2);
+
+      const error = expectError(
+        () =>
+          armSuccession({
+            coordinationDir,
+            chain: created.chain,
+            supervisor: { sessionId: fresh.sessionId, sessionFile: fresh.sessionFile },
+            reason: "command",
+            io,
+          }),
+        "conflict",
+      );
+      assert.match(error.message, /handover-1/);
+      assert.match(error.message, /handover-2/);
+      assert.match(error.message, /commit or cancel/i);
+      assert.deepEqual(
+        readSuccessionRecord(coordinationDir, created.chain, io),
+        before,
+        "the refused re-arm writes nothing",
+      );
     });
   });
 
@@ -828,7 +895,8 @@ describe("core refusal after a claim", () => {
         io,
       });
       const { token } = issueSuccessionToken({ coordinationDir, chain: chain.chain, supervisor: alice, io });
-      claimSuccession({ coordinationDir, token, claimant: bob, io });
+      const claimed = claimSuccession({ coordinationDir, token, claimant: bob, io });
+      assert.equal(claimed.succession?.state, "closed", "the claim owed nothing and is complete");
 
       const expectedRevision = readImplementation(coordinationDir, "impl", io)?.revision;
       assert.ok(expectedRevision !== undefined);
