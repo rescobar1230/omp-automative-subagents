@@ -41,6 +41,8 @@ import {
 } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { acquireLock, LOCK_STALE_MS, readLock, type LockTarget } from "./lock.ts";
+import { resolveSupervisor } from "./succession.ts";
 import { isCompleteSubagentLoadout, type SubagentLoadout } from "./session.ts";
 import type { OwnerIdentity } from "./owner-identity.ts";
 import { validateVerificationLedger, type VerificationLedger } from "./verification.ts";
@@ -89,9 +91,6 @@ const IMPLEMENTATION_ID_MAX_LENGTH = 64;
 const IMPLEMENTATION_ID_RE = new RegExp(
   `^[A-Za-z0-9][A-Za-z0-9._-]{0,${IMPLEMENTATION_ID_MAX_LENGTH - 1}}$`,
 );
-const LOCK_STALE_MS = 30_000;
-const LOCK_RETRY_MS = 25;
-const LOCK_RETRY_ATTEMPTS = 40; // ~1s of serialized contention before giving up
 const MAX_CHECKPOINT_CHARS = 24_000;
 const MAX_DELIVERED_EVENTS = 256;
 const MAX_OWNER_HISTORY = 8;
@@ -292,19 +291,6 @@ export const nodeCoordinationIo: CoordinationIo = {
   },
 };
 
-function sleepSync(ms: number): void {
-  if (ms <= 0) return;
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    /* fall back to a busy wait only if atomics are unavailable */
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      /* spin */
-    }
-  }
-}
-
 // ── Paths ────────────────────────────────────────────────────────────────────
 
 export interface CoordinationPaths {
@@ -327,8 +313,12 @@ export function defaultCoordinationDir(home: string = homedir()): string {
   return join(home, ".omp", "agent", "coordination");
 }
 
+export function isImplementationId(id: unknown): id is string {
+  return typeof id === "string" && IMPLEMENTATION_ID_RE.test(id);
+}
+
 export function assertImplementationId(id: unknown): string {
-  if (typeof id !== "string" || !IMPLEMENTATION_ID_RE.test(id)) {
+  if (!isImplementationId(id)) {
     throw new CoordinationError(
       "invalid",
       `Invalid implementation identity ${JSON.stringify(id)}. Use 1-${IMPLEMENTATION_ID_MAX_LENGTH} characters of A-Z a-z 0-9 . _ - (must start alphanumeric).`,
@@ -998,6 +988,12 @@ export interface ImplementationState {
   coordinationDir: string;
   supervisorSessionId: string;
   supervisorSessionFile: string | null;
+  /**
+   * Successor chain whose current term is the supervisor. Null (legacy) means
+   * authority comes from the establishment fields above; those stay evidence and
+   * are never rewritten by a claim.
+   */
+  supervisorChain: string | null;
   createdAt: number;
   updatedAt: number;
   /** Monotonic generation high-water; never lowered by history pruning. */
@@ -2426,6 +2422,17 @@ function validateState(value: unknown): ImplementationState {
   if (typeof value.supervisorSessionId !== "string" || !value.supervisorSessionId) {
     throw corrupt("supervisorSessionId is missing");
   }
+  // Absent legacy field reads as null; a present non-string or malformed chain
+  // fails closed instead of silently falling back to the legacy authority.
+  let supervisorChain: string | null = null;
+  if (value.supervisorChain !== undefined && value.supervisorChain !== null) {
+    if (typeof value.supervisorChain !== "string") throw corrupt("supervisorChain must be a string or null");
+    try {
+      supervisorChain = assertImplementationId(value.supervisorChain);
+    } catch {
+      throw corrupt("supervisorChain is invalid");
+    }
+  }
   if (!isPlainObject(value.workers)) throw corrupt("workers must be an object");
   const workers: Record<string, WorkerRecord> = {};
   for (const [id, record] of Object.entries(value.workers)) {
@@ -2539,6 +2546,7 @@ function validateState(value: unknown): ImplementationState {
     coordinationDir: value.coordinationDir,
     supervisorSessionId: value.supervisorSessionId,
     supervisorSessionFile: isStringOrNull(value.supervisorSessionFile) ? value.supervisorSessionFile : null,
+    supervisorChain,
     createdAt: isFiniteNumber(value.createdAt) ? value.createdAt : 0,
     updatedAt: isFiniteNumber(value.updatedAt) ? value.updatedAt : 0,
     generationHighWater: highWater,
@@ -2561,91 +2569,9 @@ function validateState(value: unknown): ImplementationState {
 
 // ── Lock + persistence ───────────────────────────────────────────────────────
 
-interface LockPayload {
-  token: string;
-  pid: number;
-  at: number;
-  implementationId: string;
-}
-
-function readLock(paths: CoordinationPaths, io: CoordinationIo): LockPayload | null {
-  const raw = io.readFile(paths.lockPath);
-  if (raw == null) return null;
-  try {
-    const parsed = JSON.parse(raw) as LockPayload;
-    if (isPlainObject(parsed) && typeof parsed.token === "string" && isFiniteNumber(parsed.at)) {
-      return parsed;
-    }
-  } catch {
-    /* corrupt lock is treated as held below */
-  }
-  return { token: "", pid: 0, at: 0, implementationId: "" };
-}
-
-function acquireLock(
-  paths: CoordinationPaths,
-  io: CoordinationIo,
-  options: { retryAttempts?: number; staleMs?: number } = {},
-): { token: string; release: () => void } {
-  const retryAttempts = options.retryAttempts ?? LOCK_RETRY_ATTEMPTS;
-  const staleMs = options.staleMs ?? LOCK_STALE_MS;
-  io.ensureDir(paths.implementationDir);
-  const token = `${io.pid()}-${randomUUID()}`;
-
-  for (let attempt = 0; attempt <= retryAttempts; attempt++) {
-    const payload: LockPayload = {
-      token,
-      pid: io.pid(),
-      at: io.now(),
-      implementationId: paths.implementationDir,
-    };
-    if (io.createExclusive(paths.lockPath, JSON.stringify(payload))) {
-      return {
-        token,
-        release() {
-          const current = readLock(paths, io);
-          if (current?.token === token) io.remove(paths.lockPath);
-        },
-      };
-    }
-
-    const held = readLock(paths, io);
-    if (!held) {
-      // Vanished between create and read; retry immediately.
-      if (attempt < retryAttempts) continue;
-    }
-    const age = held ? Math.max(0, io.now() - held.at) : 0;
-    const fileAge = Math.max(0, io.now() - (io.mtimeMs(paths.lockPath) ?? io.now()));
-    const recentUnreadable = !!held && !held.token && fileAge < 2_000;
-    if (recentUnreadable && attempt < retryAttempts) {
-      // A live writer may still be publishing (legacy/partial lock). Give it a
-      // brief grace window instead of declaring it stale.
-      sleepSync(LOCK_RETRY_MS);
-      continue;
-    }
-    const ownerDead = held ? held.pid > 0 && !io.isProcessAlive(held.pid) : true;
-    const stale = !held || age > staleMs || ownerDead;
-    if (stale) {
-      throw new CoordinationError(
-        "stale-lock",
-        `Coordination lock for ${paths.implementationDir} appears stale or unreadable ` +
-          `(age ${age}ms, pid ${held?.pid ?? "unknown"}). Refusing to guess ownership.`,
-        {
-          hint:
-            "Confirm no other managed runtime is active, then remove the lock file manually or via subagent_handover recover mode=clear-stale-lock with explicit confirm.",
-        },
-      );
-    }
-    if (attempt === retryAttempts) {
-      throw new CoordinationError(
-        "busy",
-        `Coordination registry is busy (held by pid ${held?.pid ?? "unknown"} for ${age}ms).`,
-        { hint: "Retry shortly; concurrent mutations are serialized, never merged." },
-      );
-    }
-    sleepSync(LOCK_RETRY_MS);
-  }
-  throw new CoordinationError("busy", "Could not acquire the coordination lock.");
+/** Lock target for a registry implementation; the shared lock lives in `lock.ts`. */
+function lockTarget(paths: CoordinationPaths): LockTarget {
+  return { dir: paths.implementationDir, lockPath: paths.lockPath };
 }
 
 /**
@@ -2798,7 +2724,7 @@ export function mutateImplementation<T>(
 ): T {
   const io = options.io ?? nodeCoordinationIo;
   const paths = coordinationPaths(coordinationDir, implementationId);
-  const lock = acquireLock(paths, io, options);
+  const lock = acquireLock(lockTarget(paths), io, options);
   try {
     const state = readStateRaw(paths, io);
     if (!state && options.requireExisting) {
@@ -2843,7 +2769,7 @@ export function readImplementation(
   io: CoordinationIo = nodeCoordinationIo,
 ): ImplementationState | null {
   const paths = coordinationPaths(coordinationDir, implementationId);
-  const held = readLock(paths, io);
+  const held = readLock(lockTarget(paths), io);
   if (held) {
     const age = Math.max(0, io.now() - held.at);
     const fileAge = Math.max(0, io.now() - (io.mtimeMs(paths.lockPath) ?? io.now()));
@@ -3271,6 +3197,8 @@ export function establishImplementation(params: {
   implementationId: string;
   supervisorSessionId: string;
   supervisorSessionFile: string | null;
+  /** Chain named by the new registry; existing registries keep their own. */
+  supervisorChain?: string | null;
   owner: OwnerLease;
   replaceExisting?: boolean;
   /** Prelaunch reservation generation that must match the skeleton. */
@@ -3289,7 +3217,8 @@ export function establishImplementation(params: {
       if (existing) {
         // Authority is checked under the lock BEFORE any mutation. A foreign
         // top-level session can never steal/replace this registry.
-        if (existing.supervisorSessionId !== params.supervisorSessionId) {
+        const supervisor = resolveSupervisor(existing, io);
+        if (supervisor.sessionId !== params.supervisorSessionId) {
           throw new CoordinationError(
             "forbidden",
             `Implementation "${implementationId}" belongs to a different supervisor session; replacement was refused without mutation.`,
@@ -3302,8 +3231,8 @@ export function establishImplementation(params: {
         assertExecutionRunning(existing, "Managed establishment/replacement");
         if (
           params.supervisorSessionFile &&
-          existing.supervisorSessionFile &&
-          resolve(params.supervisorSessionFile) !== resolve(existing.supervisorSessionFile)
+          supervisor.sessionFile &&
+          resolve(params.supervisorSessionFile) !== resolve(supervisor.sessionFile)
         ) {
           throw new CoordinationError(
             "forbidden",
@@ -3385,6 +3314,7 @@ export function establishImplementation(params: {
         coordinationDir,
         supervisorSessionId: params.supervisorSessionId,
         supervisorSessionFile: params.supervisorSessionFile ?? null,
+        supervisorChain: params.supervisorChain ?? null,
         createdAt: now,
         updatedAt: now,
         generationHighWater: Math.max(1, params.owner.generation),
@@ -3417,6 +3347,8 @@ export function reserveManagedEstablishment(params: {
   implementationId: string;
   supervisorSessionId: string;
   supervisorSessionFile: string | null;
+  /** Chain named by the reservation skeleton; existing registries keep their own. */
+  supervisorChain?: string | null;
   /** Explicit replaceExisting opt-in; false rejects another in-flight skeleton. */
   allowOwnerlessReplacement?: boolean;
   io?: CoordinationIo;
@@ -3437,6 +3369,7 @@ export function reserveManagedEstablishment(params: {
           coordinationDir,
           supervisorSessionId: params.supervisorSessionId,
           supervisorSessionFile: params.supervisorSessionFile ?? null,
+          supervisorChain: params.supervisorChain ?? null,
           createdAt: now,
           updatedAt: now,
           generationHighWater: 1,
@@ -3457,7 +3390,8 @@ export function reserveManagedEstablishment(params: {
         };
         return { result: { generation: 1, state }, persist: true };
       }
-      if (existing.supervisorSessionId !== params.supervisorSessionId) {
+      const supervisor = resolveSupervisor(existing, io);
+      if (supervisor.sessionId !== params.supervisorSessionId) {
         throw new CoordinationError(
           "forbidden",
           `Implementation "${implementationId}" belongs to a different supervisor session; no generation was reserved.`,
@@ -3466,8 +3400,8 @@ export function reserveManagedEstablishment(params: {
       }
       if (
         params.supervisorSessionFile &&
-        existing.supervisorSessionFile &&
-        resolve(params.supervisorSessionFile) !== resolve(existing.supervisorSessionFile)
+        supervisor.sessionFile &&
+        resolve(params.supervisorSessionFile) !== resolve(supervisor.sessionFile)
       ) {
         throw new CoordinationError(
           "forbidden",
@@ -3515,6 +3449,7 @@ export function assertSupervisor(
   state: ImplementationState,
   supervisorSessionId: string,
   context: { isSubagentProcess: boolean },
+  io: CoordinationIo = nodeCoordinationIo,
 ): void {
   if (context.isSubagentProcess) {
     throw new CoordinationError(
@@ -3523,7 +3458,7 @@ export function assertSupervisor(
       { recoverable: false },
     );
   }
-  if (!supervisorSessionId || state.supervisorSessionId !== supervisorSessionId) {
+  if (!supervisorSessionId || resolveSupervisor(state, io).sessionId !== supervisorSessionId) {
     throw new CoordinationError(
       "forbidden",
       `This session is not the supervisor of implementation "${state.implementationId}" ` +
@@ -3597,7 +3532,8 @@ export function setMandateBaseline(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      if (!params.supervisorSessionId || state.supervisorSessionId !== params.supervisorSessionId) {
+      const supervisor = resolveSupervisor(state, io);
+      if (!params.supervisorSessionId || supervisor.sessionId !== params.supervisorSessionId) {
         throw new CoordinationError(
           "forbidden",
           "Only the owning supervisor session may record or replace an implementation mandate.",
@@ -3606,8 +3542,8 @@ export function setMandateBaseline(params: {
       }
       if (
         params.supervisorSessionFile &&
-        state.supervisorSessionFile &&
-        resolve(params.supervisorSessionFile) !== resolve(state.supervisorSessionFile)
+        supervisor.sessionFile &&
+        resolve(params.supervisorSessionFile) !== resolve(supervisor.sessionFile)
       ) {
         throw new CoordinationError(
           "forbidden",
@@ -3800,11 +3736,12 @@ export function restartExecution(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess });
+      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess }, io);
+      const supervisor = resolveSupervisor(state, io);
       if (
         params.supervisorSessionFile &&
-        state.supervisorSessionFile &&
-        resolve(params.supervisorSessionFile) !== resolve(state.supervisorSessionFile)
+        supervisor.sessionFile &&
+        resolve(params.supervisorSessionFile) !== resolve(supervisor.sessionFile)
       ) {
         throw new CoordinationError(
           "forbidden",
@@ -3990,7 +3927,7 @@ export function requestStop(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess });
+      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess }, io);
       if (isExecutionFenced(state)) {
         // Preserve the exact original provenance: no timestamp or reason
         // rewrite and no second external effect. Repeated calls may only
@@ -5083,9 +5020,12 @@ export function beginHandover(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      assertSupervisor(state, params.supervisorSessionId, {
-        isSubagentProcess: params.isSubagentProcess,
-      });
+      assertSupervisor(
+        state,
+        params.supervisorSessionId,
+        { isSubagentProcess: params.isSubagentProcess },
+        io,
+      );
       assertExecutionRunning(state, "Preparing a handover");
       if (!state.owner || state.owner.status !== "active") {
         if (params.contextTrigger && state.owner && state.contextHandover?.generation === state.owner.generation) {
@@ -5306,7 +5246,7 @@ export function commitHandover(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess });
+      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess }, io);
       assertExecutionRunning(state, "Committing a handover");
       const handover = state.handover;
       if (!handover || handover.id !== params.handoverId) {
@@ -5513,7 +5453,7 @@ export function cancelHandover(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess });
+      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess }, params.io);
       const handover = state.handover;
       if (!handover || handover.id !== params.handoverId) {
         throw new CoordinationError("not-found", `Unknown handover "${params.handoverId}".`);
@@ -5598,7 +5538,7 @@ export function failHandover(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess });
+      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess }, params.io);
       const handover = state.handover;
       if (!handover || handover.id !== params.handoverId) {
         throw new CoordinationError("not-found", `Unknown handover "${params.handoverId}".`);
@@ -6213,15 +6153,16 @@ export function beginOwnerReplacement(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      if (state.supervisorSessionId !== params.supervisorSessionId) {
+      const supervisor = resolveSupervisor(state, io);
+      if (supervisor.sessionId !== params.supervisorSessionId) {
         throw new CoordinationError("forbidden", "Replacement is not authorized for this supervisor session.", {
           recoverable: false,
         });
       }
       if (
         params.supervisorSessionFile &&
-        state.supervisorSessionFile &&
-        resolve(params.supervisorSessionFile) !== resolve(state.supervisorSessionFile)
+        supervisor.sessionFile &&
+        resolve(params.supervisorSessionFile) !== resolve(supervisor.sessionFile)
       ) {
         throw new CoordinationError("forbidden", "Replacement supervisor session file mismatch.", {
           recoverable: false,
@@ -6494,9 +6435,11 @@ function assertRecoverySupervisor(
   state: ImplementationState,
   expectedSupervisorSessionId: string | undefined,
   expectedSupervisorSessionFile: string | undefined,
+  io: CoordinationIo = nodeCoordinationIo,
 ): void {
   if (expectedSupervisorSessionId === undefined) return;
-  if (state.supervisorSessionId !== expectedSupervisorSessionId) {
+  const supervisor = resolveSupervisor(state, io);
+  if (supervisor.sessionId !== expectedSupervisorSessionId) {
     throw new CoordinationError(
       "forbidden",
       "Recovery authority does not match the durable supervisor session; no recovery mutation was made.",
@@ -6505,8 +6448,8 @@ function assertRecoverySupervisor(
   }
   if (
     expectedSupervisorSessionFile &&
-    state.supervisorSessionFile &&
-    resolve(state.supervisorSessionFile) !== resolve(expectedSupervisorSessionFile)
+    supervisor.sessionFile &&
+    resolve(supervisor.sessionFile) !== resolve(expectedSupervisorSessionFile)
   ) {
     throw new CoordinationError(
       "forbidden",
@@ -6530,7 +6473,7 @@ export function clearStaleLock(params: {
   }
   const io = params.io ?? nodeCoordinationIo;
   const paths = coordinationPaths(params.coordinationDir, params.implementationId);
-  const held = readLock(paths, io);
+  const held = readLock(lockTarget(paths), io);
   if (!held) return;
   const age = Math.max(0, io.now() - held.at);
   const dead = held.pid > 0 && !io.isProcessAlive(held.pid);
@@ -6564,6 +6507,7 @@ export function clearStaleLock(params: {
       authority,
       params.expectedSupervisorSessionId,
       params.expectedSupervisorSessionFile ?? undefined,
+      io,
     );
   }
   io.remove(paths.lockPath);
@@ -6583,7 +6527,7 @@ export function restoreBackup(params: {
   }
   const io = params.io ?? nodeCoordinationIo;
   const paths = coordinationPaths(params.coordinationDir, params.implementationId);
-  const lock = acquireLock(paths, io);
+  const lock = acquireLock(lockTarget(paths), io);
   try {
     const raw = io.readFile(paths.backupPath);
     if (raw == null) {
@@ -6606,6 +6550,7 @@ export function restoreBackup(params: {
       restored,
       params.expectedSupervisorSessionId,
       params.expectedSupervisorSessionFile ?? undefined,
+      io,
     );
     // A backup predating a durable stop must never resurrect execution
     // authority. Preserve the newer stop evidence verbatim; this is recovery

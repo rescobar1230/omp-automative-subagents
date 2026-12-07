@@ -30,8 +30,14 @@ import {
   reserveManagedEstablishment,
   type ImplementationState,
 } from "../../core/coordination.ts";
-import { classifyCaller } from "../caller.ts";
+import { classifyCaller, supervisorArtifactsDir } from "../caller.ts";
 import { findCommittedLaunch } from "../registry.ts";
+import {
+  ensureChainForSession,
+  isSupersededSession,
+  resolveSupervisor,
+  type SupervisorIdentity,
+} from "../../core/succession.ts";
 import { errorMessage } from "../results.ts";
 import type { Runtime } from "../extension.ts";
 import type { BeforeSubagentSpawnEvent, ExtensionContext, SessionStartEvent, ToolResult } from "../host.ts";
@@ -171,6 +177,16 @@ export async function establish(
     coordinationPaths(runtime.coordinationDir, implementationId);
     const supervisorSessionId = ctx.sessionManager.getSessionId();
     const supervisorSessionFile = ctx.sessionManager.getSessionFile() ?? null;
+    // D11 (story 38): a claimed-away session heads no chain but is still a main
+    // session, so classification cannot see its loss. The record history is the
+    // only evidence; refuse before any chain or registry is created.
+    if (ctx.agent.kind === "main" && isSupersededSession(runtime.coordinationDir, supervisorSessionId)) {
+      throw new CoordinationError(
+        "forbidden",
+        "This supervisor session's term was claimed by a successor, so it cannot establish a new implementation.",
+        { recoverable: false },
+      );
+    }
     const existing = readImplementation(runtime.coordinationDir, implementationId);
     // Classify against the registry this call would create when none exists:
     // only a main session can be its supervisor.
@@ -215,6 +231,15 @@ export async function establish(
       implementationId,
       supervisorSessionId,
       supervisorSessionFile,
+      // Find-or-create before the reservation and without nesting locks: the
+      // exclusive index names one chain per supervisor, and the registry lock
+      // is acquired only afterwards. A refused reservation can leave a freshly
+      // created empty chain; that is harmless because this session reuses it
+      // next time, and no registry named it.
+      supervisorChain: ensureChainForSession({
+        coordinationDir: runtime.coordinationDir,
+        supervisor: { sessionId: supervisorSessionId, sessionFile: supervisorSessionFile },
+      }).chain,
     });
     writeReservation(runtime.coordinationDir, {
       implementationId,
@@ -272,8 +297,20 @@ export function completeEstablishment(
   const sessionDir = resolve(dirname(sessionFile));
   for (const { state, reservation } of openReservations(runtime.coordinationDir)) {
     if (reservation.spawnObservedAt === null || reservation.agent !== ctx.agent.name) continue;
-    if (!state.supervisorSessionFile) continue;
-    if (resolve(state.supervisorSessionFile.replace(/\.jsonl$/, "")) !== sessionDir) continue;
+    // D8: the child completes an establishment on behalf of the resolved
+    // supervisor. A chained record may name a different session than the one
+    // that reserved it, and the child lives in the current supervisor's dir.
+    let supervisor: SupervisorIdentity;
+    try {
+      supervisor = resolveSupervisor(state);
+    } catch (error) {
+      console.error(
+        `[omp-automative-subagents] establishment skipped registry ${state.implementationId}: ${errorMessage(error)}`,
+      );
+      continue;
+    }
+    const supervisorDir = supervisorArtifactsDir(supervisor);
+    if (!supervisorDir || resolve(supervisorDir) !== sessionDir) continue;
     const agentId = ctx.agent.id;
     const owner = ownerFromInput(
       {
@@ -296,8 +333,8 @@ export function completeEstablishment(
       establishImplementation({
         coordinationDir: runtime.coordinationDir,
         implementationId: state.implementationId,
-        supervisorSessionId: state.supervisorSessionId,
-        supervisorSessionFile: state.supervisorSessionFile,
+        supervisorSessionId: supervisor.sessionId,
+        supervisorSessionFile: supervisor.sessionFile,
         owner,
         expectedGeneration: reservation.generation,
       });

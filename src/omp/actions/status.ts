@@ -6,8 +6,6 @@
  *
  * Dropped from pi: the old-owner pane cleanup line (omp has no panes).
  */
-import { resolve } from "node:path";
-
 import {
   CoordinationError,
   readImplementation,
@@ -19,7 +17,7 @@ import {
   type ImplementationStatus,
   type OwnerExitDiagnosticsProjection,
 } from "../../core/projection.ts";
-import { classifyCaller } from "../caller.ts";
+import { assertSupervisorSessionFile, classifyCaller } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
 import { buildContinuation, continuationStatusText, coordinationErrorResult, ownerLaunchText } from "./continuation.ts";
@@ -37,14 +35,11 @@ const LIVE_OWNER_STATUSES: Record<OwnerStatus, boolean> = {
 function assertMayInspect(ctx: ExtensionContext, state: ImplementationState): void {
   const caller = classifyCaller(ctx, state);
   if (caller === "supervisor") {
-    const actualFile = ctx.sessionManager.getSessionFile();
-    if (state.supervisorSessionFile && actualFile && resolve(state.supervisorSessionFile) !== resolve(actualFile)) {
-      throw new CoordinationError(
-        "forbidden",
-        "This session file does not match the durable supervisor lineage; cross-session inspection is rejected.",
-        { recoverable: false },
-      );
-    }
+    assertSupervisorSessionFile(
+      ctx,
+      state,
+      "This session file does not match the durable supervisor lineage; cross-session inspection is rejected.",
+    );
     return;
   }
   if (caller === "current-owner" && state.owner && LIVE_OWNER_STATUSES[state.owner.status]) return;

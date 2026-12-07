@@ -37,6 +37,7 @@ omp exposes extension tools as bash tool commands: call each one as a single bar
 | `subagent_handover` | supervisor (owner: `status` and `reconcile` only) | `action` is one of `establish`, `status`, `mandate`, `reconcile`, `record`, `stop`, `restart`, `prepare`, `commit`, `cancel` or `recover`. Every action takes exactly one `implementation`. |
 | `subagent_ready` | current owner, during a prepared handover | writes the generation-tied checkpoint and acknowledges readiness |
 | `subagent_adopt` | fresh owner, first call | claims the single-use launch token from its task text and adopts the handover |
+| `subagent_claim_succession` | fresh main session, first call | claims the single-use succession token from its first prompt and becomes the supervisor |
 
 omp has no API to spawn or message an agent from an extension. Wherever pi sent something itself, these actions return the exact `task` call or `write agent://<id>` message for the supervisor to issue. The extension observes those calls and records their outcome.
 

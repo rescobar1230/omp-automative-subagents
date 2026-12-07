@@ -1,5 +1,3 @@
-import { resolve } from "node:path";
-
 import {
   CoordinationError,
   readImplementation,
@@ -8,7 +6,7 @@ import {
   type ImplementationState,
 } from "../../core/coordination.ts";
 import { projectStatus } from "../../core/projection.ts";
-import { classifyCaller } from "../caller.ts";
+import { assertSupervisorSessionFile, classifyCaller } from "../caller.ts";
 import type { ExtensionContext } from "../host.ts";
 import { buildContinuation, continuationStatusText, coordinationErrorResult } from "./continuation.ts";
 import type { ActionHandler } from "./index.ts";
@@ -49,14 +47,11 @@ export function assertSupervisorCaller(ctx: ExtensionContext, state: Implementat
       { recoverable: false },
     );
   }
-  const actualFile = ctx.sessionManager.getSessionFile();
-  if (state.supervisorSessionFile && actualFile && resolve(state.supervisorSessionFile) !== resolve(actualFile)) {
-    throw new CoordinationError(
-      "forbidden",
-      "This session file does not match the durable supervisor lineage; cross-session handover is rejected.",
-      { recoverable: false },
-    );
-  }
+  assertSupervisorSessionFile(
+    ctx,
+    state,
+    "This session file does not match the durable supervisor lineage; cross-session handover is rejected.",
+  );
 }
 
 interface MandateParams {

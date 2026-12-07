@@ -181,3 +181,10 @@ export const SUBAGENT_ADOPT_PARAMETERS: JsonSchema = {
   required: ["token"],
   additionalProperties: true,
 };
+
+export const SUBAGENT_CLAIM_SUCCESSION_PARAMETERS: JsonSchema = {
+  type: "object",
+  properties: { token: string("The single-use succession token from your first prompt.") },
+  required: ["token"],
+  additionalProperties: true,
+};
