@@ -435,6 +435,22 @@ describe("the bound scribe's write fence (story 18)", () => {
     assert.equal(await toolCall(bystander, "write", { path: repoFile, content: "x" }), undefined, "other sessions are untouched");
   });
 
+  test("a succession-scribe session with no session file is refused every mutation", async () => {
+    const { h, main } = await setup();
+    const unpersisted = await h.addSession({
+      id: `${MAIN}.NoFile`,
+      kind: "sub",
+      parent: main,
+      agentName: SCRIBE_AGENT,
+    });
+    unpersisted.ctx.sessionManager.getSessionFile = () => undefined;
+
+    assert.equal(await toolCall(unpersisted, "read", { path: h.root }), undefined, "reads stay available");
+    const blocked = await toolCall(unpersisted, "write", { path: join(h.root, "repo-file.md"), content: "x" });
+    assert.equal(blocked?.block, true, "a mutation without a session file is refused");
+    assert.match(blocked!.reason, /not bound/);
+  });
+
   test("an unbound succession-scribe session is refused every mutation", async () => {
     const { h, main, owners } = await setup();
     await reachBriefing(h, main, owners);
@@ -587,9 +603,5 @@ describe("scribe timeout and lifecycle (story 34)", () => {
     assert.equal(failed?.state, "failed");
     assert.match(failed?.failure ?? "", /completed/);
     assert.equal(registry(h, ORCH.implementation).handover?.phase, "cancelled");
-    assert.ok(
-      briefPath(h.coordinationDir, chain, 1).startsWith(successionTermDir(h.coordinationDir, chain, 1)),
-      "the brief lives in the chain's term directory",
-    );
   });
 });

@@ -13,7 +13,7 @@ import type { Runtime } from "../extension.ts";
 import type { BlockResult, ExtensionContext, ToolCallEvent } from "../host.ts";
 import { findCallerImplementation } from "../registry.ts";
 import { block, errorMessage } from "../results.ts";
-import { briefPath, findBoundScribe } from "../succession-brief.ts";
+import { briefPath, findBoundScribe, type BriefingRecord } from "../succession-brief.ts";
 import type { HookHandler } from "./index.ts";
 import { noteRelayClaim } from "./relay-result.ts";
 
@@ -263,12 +263,15 @@ function fenceScribe(
 ): BlockResult | undefined {
   if (ctx.agent.kind !== "sub" || ctx.agent.name !== "succession-scribe") return undefined;
   const sessionFile = ctx.sessionManager.getSessionFile();
-  if (!sessionFile) return undefined;
-  let bound;
-  try {
-    bound = findBoundScribe(runtime.coordinationDir, ctx.agent.id, sessionFile);
-  } catch (error) {
-    return block(`Succession record unreadable; refusing scribe tools. ${errorMessage(error)}`);
+  // An unpersisted session has no file to match against a binding: it is
+  // treated exactly like an unbound scribe (read-only only), never fail open.
+  let bound: BriefingRecord | null = null;
+  if (sessionFile) {
+    try {
+      bound = findBoundScribe(runtime.coordinationDir, ctx.agent.id, sessionFile);
+    } catch (error) {
+      return block(`Succession record unreadable; refusing scribe tools. ${errorMessage(error)}`);
+    }
   }
   const readOnly = Object.hasOwn(OMP_READ_ONLY_TOOLS, call.toolName);
   if (!bound) {
