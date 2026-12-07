@@ -177,6 +177,15 @@ describe("succession record", () => {
       assert.deepEqual(readSuccessionRecord(coordinationDir, first.chain, io), before);
       assert.equal(readSuccessionRecord(coordinationDir, second.chain, io)?.succession, null);
       assert.ok(token.startsWith(`${first.chain}.`));
+
+      // A well-formed token for an unknown chain is refused and leaves no
+      // directory behind: a refused claim has no filesystem side effect.
+      const unknownChain = "unknown-chain";
+      expectError(
+        () => claimSuccession({ coordinationDir, token: `${unknownChain}.${"D".repeat(43)}`, claimant: fresh, io }),
+        "not-found",
+      );
+      assert.ok(!existsSync(join(coordinationDir, "successions", unknownChain)));
     });
   });
 
@@ -227,15 +236,27 @@ describe("succession record", () => {
       writeFileSync(
         workerScript,
         [
+          "import { setTimeout as delay } from 'node:timers/promises';",
           "const [successionUrl, coordinationDir, token, sessionId] = process.argv.slice(2);",
           "// The core's URL is only known at run time (the parent passes it), so the import is dynamic.",
           "const succession = await import(successionUrl);",
-          "try {",
-          "  const record = succession.claimSuccession({ coordinationDir, token, claimant: { sessionId, sessionFile: null } });",
-          "  process.stdout.write(JSON.stringify({ sessionId, ok: true, term: record.current.term }));",
-          "} catch (error) {",
-          "  process.stdout.write(JSON.stringify({ sessionId, ok: false, code: error.code }));",
+          "const claimant = { sessionId, sessionFile: null };",
+          "// `busy` is lock contention, not a claim outcome: retry it, bounded.",
+          "for (let attempt = 0; attempt < 200; attempt += 1) {",
+          "  try {",
+          "    const record = succession.claimSuccession({ coordinationDir, token, claimant });",
+          "    process.stdout.write(JSON.stringify({ sessionId, ok: true, term: record.current.term }));",
+          "    process.exit(0);",
+          "  } catch (error) {",
+          "    if (error.code === 'busy') {",
+          "      await delay(10);",
+          "      continue;",
+          "    }",
+          "    process.stdout.write(JSON.stringify({ sessionId, ok: false, code: error.code }));",
+          "    process.exit(0);",
+          "  }",
           "}",
+          "process.stdout.write(JSON.stringify({ sessionId, ok: false, code: 'busy' }));",
           "",
         ].join("\n"),
         "utf8",

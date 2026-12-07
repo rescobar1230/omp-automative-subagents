@@ -274,16 +274,18 @@ export function mutateSuccessionRecord<T>(
   options: { io?: CoordinationIo } = {},
 ): T {
   const io = options.io ?? nodeCoordinationIo;
+  const notFound = () =>
+    new CoordinationError("not-found", `No succession record for chain "${chain}" in ${coordinationDir}.`, {
+      recoverable: false,
+    });
+  // A refused mutation must not create the chain directory: check for a record
+  // before the lock (whose acquisition creates its directory), then re-read
+  // inside the lock so the decision is made on the locked state.
+  if (!readSuccessionRecord(coordinationDir, chain, io)) throw notFound();
   const lock = acquireLock(chainLockTarget(coordinationDir, chain), io);
   try {
     const current = readSuccessionRecord(coordinationDir, chain, io);
-    if (!current) {
-      throw new CoordinationError(
-        "not-found",
-        `No succession record for chain "${chain}" in ${coordinationDir}.`,
-        { recoverable: false },
-      );
-    }
+    if (!current) throw notFound();
     const outcome = mutator(current);
     if (outcome.record) {
       // Stamped by the transaction, not the caller: one write, one revision.
