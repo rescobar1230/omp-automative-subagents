@@ -22,6 +22,7 @@ import {
   coordinationPaths,
   nodeCoordinationIo,
   type CoordinationIo,
+  type ImplementationState,
 } from "./coordination.ts";
 import { acquireLock, type LockTarget } from "./lock.ts";
 
@@ -300,6 +301,36 @@ export function mutateSuccessionRecord<T>(
   } finally {
     lock.release();
   }
+}
+
+/**
+ * The supervisor of a registry: the chain's current term when `supervisorChain`
+ * is set, else the legacy establishment fields.
+ *
+ * Called from inside the registry lock on every authority decision, so it reads
+ * the succession record with plain IO and never takes the record lock. A named
+ * chain whose record is missing or corrupt refuses; the legacy fields are never
+ * a fallback once a chain is named.
+ */
+export function resolveSupervisor(
+  state: Pick<
+    ImplementationState,
+    "coordinationDir" | "supervisorChain" | "supervisorSessionId" | "supervisorSessionFile"
+  >,
+  io: CoordinationIo = nodeCoordinationIo,
+): SupervisorIdentity {
+  if (state.supervisorChain == null) {
+    return { sessionId: state.supervisorSessionId, sessionFile: state.supervisorSessionFile ?? null };
+  }
+  const record = readSuccessionRecord(state.coordinationDir, state.supervisorChain, io);
+  if (!record) {
+    throw new CoordinationError(
+      "corrupt",
+      `Succession record for chain "${state.supervisorChain}" is missing; supervisor authority cannot be resolved.`,
+      { recoverable: false },
+    );
+  }
+  return { sessionId: record.current.sessionId, sessionFile: record.current.sessionFile };
 }
 
 function digestToken(token: string): string {

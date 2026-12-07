@@ -9,6 +9,7 @@ import {
 } from "../../core/coordination.ts";
 import { projectStatus } from "../../core/projection.ts";
 import { classifyCaller } from "../caller.ts";
+import { resolveSupervisor } from "../../core/succession.ts";
 import type { ExtensionContext } from "../host.ts";
 import { buildContinuation, continuationStatusText, coordinationErrorResult } from "./continuation.ts";
 import type { ActionHandler } from "./index.ts";
@@ -49,8 +50,9 @@ export function assertSupervisorCaller(ctx: ExtensionContext, state: Implementat
       { recoverable: false },
     );
   }
+  const supervisor = resolveSupervisor(state);
   const actualFile = ctx.sessionManager.getSessionFile();
-  if (state.supervisorSessionFile && actualFile && resolve(state.supervisorSessionFile) !== resolve(actualFile)) {
+  if (supervisor.sessionFile && actualFile && resolve(supervisor.sessionFile) !== resolve(actualFile)) {
     throw new CoordinationError(
       "forbidden",
       "This session file does not match the durable supervisor lineage; cross-session handover is rejected.",

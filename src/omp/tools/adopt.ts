@@ -14,6 +14,7 @@
 import { dirname, resolve } from "node:path";
 
 import { getSubagentActivityFile } from "../../core/activity.ts";
+import { resolveSupervisor } from "../../core/succession.ts";
 import {
   CoordinationError,
   adoptGeneration,
@@ -67,7 +68,7 @@ function assertLaunchedSession(ctx: ExtensionContext, state: ImplementationState
   if (ctx.agent.name !== record.agent) {
     throw forbidden(`The fresh owner must run agent "${record.agent}" (§4.3), not "${ctx.agent.name}".`);
   }
-  const supervisorDir = state.supervisorSessionFile?.replace(/\.jsonl$/, "");
+  const supervisorDir = resolveSupervisor(state).sessionFile?.replace(/\.jsonl$/, "");
   if (!supervisorDir || resolve(dirname(sessionFile)) !== resolve(supervisorDir)) {
     throw forbidden("This session was not spawned by the implementation's supervisor; adoption is refused.");
   }

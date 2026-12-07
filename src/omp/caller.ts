@@ -1,10 +1,19 @@
-import type { ImplementationState, OwnerLease } from "../core/coordination.ts";
+import { CoordinationError, type ImplementationState, type OwnerLease } from "../core/coordination.ts";
+import { resolveSupervisor } from "../core/succession.ts";
 import type { ExtensionContext } from "./host.ts";
 
 export type CallerClass = "supervisor" | "current-owner" | "fresh-owner" | "other";
 
-/** The registry fields caller classification reads. */
-export type CallerState = Pick<ImplementationState, "supervisorSessionId" | "owner" | "handover">;
+/**
+ * The registry fields caller classification reads. A chained registry must also
+ * carry `supervisorChain` and `coordinationDir`; both are optional here only so
+ * legacy/tampered shims classify exactly as before (no chain means the
+ * establishment id decides).
+ */
+export type CallerState = Pick<ImplementationState, "supervisorSessionId" | "owner" | "handover"> & {
+  supervisorChain?: string | null;
+  coordinationDir?: string;
+};
 
 /**
  * Who is calling, from omp's own identity (plan §4.6). Extension tools reach
@@ -15,7 +24,16 @@ export function classifyCaller(ctx: ExtensionContext, state: CallerState | null)
   if (!state) return "other";
   if (ctx.agent.kind === "main") {
     // A foreign main session on the same coordination dir is not the supervisor.
-    return ctx.sessionManager.getSessionId() === state.supervisorSessionId ? "supervisor" : "other";
+    const supervisorSessionId =
+      state.supervisorChain == null
+        ? state.supervisorSessionId
+        : resolveSupervisor({
+            coordinationDir: requireCoordinationDir(state),
+            supervisorChain: state.supervisorChain,
+            supervisorSessionId: state.supervisorSessionId,
+            supervisorSessionFile: null,
+          }).sessionId;
+    return ctx.sessionManager.getSessionId() === supervisorSessionId ? "supervisor" : "other";
   }
   if (state.owner && holdsLease(ctx, state.owner)) return "current-owner";
   const handover = state.handover;
@@ -23,6 +41,18 @@ export function classifyCaller(ctx: ExtensionContext, state: CallerState | null)
     return "fresh-owner";
   }
   return "other";
+}
+
+/** A chain-naming registry without its directory cannot resolve authority. */
+function requireCoordinationDir(state: CallerState): string {
+  if (!state.coordinationDir) {
+    throw new CoordinationError(
+      "corrupt",
+      "A registry naming a supervisor chain must carry its coordination directory.",
+      { recoverable: false },
+    );
+  }
+  return state.coordinationDir;
 }
 
 /**

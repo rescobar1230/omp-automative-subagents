@@ -21,6 +21,7 @@ import {
   findChainForSession,
   issueSuccessionToken,
   readSuccessionRecord,
+  resolveSupervisor,
   mutateSuccessionRecord,
   successionChainDir,
   successionTermDir,
@@ -308,6 +309,56 @@ describe("succession record", () => {
       assert.equal(record?.current.sessionId, winners[0].sessionId);
       assert.equal(record?.succession?.state, "claimed");
       assert.ok(!existsSync(join(successionChainDir(coordinationDir, created.chain), "record.lock")));
+    });
+  });
+});
+
+describe("supervisor resolution", () => {
+  it("reads the chain's current term, and legacy registries from their establishment fields (stories 27, 44)", async () => {
+    await withTempDir("core-resolve-supervisor", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: join(root, "alice.jsonl") };
+      const bob: SupervisorIdentity = { sessionId: "session-bob", sessionFile: join(root, "bob.jsonl") };
+      const legacy = {
+        coordinationDir,
+        supervisorChain: null,
+        supervisorSessionId: alice.sessionId,
+        supervisorSessionFile: alice.sessionFile,
+      };
+
+      assert.deepEqual(resolveSupervisor(legacy, io), alice);
+      assert.deepEqual(
+        resolveSupervisor({ ...legacy, supervisorSessionFile: null }, io),
+        { sessionId: alice.sessionId, sessionFile: null },
+        "a legacy registry with no stored file keeps its establishment id and no file",
+      );
+
+      const chain = createChain({ coordinationDir, supervisor: alice, io });
+      const chained = { ...legacy, supervisorChain: chain.chain };
+      assert.deepEqual(resolveSupervisor(chained, io), alice);
+
+      const { token } = issueSuccessionToken({ coordinationDir, chain: chain.chain, supervisor: alice, io });
+      claimSuccession({ coordinationDir, token, claimant: bob, io });
+      assert.deepEqual(
+        resolveSupervisor(chained, io),
+        bob,
+        "the chain's current term decides authority, not the copied establishment id",
+      );
+    });
+  });
+
+  it("fails closed when the named chain has no record (stories 27, 44)", async () => {
+    await withTempDir("core-resolve-supervisor", async (root) => {
+      const io = clockedCoordinationIo(createFakeClock());
+      const state = {
+        coordinationDir: join(root, "coord"),
+        supervisorChain: "missing-chain",
+        supervisorSessionId: "session-alice",
+        supervisorSessionFile: null,
+      };
+      expectError(() => resolveSupervisor(state, io), "corrupt");
     });
   });
 });

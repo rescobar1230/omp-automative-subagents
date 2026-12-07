@@ -20,6 +20,7 @@ import {
   type OwnerExitDiagnosticsProjection,
 } from "../../core/projection.ts";
 import { classifyCaller } from "../caller.ts";
+import { resolveSupervisor } from "../../core/succession.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
 import { buildContinuation, continuationStatusText, coordinationErrorResult, ownerLaunchText } from "./continuation.ts";
@@ -37,8 +38,9 @@ const LIVE_OWNER_STATUSES: Record<OwnerStatus, boolean> = {
 function assertMayInspect(ctx: ExtensionContext, state: ImplementationState): void {
   const caller = classifyCaller(ctx, state);
   if (caller === "supervisor") {
+    const supervisor = resolveSupervisor(state);
     const actualFile = ctx.sessionManager.getSessionFile();
-    if (state.supervisorSessionFile && actualFile && resolve(state.supervisorSessionFile) !== resolve(actualFile)) {
+    if (supervisor.sessionFile && actualFile && resolve(supervisor.sessionFile) !== resolve(actualFile)) {
       throw new CoordinationError(
         "forbidden",
         "This session file does not match the durable supervisor lineage; cross-session inspection is rejected.",
