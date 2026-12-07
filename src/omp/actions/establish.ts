@@ -157,6 +157,38 @@ export function findOpenReservation(
   return null;
 }
 
+/**
+ * Ids of the ownerless states in an already-completed registry scan whose open
+ * reservation is still unspawned (its `task` call has not been issued), in scan
+ * order. Succession's quiet point passes the tick's own scan, so this reads one
+ * reservation per ownerless registry and never re-lists the registries.
+ */
+export function openUnspawnedReservationIds(
+  states: readonly ImplementationState[],
+  coordinationDir: string,
+): string[] {
+  const ids: string[] = [];
+  for (const state of states) {
+    if (state.owner) continue;
+    try {
+      const reservation = readReservation(coordinationDir, state.implementationId);
+      if (
+        !reservation ||
+        reservation.generation !== state.generationHighWater ||
+        reservation.spawnObservedAt !== null
+      ) {
+        continue;
+      }
+      ids.push(state.implementationId);
+    } catch (error) {
+      // An unrelated unreadable registry must not stop this session; it is
+      // never treated as this session's reservation either.
+      console.error(`[omp-automative-subagents] establishment skipped registry ${state.implementationId}: ${errorMessage(error)}`);
+    }
+  }
+  return ids;
+}
+
 function requiredText(params: Record<string, unknown>, key: string): string {
   const value = params[key];
   if (typeof value !== "string" || !value.trim()) {

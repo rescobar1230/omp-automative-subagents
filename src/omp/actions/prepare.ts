@@ -20,7 +20,7 @@ export interface CheckpointInstruction {
   content: string;
 }
 
-function checkpointRequest(handover: HandoverRecord): string {
+export function checkpointRequest(handover: HandoverRecord): string {
   return (
     `HANDOVER PREPARE ${handover.id} · generation ${handover.fromGeneration} → ${handover.toGeneration}.\n\n` +
     `Stop dispatching, resuming, integrating, or mutating implementation work. Write a concise durable checkpoint ` +

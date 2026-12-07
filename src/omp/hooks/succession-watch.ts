@@ -8,8 +8,10 @@
  * registries it supervises. Reaching the threshold only ARMS succession — it
  * first attaches every legacy registry that chain will own (authority-neutral
  * at term 1) and only then records an `armed` attempt. An attach refusal aborts
- * the arming with no attempt written. Nothing after `armed` runs here; later
- * tickets add the quiet point and the steps.
+ * the arming with no attempt written. This module also owns the supervisor's
+ * turn state and the armed waiting notices; `succession-run.ts` evaluates the
+ * quiet point and drives the steps, calling `notifySuccessionWaiting` with the
+ * already-computed reasons from the same tick scan.
  *
  * The scan is deliberately behind three cheap gates (main session, threshold
  * on, reading at or above it), so an ordinary turn costs one context sample and
@@ -17,8 +19,8 @@
  *
  * While an attempt is `armed`, each poll tick sends at most one notice per
  * distinct reason and severity: `info` below 5 minutes armed, `warning` from 5
- * minutes, `error` from 15 (D15). The reasons are data so later tickets can add
- * the quiet-point reasons without changing the escalation.
+ * minutes, `error` from 15 (D15). Reasons come from the quiet-point predicate,
+ * so the notice names the unmet condition without a second registry scan.
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -37,7 +39,6 @@ import {
   ensureChainForSession,
   findChainForSession,
   readSuccessionRecord,
-  type SuccessionRecord,
 } from "../../core/succession.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext } from "../host.ts";
@@ -54,18 +55,7 @@ export const SUCCESSION_SCRIBE_FILENAME = "succession-scribe.md";
 export const SUCCESSION_WARNING_MS = 5 * 60_000;
 export const SUCCESSION_ERROR_MS = 15 * 60_000;
 
-/** One reason succession is armed but has not started. */
-export interface SuccessionWaitingReason {
-  id: string;
-  /** Phrase completing "Succession is armed and …"; must name the reason. */
-  text: string;
-}
-
-/** This ticket's only reason; later tickets add quiet-point reasons here. */
-export const SUCCESSION_WAITING_REASONS: readonly SuccessionWaitingReason[] = [
-  { id: "quiet-point", text: "waiting for the quiet point" },
-];
-
+/** Result of one arming attempt. */
 export type SuccessionArmOutcome =
   | { status: "armed"; chain: string }
   | { status: "not-main" }
@@ -84,7 +74,9 @@ export function successionScribePath(agentsDir: string): string {
 /**
  * Evaluate one arming attempt. `threshold` gates on the context sample and
  * refuses a failed attempt (no automatic retry); `command` ignores both and
- * re-arms a failed attempt. Neither writes anything before the scribe check.
+ * re-arms a failed attempt. The chain's attempt is resolved before the registry
+ * scan, so an in-progress attempt returns without scanning. Neither writes
+ * anything before the scribe check.
  *
  * Legacy attach runs before the `armed` write and fails closed: if any
  * supervised registry cannot attach, no attempt is written and the outcome
@@ -111,6 +103,33 @@ export function tryArmSuccession(
   }
 
   const coordinationDir = runtime.coordinationDir;
+  const supervisor = {
+    sessionId: ctx.sessionManager.getSessionId(),
+    sessionFile: ctx.sessionManager.getSessionFile() ?? null,
+  };
+
+  // Resolve the chain and its attempt first: an in-progress attempt makes this
+  // call a no-op, and an armed tick must not scan the registries twice. This
+  // only reads; a chain is still created after the scribe check.
+  let chain: string | null;
+  try {
+    chain = findChainForSession(coordinationDir, supervisor.sessionId);
+    if (chain) {
+      const record = readSuccessionRecord(coordinationDir, chain);
+      const attempt = record?.succession;
+      // A failed attempt is not retried by the threshold (the Spec excludes
+      // automatic retry); `/succession` may replace it. Both may replace an
+      // already claimed or closed attempt.
+      const replaceable =
+        reason === "threshold"
+          ? attempt?.state === "claimed" || attempt?.state === "closed"
+          : attempt?.state === "failed" || attempt?.state === "claimed" || attempt?.state === "closed";
+      if (attempt && !replaceable) return { status: "in-progress", chain };
+    }
+  } catch (error) {
+    return { status: "failed", message: errorMessage(error) };
+  }
+
   let states: ImplementationState[];
   try {
     states = [...supervisedImplementations(ctx, coordinationDir, "succession watch")];
@@ -123,29 +142,8 @@ export function tryArmSuccession(
   // Arming must not write a chain or an attempt without its scribe (D16).
   if (!existsSync(scribePath)) return { status: "scribe-missing", path: scribePath };
 
-  const supervisor = {
-    sessionId: ctx.sessionManager.getSessionId(),
-    sessionFile: ctx.sessionManager.getSessionFile() ?? null,
-  };
-
-  let chain: string;
   try {
-    const existing = findChainForSession(coordinationDir, supervisor.sessionId);
-    if (existing) {
-      const record = readSuccessionRecord(coordinationDir, existing);
-      const attempt = record?.succession;
-      // A failed attempt is not retried by the threshold (the Spec excludes
-      // automatic retry); `/succession` may replace it. Both may replace an
-      // already claimed or closed attempt.
-      const replaceable =
-        reason === "threshold"
-          ? attempt?.state === "claimed" || attempt?.state === "closed"
-          : attempt?.state === "failed" || attempt?.state === "claimed" || attempt?.state === "closed";
-      if (attempt && !replaceable) return { status: "in-progress", chain: existing };
-      chain = existing;
-    } else {
-      chain = ensureChainForSession({ coordinationDir, supervisor }).chain;
-    }
+    if (!chain) chain = ensureChainForSession({ coordinationDir, supervisor }).chain;
   } catch (error) {
     return { status: "failed", message: errorMessage(error) };
   }
@@ -233,40 +231,67 @@ export const checkSuccessionArming: SupervisorTickCheck = (poll) => {
   runThresholdArm(poll);
 };
 
+/**
+ * Whether each main session's last `agent_end` settled its turn, keyed by
+ * `sessionKey`. Module memory only: a reload starts a fresh turn, so
+ * `session_start` clears the entry, and `agent_start` clears it when the main
+ * session begins a new turn; the default is "not ended".
+ */
+const turnEnded = new Map<string, boolean>();
+
+function clearTurnEnded(ctx: ExtensionContext): void {
+  if (ctx.agent.kind !== "main") return;
+  turnEnded.delete(sessionKey(ctx));
+}
+
+export const successionWatchSessionStart: HookHandler<"session_start"> = (_event, ctx) => {
+  clearTurnEnded(ctx);
+};
+
+export const successionWatchAgentStart: HookHandler<"agent_start"> = (_event, ctx) => {
+  clearTurnEnded(ctx);
+};
+
+export const successionWatchAgentEnd: HookHandler<"agent_end"> = (event, ctx) => {
+  if (ctx.agent.kind !== "main") return;
+  turnEnded.set(sessionKey(ctx), event.willContinue !== true);
+};
+
+/** The quiet point's turn condition for this supervisor session. */
+export function successionTurnEnded(ctx: ExtensionContext): boolean {
+  return turnEnded.get(sessionKey(ctx)) === true;
+}
+
 /** The armed-but-waiting notices already sent, keyed per attempt, reason and severity. */
 const waitingNotified = new Set<string>();
 
-function armedRecord(ctx: ExtensionContext, runtime: Runtime): { chain: string; record: SuccessionRecord } | null {
-  const chain = findChainForSession(runtime.coordinationDir, ctx.sessionManager.getSessionId());
-  if (!chain) return null;
-  const record = readSuccessionRecord(runtime.coordinationDir, chain);
-  return record ? { chain, record } : null;
-}
-
 /**
- * Supervisor poll tick: while the chain's attempt is armed, send its waiting
- * reasons with growing severity. At most one notice per (reason, severity) per
- * attempt, so a reload or a later tick never repeats one already sent.
+ * Send the armed waiting notices for the reasons already computed on this tick.
+ * At most one notice per (reason, severity) per attempt, so a reload or a later
+ * tick never repeats one already sent.
  */
-export const checkSuccessionWaiting: SupervisorTickCheck = ({ ctx, runtime, key }) => {
-  if (ctx.agent.kind !== "main") return;
-  const armed = armedRecord(ctx, runtime);
-  const attempt = armed?.record.succession;
-  if (!armed || !attempt || attempt.state !== "armed") return;
-
+export function notifySuccessionWaiting(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  key: string,
+  chain: string,
+  attempt: { fromTerm: number; updatedAt: number },
+  reasons: readonly string[],
+): void {
+  if (reasons.length === 0) return;
   const armedForMs = Math.max(0, runtime.now() - attempt.updatedAt);
   const severity =
     armedForMs >= SUCCESSION_ERROR_MS ? "error" : armedForMs >= SUCCESSION_WARNING_MS ? "warning" : "info";
   const minutes = Math.floor(armedForMs / 60_000);
   const age = minutes < 1 ? "less than a minute" : `${minutes} minute${minutes === 1 ? "" : "s"}`;
-  for (const reason of SUCCESSION_WAITING_REASONS) {
-    const noticeKey = [key, armed.chain, attempt.fromTerm, attempt.updatedAt, reason.id, severity].join("\u0000");
+  for (const reason of reasons) {
+    const noticeKey = [key, chain, attempt.fromTerm, attempt.updatedAt, reason, severity].join("\u0000");
     if (waitingNotified.has(noticeKey)) continue;
     waitingNotified.add(noticeKey);
     ctx.ui.notify(
-      `Succession is armed and ${reason.text} (armed for ${age}). Nothing beyond arming has run; ` +
+      `Succession is armed and ${reason} (armed for ${age}). Nothing beyond arming has run; ` +
         "the next step waits for the quiet point.",
       severity,
     );
   }
-};
+}

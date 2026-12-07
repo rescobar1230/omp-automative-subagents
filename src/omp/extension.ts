@@ -116,6 +116,7 @@ export interface Runtime {
 
 const HOOK_EVENTS: readonly ExtensionEventName[] = [
   "session_shutdown",
+  "agent_start",
   "turn_end",
   "agent_end",
   "tool_call",

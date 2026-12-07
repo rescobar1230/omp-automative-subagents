@@ -43,11 +43,30 @@ export interface SupervisorTerm {
   startedAt: number;
 }
 
+/** A handover this attempt prepared, with the owner it belongs to. */
+export interface SuccessionPreparedHandover {
+  implementationId: string;
+  handoverId: string;
+  /** `agent://` target id of the owner the checkpoint request addresses. */
+  owner: string;
+}
+
 export interface SuccessionAttempt {
   state: SuccessionState;
   fromTerm: number; // the term being succeeded
   tokenDigest: string | null; // sha256 hex of the whole token; the token itself is never stored
   updatedAt: number;
+  reason: "threshold" | "command";
+  /** When the attempt entered `preparing`; the ready timeout runs from it. */
+  preparedAt: number | null;
+  /** Handovers this attempt prepared; never a handover another attempt or actor owns. */
+  handovers: SuccessionPreparedHandover[];
+  /** Implementation ids that transfer supervisor identity only (stopped or no live owner). */
+  identityOnly: string[];
+  /** Why the attempt failed; null while it has not failed. */
+  failure: string | null;
+  /** Durable step markers: each step's follow-up is sent once per attempt. */
+  steps: string[];
 }
 
 export interface SuccessionRecord {
@@ -186,11 +205,55 @@ function validateAttempt(value: unknown): SuccessionAttempt | null {
   if (typeof attempt.updatedAt !== "number" || !Number.isFinite(attempt.updatedAt)) {
     throw corrupt("succession attempt updatedAt is invalid");
   }
+  const reason = attempt.reason ?? "threshold";
+  if (reason !== "threshold" && reason !== "command") {
+    throw corrupt(`unknown succession reason ${JSON.stringify(attempt.reason)}`);
+  }
+  const preparedAt = attempt.preparedAt ?? null;
+  if (preparedAt !== null && (typeof preparedAt !== "number" || !Number.isFinite(preparedAt))) {
+    throw corrupt("succession preparedAt is invalid");
+  }
+  const handoversValue = attempt.handovers ?? [];
+  if (!Array.isArray(handoversValue)) throw corrupt("succession handovers are not an array");
+  const handovers: SuccessionPreparedHandover[] = handoversValue.map((entry) => {
+    if (entry == null || typeof entry !== "object" || Array.isArray(entry)) {
+      throw corrupt("succession handover entry is not an object");
+    }
+    const record = entry as Record<string, unknown>;
+    for (const field of ["implementationId", "handoverId", "owner"] as const) {
+      if (typeof record[field] !== "string" || !(record[field] as string).trim()) {
+        throw corrupt(`succession handover ${field} is invalid`);
+      }
+    }
+    return {
+      implementationId: record.implementationId as string,
+      handoverId: record.handoverId as string,
+      owner: record.owner as string,
+    };
+  });
+  const identityOnlyValue = attempt.identityOnly ?? [];
+  if (!Array.isArray(identityOnlyValue) || identityOnlyValue.some((id) => typeof id !== "string" || !id.trim())) {
+    throw corrupt("succession identityOnly ids are invalid");
+  }
+  const failure = attempt.failure ?? null;
+  if (failure !== null && typeof failure !== "string") {
+    throw corrupt("succession failure reason is invalid");
+  }
+  const stepsValue = attempt.steps ?? [];
+  if (!Array.isArray(stepsValue) || stepsValue.some((step) => typeof step !== "string" || !step.trim())) {
+    throw corrupt("succession step markers are invalid");
+  }
   return {
     state: attempt.state as SuccessionState,
     fromTerm: attempt.fromTerm as number,
     tokenDigest: attempt.tokenDigest as string | null,
     updatedAt: attempt.updatedAt as number,
+    reason,
+    preparedAt,
+    handovers,
+    identityOnly: identityOnlyValue as string[],
+    failure,
+    steps: stepsValue as string[],
   };
 }
 
@@ -530,9 +593,21 @@ export function issueSuccessionToken(params: {
           { recoverable: false },
         );
       }
+      const previous = record.succession;
       const next: SuccessionRecord = {
         ...record,
-        succession: { state: "launching", fromTerm: record.current.term, tokenDigest, updatedAt: io.now() },
+        succession: {
+          state: "launching",
+          fromTerm: record.current.term,
+          tokenDigest,
+          updatedAt: io.now(),
+          reason: previous?.reason ?? "command",
+          preparedAt: previous?.preparedAt ?? null,
+          handovers: previous?.handovers ?? [],
+          identityOnly: previous?.identityOnly ?? [],
+          failure: previous?.failure ?? null,
+          steps: previous?.steps ?? [],
+        },
       };
       return { result: next, record: next };
     },
@@ -688,6 +763,64 @@ export function armSuccession(params: {
           state: "armed",
           fromTerm: record.current.term,
           tokenDigest: null,
+          updatedAt: io.now(),
+          reason: params.reason,
+          preparedAt: null,
+          handovers: [],
+          identityOnly: [],
+          failure: null,
+          steps: [],
+        },
+      };
+      return { result: next, record: next };
+    },
+    { io },
+  );
+}
+
+/**
+ * Mark the chain's attempt failed with its reason and revoke any token. The
+ * attempt's prepared-handover evidence, identity-only ids and step markers stay
+ * durable: the failure path reads them to cancel handovers and to avoid
+ * repeating a step. `failed` is terminal for the attempt; `/succession` arms a
+ * new one.
+ */
+export function failSuccession(params: {
+  coordinationDir: string;
+  chain: string;
+  reason: string;
+  io?: CoordinationIo;
+}): SuccessionRecord {
+  const io = params.io ?? nodeCoordinationIo;
+  const chain = assertImplementationId(params.chain);
+  const reason = typeof params.reason === "string" ? params.reason.trim() : "";
+  if (!reason) throw invalid("A succession failure reason is required.");
+  return mutateSuccessionRecord(
+    params.coordinationDir,
+    chain,
+    (record) => {
+      const attempt = record.succession;
+      if (!attempt) {
+        throw new CoordinationError(
+          "conflict",
+          `Chain "${chain}" has no succession attempt to fail.`,
+          { recoverable: false },
+        );
+      }
+      if (attempt.state === "claimed" || attempt.state === "closed" || attempt.state === "failed") {
+        throw new CoordinationError(
+          "conflict",
+          `Chain "${chain}" is "${attempt.state}", so its succession attempt cannot fail again.`,
+          { recoverable: false },
+        );
+      }
+      const next: SuccessionRecord = {
+        ...record,
+        succession: {
+          ...attempt,
+          state: "failed",
+          tokenDigest: null,
+          failure: reason,
           updatedAt: io.now(),
         },
       };

@@ -66,6 +66,8 @@ export interface ExtensionContext {
 export type SessionStartEvent = object;
 export type SessionShutdownEvent = object;
 export type TurnEndEvent = object;
+/** UNCERTAIN: shape not observed directly; the port reads no fields. */
+export type AgentStartEvent = object;
 export interface AgentEndEvent {
   willContinue?: boolean;
 }
@@ -105,6 +107,7 @@ export interface BeforeSubagentSpawnEvent {
 export interface ExtensionEvents {
   session_start: SessionStartEvent;
   session_shutdown: SessionShutdownEvent;
+  agent_start: AgentStartEvent;
   turn_end: TurnEndEvent;
   agent_end: AgentEndEvent;
   tool_call: ToolCallEvent;
@@ -116,6 +119,7 @@ export interface ExtensionEvents {
 export interface ExtensionEventResults {
   session_start: void;
   session_shutdown: void;
+  agent_start: void;
   turn_end: void;
   agent_end: void;
   tool_call: BlockResult | void;
