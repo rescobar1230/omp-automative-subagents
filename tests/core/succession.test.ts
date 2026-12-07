@@ -307,6 +307,40 @@ describe("succession record", () => {
     });
   });
 
+  it("a stale by-session index refuses find-or-create and names the index path (stories 27, 43)", async () => {
+    await withTempDir("core-succession", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
+      const bob: SupervisorIdentity = { sessionId: "session-bob", sessionFile: null };
+      const created = createChain({ coordinationDir, supervisor: alice, io });
+      // A claim writes the index before the record, so a crash can leave an
+      // index naming a chain whose current term is someone else.
+      const indexPath = join(
+        coordinationDir,
+        "successions",
+        "by-session",
+        createHash("sha256").update(bob.sessionId).digest("hex"),
+      );
+      writeFileSync(indexPath, `${created.chain}\n`, "utf8");
+
+      assert.equal(findChainForSession(coordinationDir, bob.sessionId, io), null);
+      const error = expectError(
+        () => ensureChainForSession({ coordinationDir, supervisor: bob, io }),
+        "conflict",
+      );
+      assert.equal(error.recoverable, false);
+      assert.ok(error.message.includes(indexPath), `the refusal names the stale index path: ${error.message}`);
+
+      const chainDirs = readdirSync(join(coordinationDir, "successions")).filter((name) =>
+        existsSync(join(coordinationDir, "successions", name, "record.json")),
+      );
+      assert.deepEqual(chainDirs, [created.chain], "a refused find-or-create creates no chain");
+      assert.equal(readFileSync(indexPath, "utf8"), `${created.chain}\n`, "the stale index is untouched");
+    });
+  });
+
   it("allows exactly one of several concurrent claims to win (story 37)", async () => {
     await withTempDir("core-succession", async (root) => {
       const coordinationDir = join(root, "coord");
