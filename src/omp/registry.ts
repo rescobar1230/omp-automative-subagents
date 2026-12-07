@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 
 import {
   coordinationPaths,
+  isTerminalHandoverPhase,
   listImplementationIds,
   readImplementation,
   type HandoverRecord,
@@ -89,9 +90,9 @@ export interface CommittedLaunch {
 /**
  * Read one owed implementation's registry directly (D32). A missing
  * implementation directory settles the entry; an unreadable registry keeps it
- * owed; a handover that is committed, adopted or cancelled, or whose id no
- * longer matches, settles it. A prepared handover or any other phase keeps it
- * outstanding.
+ * owed; a committed handover, a terminal handover (adopted, cancelled, failed),
+ * or a handover id that no longer matches settles it. A prepared handover keeps
+ * it outstanding.
  */
 export function successionOwedOutcome(
   coordinationDir: string,
@@ -108,7 +109,7 @@ export function successionOwedOutcome(
   if (!state) return "unreadable";
   const handover = state.handover;
   if (!handover || handover.id !== entry.handoverId) return "settled";
-  return handover.phase === "committed" || handover.phase === "adopted" || handover.phase === "cancelled"
+  return handover.phase === "committed" || isTerminalHandoverPhase(handover.phase)
     ? "settled"
     : "outstanding";
 }

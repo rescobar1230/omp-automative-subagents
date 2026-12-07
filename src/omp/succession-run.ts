@@ -703,17 +703,16 @@ function expireLaunch(
 
 /**
  * Best-effort kill of a pane opened by a launch that no live attempt owns; at
- * most once per pane (D30, D32). A claimed or closed attempt owns its pane and
- * is never killed here.
+ * most once per pane (D30, D32). The caller decides ownership from the launch
+ * outcome; the marker is written on the current attempt so a reload or a later
+ * callback never kills the same pane twice.
  */
 function killLaunchedPaneOnce(runtime: Runtime, chain: string, pane: string | null): void {
   if (pane === null) return;
   const marker = `kill-launched-pane:${pane}`;
   const marked = mutateSuccessionRecord<boolean>(runtime.coordinationDir, chain, (record) => {
     const attempt = record.succession;
-    if (!attempt || attempt.state === "claimed" || attempt.state === "closed") {
-      return { result: false };
-    }
+    if (!attempt) return { result: false };
     if (attempt.steps.includes(marker)) return { result: false };
     return {
       result: true,

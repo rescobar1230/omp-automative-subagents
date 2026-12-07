@@ -734,8 +734,13 @@ export function recordSuccessionLaunchedPane(params: {
       const attempt = record.succession;
       if (!attempt) return { result: "replaced" };
       if (attempt.state === "failed") return { result: "failed" };
+      const sameLaunch =
+        attempt.fromTerm === params.expected.fromTerm &&
+        attempt.launchedAt === params.expected.launchedAt &&
+        attempt.tokenDigest === params.expected.tokenDigest;
+      if (!sameLaunch) return { result: "replaced" };
       if (attempt.state === "claimed" || attempt.state === "closed") return { result: "claimed" };
-      if (!matchesAttemptIdentity(attempt, params.expected)) return { result: "replaced" };
+      if (attempt.state !== "launching") return { result: "replaced" };
       if (attempt.pane === pane) return { result: "unchanged" };
       return {
         result: "recorded",
@@ -989,10 +994,10 @@ export function settleOwedHandover(params: {
   implementationId: string;
   handoverId: string;
   action: "cancel" | "commit" | "abandon" | "settle";
-}): boolean {
-  if (params.chain == null) return false;
+}): void {
+  if (params.chain == null) return;
   try {
-    return settleSuccessionOwed({
+    settleSuccessionOwed({
       coordinationDir: params.coordinationDir,
       chain: params.chain,
       implementationId: params.implementationId,
@@ -1004,7 +1009,6 @@ export function settleOwedHandover(params: {
       `[omp-automative-subagents] succession owed ${params.action} not settled for ` +
         `${params.implementationId} (${params.handoverId}): ${message}`,
     );
-    return false;
   }
 }
 
