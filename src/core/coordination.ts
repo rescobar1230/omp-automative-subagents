@@ -41,6 +41,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { acquireLock, LOCK_STALE_MS, readLock, type LockTarget } from "./lock.ts";
 import { isCompleteSubagentLoadout, type SubagentLoadout } from "./session.ts";
 import type { OwnerIdentity } from "./owner-identity.ts";
 import { validateVerificationLedger, type VerificationLedger } from "./verification.ts";
@@ -89,9 +90,6 @@ const IMPLEMENTATION_ID_MAX_LENGTH = 64;
 const IMPLEMENTATION_ID_RE = new RegExp(
   `^[A-Za-z0-9][A-Za-z0-9._-]{0,${IMPLEMENTATION_ID_MAX_LENGTH - 1}}$`,
 );
-const LOCK_STALE_MS = 30_000;
-const LOCK_RETRY_MS = 25;
-const LOCK_RETRY_ATTEMPTS = 40; // ~1s of serialized contention before giving up
 const MAX_CHECKPOINT_CHARS = 24_000;
 const MAX_DELIVERED_EVENTS = 256;
 const MAX_OWNER_HISTORY = 8;
@@ -291,19 +289,6 @@ export const nodeCoordinationIo: CoordinationIo = {
     }
   },
 };
-
-function sleepSync(ms: number): void {
-  if (ms <= 0) return;
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    /* fall back to a busy wait only if atomics are unavailable */
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      /* spin */
-    }
-  }
-}
 
 // ── Paths ────────────────────────────────────────────────────────────────────
 
@@ -2561,91 +2546,9 @@ function validateState(value: unknown): ImplementationState {
 
 // ── Lock + persistence ───────────────────────────────────────────────────────
 
-interface LockPayload {
-  token: string;
-  pid: number;
-  at: number;
-  implementationId: string;
-}
-
-function readLock(paths: CoordinationPaths, io: CoordinationIo): LockPayload | null {
-  const raw = io.readFile(paths.lockPath);
-  if (raw == null) return null;
-  try {
-    const parsed = JSON.parse(raw) as LockPayload;
-    if (isPlainObject(parsed) && typeof parsed.token === "string" && isFiniteNumber(parsed.at)) {
-      return parsed;
-    }
-  } catch {
-    /* corrupt lock is treated as held below */
-  }
-  return { token: "", pid: 0, at: 0, implementationId: "" };
-}
-
-function acquireLock(
-  paths: CoordinationPaths,
-  io: CoordinationIo,
-  options: { retryAttempts?: number; staleMs?: number } = {},
-): { token: string; release: () => void } {
-  const retryAttempts = options.retryAttempts ?? LOCK_RETRY_ATTEMPTS;
-  const staleMs = options.staleMs ?? LOCK_STALE_MS;
-  io.ensureDir(paths.implementationDir);
-  const token = `${io.pid()}-${randomUUID()}`;
-
-  for (let attempt = 0; attempt <= retryAttempts; attempt++) {
-    const payload: LockPayload = {
-      token,
-      pid: io.pid(),
-      at: io.now(),
-      implementationId: paths.implementationDir,
-    };
-    if (io.createExclusive(paths.lockPath, JSON.stringify(payload))) {
-      return {
-        token,
-        release() {
-          const current = readLock(paths, io);
-          if (current?.token === token) io.remove(paths.lockPath);
-        },
-      };
-    }
-
-    const held = readLock(paths, io);
-    if (!held) {
-      // Vanished between create and read; retry immediately.
-      if (attempt < retryAttempts) continue;
-    }
-    const age = held ? Math.max(0, io.now() - held.at) : 0;
-    const fileAge = Math.max(0, io.now() - (io.mtimeMs(paths.lockPath) ?? io.now()));
-    const recentUnreadable = !!held && !held.token && fileAge < 2_000;
-    if (recentUnreadable && attempt < retryAttempts) {
-      // A live writer may still be publishing (legacy/partial lock). Give it a
-      // brief grace window instead of declaring it stale.
-      sleepSync(LOCK_RETRY_MS);
-      continue;
-    }
-    const ownerDead = held ? held.pid > 0 && !io.isProcessAlive(held.pid) : true;
-    const stale = !held || age > staleMs || ownerDead;
-    if (stale) {
-      throw new CoordinationError(
-        "stale-lock",
-        `Coordination lock for ${paths.implementationDir} appears stale or unreadable ` +
-          `(age ${age}ms, pid ${held?.pid ?? "unknown"}). Refusing to guess ownership.`,
-        {
-          hint:
-            "Confirm no other managed runtime is active, then remove the lock file manually or via subagent_handover recover mode=clear-stale-lock with explicit confirm.",
-        },
-      );
-    }
-    if (attempt === retryAttempts) {
-      throw new CoordinationError(
-        "busy",
-        `Coordination registry is busy (held by pid ${held?.pid ?? "unknown"} for ${age}ms).`,
-        { hint: "Retry shortly; concurrent mutations are serialized, never merged." },
-      );
-    }
-    sleepSync(LOCK_RETRY_MS);
-  }
-  throw new CoordinationError("busy", "Could not acquire the coordination lock.");
+/** Lock target for a registry implementation; the shared lock lives in `lock.ts`. */
+function lockTarget(paths: CoordinationPaths): LockTarget {
+  return { dir: paths.implementationDir, lockPath: paths.lockPath };
 }
 
 /**
@@ -2798,7 +2701,7 @@ export function mutateImplementation<T>(
 ): T {
   const io = options.io ?? nodeCoordinationIo;
   const paths = coordinationPaths(coordinationDir, implementationId);
-  const lock = acquireLock(paths, io, options);
+  const lock = acquireLock(lockTarget(paths), io, options);
   try {
     const state = readStateRaw(paths, io);
     if (!state && options.requireExisting) {
@@ -2843,7 +2746,7 @@ export function readImplementation(
   io: CoordinationIo = nodeCoordinationIo,
 ): ImplementationState | null {
   const paths = coordinationPaths(coordinationDir, implementationId);
-  const held = readLock(paths, io);
+  const held = readLock(lockTarget(paths), io);
   if (held) {
     const age = Math.max(0, io.now() - held.at);
     const fileAge = Math.max(0, io.now() - (io.mtimeMs(paths.lockPath) ?? io.now()));
@@ -6530,7 +6433,7 @@ export function clearStaleLock(params: {
   }
   const io = params.io ?? nodeCoordinationIo;
   const paths = coordinationPaths(params.coordinationDir, params.implementationId);
-  const held = readLock(paths, io);
+  const held = readLock(lockTarget(paths), io);
   if (!held) return;
   const age = Math.max(0, io.now() - held.at);
   const dead = held.pid > 0 && !io.isProcessAlive(held.pid);
@@ -6583,7 +6486,7 @@ export function restoreBackup(params: {
   }
   const io = params.io ?? nodeCoordinationIo;
   const paths = coordinationPaths(params.coordinationDir, params.implementationId);
-  const lock = acquireLock(paths, io);
+  const lock = acquireLock(lockTarget(paths), io);
   try {
     const raw = io.readFile(paths.backupPath);
     if (raw == null) {

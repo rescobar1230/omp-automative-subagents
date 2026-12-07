@@ -1,0 +1,313 @@
+/**
+ * Succession record core tests (stories 26, 28, 37, 43).
+ *
+ * Seam: the public functions of `src/core/succession.ts` against temp
+ * coordination directories (`tests/core/helpers.ts`). The cross-process claim
+ * race runs the TypeScript core through `tsx`, like the registry's independent
+ * writers test.
+ */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { CoordinationError } from "../../src/core/coordination.ts";
+import {
+  claimSuccession,
+  createChain,
+  findChainForSession,
+  issueSuccessionToken,
+  readSuccessionRecord,
+  mutateSuccessionRecord,
+  successionChainDir,
+  successionTermDir,
+  type SuccessionRecord,
+  type SupervisorIdentity,
+} from "../../src/core/succession.ts";
+import { clockedCoordinationIo, createFakeClock, withTempDir } from "./helpers.ts";
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const SUCCESSION_PATH = join(REPO_ROOT, "src", "core", "succession.ts");
+
+function expectError(fn: () => unknown, code: string): CoordinationError {
+  let thrown: unknown;
+  try {
+    fn();
+  } catch (error) {
+    thrown = error;
+  }
+  assert.ok(thrown, `expected a CoordinationError with code "${code}", but nothing was thrown`);
+  const error = thrown as CoordinationError;
+  assert.equal(error.name, "CoordinationError");
+  assert.equal(error.code, code, error.message);
+  return error;
+}
+
+describe("succession record", () => {
+  it("starts a chain at term 1 and keeps two chains on one directory independent (stories 26, 43)", async () => {
+    await withTempDir("core-succession", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: join(root, "alice.jsonl") };
+      const bob: SupervisorIdentity = { sessionId: "session-bob", sessionFile: null };
+
+      const first = createChain({ coordinationDir, supervisor: alice, io });
+      const second = createChain({ coordinationDir, supervisor: bob, io });
+
+      assert.notEqual(first.chain, second.chain);
+      assert.equal(first.version, 1);
+      assert.equal(first.revision, 1);
+      assert.equal(first.succession, null);
+      assert.equal(first.current.term, 1);
+      assert.equal(first.current.sessionId, alice.sessionId);
+      assert.equal(first.current.sessionFile, alice.sessionFile);
+
+      const firstDir = successionChainDir(coordinationDir, first.chain);
+      assert.equal(firstDir, join(coordinationDir, "successions", first.chain));
+      assert.ok(existsSync(join(firstDir, "record.json")));
+      assert.equal(successionTermDir(coordinationDir, first.chain, 2), join(firstDir, "2"));
+      assert.deepEqual(readSuccessionRecord(coordinationDir, first.chain, io), first);
+
+      mutateSuccessionRecord(
+        coordinationDir,
+        first.chain,
+        (record) => {
+          const moved: SuccessionRecord = { ...record, current: { ...record.current, sessionId: "session-moved" } };
+          return { result: moved, record: moved };
+        },
+        { io },
+      );
+
+      const afterFirst = readSuccessionRecord(coordinationDir, first.chain, io);
+      assert.equal(afterFirst?.current.sessionId, "session-moved");
+      assert.equal(afterFirst?.current.term, 1, "a plain mutation never advances the term");
+      assert.equal(afterFirst?.revision, first.revision + 1);
+      const afterSecond = readSuccessionRecord(coordinationDir, second.chain, io);
+      assert.equal(afterSecond?.current.sessionId, bob.sessionId);
+      assert.equal(afterSecond?.revision, 1);
+      assert.equal(afterSecond?.current.term, 1);
+    });
+  });
+
+  it("issues a single-use token to the current term and stores only its digest (story 28)", async () => {
+    await withTempDir("core-succession", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: join(root, "alice.jsonl") };
+      const fresh: SupervisorIdentity = { sessionId: "session-fresh", sessionFile: join(root, "fresh.jsonl") };
+      const created = createChain({ coordinationDir, supervisor: alice, io });
+
+      expectError(
+        () => issueSuccessionToken({ coordinationDir, chain: created.chain, supervisor: fresh, io }),
+        "forbidden",
+      );
+      assert.equal(readSuccessionRecord(coordinationDir, created.chain, io)?.succession, null);
+
+      const { token, record } = issueSuccessionToken({
+        coordinationDir,
+        chain: created.chain,
+        supervisor: alice,
+        io,
+      });
+      assert.ok(token.startsWith(`${created.chain}.`));
+      assert.match(token.slice(created.chain.length + 1), /^[A-Za-z0-9_-]{43}$/);
+      assert.equal(record.current.term, 1, "issuing a token never advances the term");
+      assert.equal(record.succession?.state, "launching");
+      assert.equal(record.succession?.fromTerm, 1);
+      assert.equal(record.succession?.tokenDigest, createHash("sha256").update(token).digest("hex"));
+
+      const raw = readFileSync(join(successionChainDir(coordinationDir, created.chain), "record.json"), "utf8");
+      assert.ok(!raw.includes(token), "the whole token must never be stored");
+      assert.ok(!raw.includes(token.slice(created.chain.length + 1)), "the token secret must never be stored");
+
+      const claimed = claimSuccession({ coordinationDir, token, claimant: fresh, io });
+      assert.equal(claimed.current.term, 2);
+      assert.equal(claimed.current.sessionId, fresh.sessionId);
+      assert.equal(claimed.current.sessionFile, fresh.sessionFile);
+      assert.equal(claimed.succession?.state, "claimed");
+      assert.equal(claimed.succession?.fromTerm, 1);
+
+      expectError(() => claimSuccession({ coordinationDir, token, claimant: fresh, io }), "conflict");
+      const after = readSuccessionRecord(coordinationDir, created.chain, io);
+      assert.equal(after?.current.term, 2);
+      assert.equal(after?.current.sessionId, fresh.sessionId);
+      assert.equal(after?.revision, claimed.revision);
+    });
+  });
+
+  it("refuses a wrong token, another chain's token or a claim with no attempt without changing the record (stories 26, 28)", async () => {
+    await withTempDir("core-succession", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
+      const bob: SupervisorIdentity = { sessionId: "session-bob", sessionFile: null };
+      const fresh: SupervisorIdentity = { sessionId: "session-fresh", sessionFile: null };
+      const first = createChain({ coordinationDir, supervisor: alice, io });
+      const second = createChain({ coordinationDir, supervisor: bob, io });
+
+      // No launching attempt yet: a well-formed token is refused, revision intact.
+      expectError(
+        () => claimSuccession({ coordinationDir, token: `${first.chain}.${"A".repeat(43)}`, claimant: fresh, io }),
+        "forbidden",
+      );
+      assert.deepEqual(readSuccessionRecord(coordinationDir, first.chain, io), first);
+
+      const { token } = issueSuccessionToken({ coordinationDir, chain: first.chain, supervisor: alice, io });
+      const before = readSuccessionRecord(coordinationDir, first.chain, io);
+
+      // A wrong secret for the right chain is refused and changes nothing.
+      expectError(
+        () => claimSuccession({ coordinationDir, token: `${first.chain}.${"B".repeat(43)}`, claimant: fresh, io }),
+        "forbidden",
+      );
+      assert.deepEqual(readSuccessionRecord(coordinationDir, first.chain, io), before);
+
+      // A token naming another chain can only touch that chain; with no attempt
+      // there it is refused and the first chain is untouched.
+      expectError(
+        () => claimSuccession({ coordinationDir, token: `${second.chain}.${"C".repeat(43)}`, claimant: fresh, io }),
+        "forbidden",
+      );
+      assert.deepEqual(readSuccessionRecord(coordinationDir, first.chain, io), before);
+      assert.equal(readSuccessionRecord(coordinationDir, second.chain, io)?.succession, null);
+      assert.ok(token.startsWith(`${first.chain}.`));
+
+      // A well-formed token for an unknown chain is refused and leaves no
+      // directory behind: a refused claim has no filesystem side effect.
+      const unknownChain = "unknown-chain";
+      expectError(
+        () => claimSuccession({ coordinationDir, token: `${unknownChain}.${"D".repeat(43)}`, claimant: fresh, io }),
+        "not-found",
+      );
+      assert.ok(!existsSync(join(coordinationDir, "successions", unknownChain)));
+    });
+  });
+
+  it("finds a chain by its current term and fails closed on a corrupt or unreadable record (stories 26, 43)", async () => {
+    await withTempDir("core-succession", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
+      const fresh: SupervisorIdentity = { sessionId: "session-fresh", sessionFile: null };
+      const created = createChain({ coordinationDir, supervisor: alice, io });
+      assert.equal(findChainForSession(coordinationDir, alice.sessionId, io), created.chain);
+      assert.equal(findChainForSession(coordinationDir, "session-nobody", io), null);
+      assert.equal(readSuccessionRecord(coordinationDir, "missing-chain", io), null);
+
+      const { token } = issueSuccessionToken({ coordinationDir, chain: created.chain, supervisor: alice, io });
+      claimSuccession({ coordinationDir, token, claimant: fresh, io });
+
+      // Only the current term's session names the chain.
+      assert.equal(findChainForSession(coordinationDir, alice.sessionId, io), null);
+      assert.equal(findChainForSession(coordinationDir, fresh.sessionId, io), created.chain);
+
+      const path = join(successionChainDir(coordinationDir, created.chain), "record.json");
+      writeFileSync(path, '{"version": 1, "chain": "', "utf8");
+      expectError(() => readSuccessionRecord(coordinationDir, created.chain, io), "corrupt");
+      expectError(() => findChainForSession(coordinationDir, "session-nobody", io), "corrupt");
+      expectError(
+        () => mutateSuccessionRecord(coordinationDir, created.chain, (record) => ({ result: record }), { io }),
+        "corrupt",
+      );
+
+      const unreadableIo = {
+        ...io,
+        readFile: (file: string) => (file.endsWith("record.json") ? null : io.readFile(file)),
+      };
+      expectError(() => readSuccessionRecord(coordinationDir, created.chain, unreadableIo), "corrupt");
+    });
+  });
+
+  it("allows exactly one of several concurrent claims to win (story 37)", async () => {
+    await withTempDir("core-succession", async (root) => {
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
+      const created = createChain({ coordinationDir, supervisor: alice });
+      const { token } = issueSuccessionToken({ coordinationDir, chain: created.chain, supervisor: alice });
+
+      const workerScript = join(root, "claim-worker.mjs");
+      writeFileSync(
+        workerScript,
+        [
+          "import { setTimeout as delay } from 'node:timers/promises';",
+          "const [successionUrl, coordinationDir, token, sessionId] = process.argv.slice(2);",
+          "// The core's URL is only known at run time (the parent passes it), so the import is dynamic.",
+          "const succession = await import(successionUrl);",
+          "const claimant = { sessionId, sessionFile: null };",
+          "// `busy` is lock contention, not a claim outcome: retry it, bounded.",
+          "for (let attempt = 0; attempt < 200; attempt += 1) {",
+          "  try {",
+          "    const record = succession.claimSuccession({ coordinationDir, token, claimant });",
+          "    process.stdout.write(JSON.stringify({ sessionId, ok: true, term: record.current.term }));",
+          "    process.exit(0);",
+          "  } catch (error) {",
+          "    if (error.code === 'busy') {",
+          "      await delay(10);",
+          "      continue;",
+          "    }",
+          "    process.stdout.write(JSON.stringify({ sessionId, ok: false, code: error.code }));",
+          "    process.exit(0);",
+          "  }",
+          "}",
+          "process.stdout.write(JSON.stringify({ sessionId, ok: false, code: 'busy' }));",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const claimantIds = ["claimant-1", "claimant-2", "claimant-3", "claimant-4", "claimant-5", "claimant-6"];
+      const runs = claimantIds.map(async (sessionId) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--import",
+            "tsx",
+            workerScript,
+            pathToFileURL(SUCCESSION_PATH).href,
+            coordinationDir,
+            token,
+            sessionId,
+          ],
+          { cwd: REPO_ROOT, stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk;
+        });
+        // `close` (not `exit`) so both pipes are drained before parsing.
+        const [code] = await once(child, "close");
+        if (code !== 0) throw new Error(`claimant ${sessionId} exited ${code}: ${stderr}`);
+        try {
+          return JSON.parse(stdout) as { sessionId: string; ok: boolean; term?: number; code?: string };
+        } catch {
+          throw new Error(`claimant ${sessionId} produced unreadable output: ${stdout} ${stderr}`);
+        }
+      });
+
+      const outcomes = await Promise.all(runs);
+      const winners = outcomes.filter((outcome) => outcome.ok);
+      assert.equal(winners.length, 1, `expected one winner, got ${JSON.stringify(outcomes)}`);
+      assert.equal(winners[0].term, 2);
+      for (const loser of outcomes.filter((outcome) => !outcome.ok)) {
+        assert.equal(loser.code, "conflict", JSON.stringify(loser));
+      }
+
+      const record = readSuccessionRecord(coordinationDir, created.chain);
+      assert.equal(record?.current.term, 2);
+      assert.equal(record?.current.sessionId, winners[0].sessionId);
+      assert.equal(record?.succession?.state, "claimed");
+      assert.ok(!existsSync(join(successionChainDir(coordinationDir, created.chain), "record.lock")));
+    });
+  });
+});
