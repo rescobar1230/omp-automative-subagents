@@ -30,6 +30,32 @@ export interface ResumeInstruction {
   content: string;
 }
 
+/**
+ * Settle the succession commit a handover's registry change made unnecessary.
+ * The handover change is already durable, so a record that cannot be settled is
+ * logged and never turns the action into an error (D26).
+ */
+export function settleOwedHandover(
+  state: Pick<ImplementationState, "coordinationDir" | "implementationId" | "supervisorChain">,
+  handoverId: string,
+  action: "cancel" | "commit" | "abandon",
+): void {
+  if (state.supervisorChain == null) return;
+  try {
+    settleSuccessionOwed({
+      coordinationDir: state.coordinationDir,
+      chain: state.supervisorChain,
+      implementationId: state.implementationId,
+      handoverId,
+    });
+  } catch (error) {
+    console.error(
+      `[omp-automative-subagents] succession owed ${action} not settled for ${state.implementationId} ` +
+        `(${handoverId}): ${errorMessage(error)}`,
+    );
+  }
+}
+
 export interface CancelOutcome {
   handoverId: string;
   state: ImplementationState;
@@ -60,19 +86,7 @@ export function performCancel(
   if (cancelled.supervisorChain != null) {
     // The cancel is durable; a record that cannot be settled must not turn it
     // into an error.
-    try {
-      settleSuccessionOwed({
-        coordinationDir: cancelled.coordinationDir,
-        chain: cancelled.supervisorChain,
-        implementationId: cancelled.implementationId,
-        handoverId,
-      });
-    } catch (error) {
-      console.error(
-        `[omp-automative-subagents] succession owed cancel not settled for ${cancelled.implementationId} ` +
-          `(${handoverId}): ${errorMessage(error)}`,
-      );
-    }
+    settleOwedHandover(cancelled, handoverId, "cancel");
   }
   // The restored lease may deliver again unless stopped or exited (delivery.ts).
   markResultsDelivered(cancelled);

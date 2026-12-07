@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, dirname } from "node:path";
 import { afterEach, describe, test } from "node:test";
 
 import {
@@ -173,6 +173,19 @@ function backdateScribe(h: Harness, chain: string, elapsedMs: number): void {
   });
 }
 
+function backdateBriefingAt(h: Harness, chain: string, elapsedMs: number): void {
+  mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => {
+    assert.ok(record.succession?.briefingAt != null, "the attempt entered briefing");
+    return {
+      result: undefined,
+      record: {
+        ...record,
+        succession: { ...record.succession, briefingAt: Date.now() - elapsedMs },
+      },
+    };
+  });
+}
+
 /** Drive one running owner from an armed attempt to the `briefing` state. */
 async function driveToBriefing(
   h: Harness,
@@ -243,8 +256,13 @@ describe("brief section check (story 24)", () => {
     assert.deepEqual(checkBrief(briefMarkdown(reordered)), { ok: false, missing: [BRIEF_SECTIONS[1]] });
     assert.deepEqual(
       checkBrief(`# Title\n\n${briefMarkdown()}\n\n## Extra\n\nignored`),
+      { ok: false, missing: [], unexpected: ["extra"] },
+      "no other ## heading is accepted",
+    );
+    assert.deepEqual(
+      checkBrief(`${briefMarkdown()}\n\n### Note\n\nignored`),
       { ok: true },
-      "extra headings are ignored",
+      "a deeper heading is not a brief section",
     );
     const caseFolded = BRIEF_SECTIONS.map((section) => `##   ${section.toLowerCase()}   `).join("\n");
     assert.deepEqual(checkBrief(caseFolded), { ok: true });
@@ -553,6 +571,52 @@ describe("scribe timeout and lifecycle (story 34)", () => {
   test("the brief deadline trips at exactly 600 000 ms", () => {
     assert.equal(scribeTimedOut(600_000, 0), true);
     assert.equal(scribeTimedOut(599_999, 0), false);
+  });
+
+  test("600 s in briefing with no scribe task call fails and unfreezes the old supervisor (story 34, D28)", async () => {
+    const { h, main, owners } = await setup();
+    const { chain } = await reachBriefing(h, main, owners);
+    assert.equal(scribeTaskCalls(main).length, 1, "the briefing follow-up carried the task call");
+    assert.equal(recordOf(h, main).succession?.scribe, null, "no scribe spawn was observed");
+
+    backdateBriefingAt(h, chain, 599_000);
+    main.tick();
+    assert.equal(recordOf(h, main).succession?.state, "briefing", "just under 600 s still waits");
+    assert.equal(registry(h, ORCH.implementation).handover?.phase, "prepared");
+
+    backdateBriefingAt(h, chain, 600_000);
+    main.tick();
+    const failed = recordOf(h, main).succession;
+    assert.equal(failed?.state, "failed");
+    assert.match(failed?.failure ?? "", /600|scribe|timeout/i);
+    assert.equal(failed?.tokenDigest, null, "the token is revoked");
+    assert.equal(registry(h, ORCH.implementation).handover?.phase, "cancelled");
+    assert.equal(registry(h, ORCH.implementation).owner?.status, "active");
+    assert.equal(
+      await main.fire("tool_call", {
+        toolName: "subagent_handover",
+        toolCallId: "tc-after-briefing-timeout",
+        input: { action: "stop", implementation: ORCH.implementation },
+      }),
+      undefined,
+      "the freeze is lifted: the old supervisor keeps authority",
+    );
+  });
+
+  test("a snapshot-write failure fails the attempt instead of stalling (D28)", async () => {
+    const { h, main, owners } = await setup();
+    await main.runCommand("succession");
+    const { chain } = await driveToBriefing(h, main, owners);
+    const snapshots = snapshotDir(h.coordinationDir, chain, 1);
+    mkdirSync(dirname(snapshots), { recursive: true });
+    writeFileSync(snapshots, "not a directory");
+
+    main.tick();
+    const failed = recordOf(h, main).succession;
+    assert.equal(failed?.state, "failed");
+    assert.match(failed?.failure ?? "", /briefing inputs could not be written/i);
+    assert.equal(registry(h, ORCH.implementation).handover?.phase, "cancelled");
+    assert.equal(registry(h, ORCH.implementation).owner?.status, "active");
   });
 
   test("600 s without a brief fails the attempt, cancels prepared handovers and keeps the old supervisor", async () => {

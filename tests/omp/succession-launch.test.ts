@@ -15,7 +15,11 @@ import { dirname, resolve } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 
 import { getSubagentActivityFile, writeSubagentActivityFile } from "../../src/core/activity.ts";
-import { readImplementation, type ImplementationState } from "../../src/core/coordination.ts";
+import {
+  cancelHandover as cancelPreparedHandover,
+  readImplementation,
+  type ImplementationState,
+} from "../../src/core/coordination.ts";
 import {
   findChainForSession,
   mutateSuccessionRecord,
@@ -426,6 +430,109 @@ describe("launch failure paths (stories 32, 33, 34)", () => {
     const refused = await claimant.callTool("subagent_claim_succession", { token: launchedToken(main) });
     assert.equal(refused.isError, true, text(refused));
   });
+
+  test("a claim timeout kills the fresh pane it opened, never the old session's pane (D30)", async () => {
+    setTmuxEnv("%7");
+    const { h, main, chain } = await readyToLaunch();
+    main.setCurrentModel({ provider: "deepseek", id: "flash" });
+    main.queueExecResult({ stdout: "%8\n", stderr: "", code: 0, killed: false });
+    main.tick();
+    await flush();
+    assert.equal(recordOf(h, chain).succession?.pane, "%8", "the split-window pane id is recorded");
+
+    mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => {
+      assert.ok(record.succession);
+      return {
+        result: undefined,
+        record: {
+          ...record,
+          succession: { ...record.succession, launchedAt: Date.now() - 120_000 },
+        },
+      };
+    });
+    main.tick();
+    await flush();
+
+    const failed = recordOf(h, chain).succession;
+    assert.equal(failed?.state, "failed");
+    const kills = main.execCalls.filter((call) => call.args[0] === "kill-pane");
+    assert.equal(kills.length, 1, "the fresh pane is killed once");
+    assert.deepEqual(kills[0]!.args, ["kill-pane", "-t", "%8"]);
+    assert.equal(kills.some((call) => call.args.includes("%7")), false, "the old session's pane is not killed");
+    main.tick();
+    assert.equal(
+      main.execCalls.filter((call) => call.args[0] === "kill-pane").length,
+      1,
+      "a later tick never kills the pane twice",
+    );
+  });
+
+  test("a late split-window rejection cannot fail a re-armed attempt (D29)", async () => {
+    setTmuxEnv();
+    const { h, main, chain } = await readyToLaunch();
+    main.setCurrentModel({ provider: "deepseek", id: "flash" });
+    let rejectExec: ((error: Error) => void) | undefined;
+    main.pi.exec = () =>
+      new Promise((_resolve, reject) => {
+        rejectExec = reject;
+      });
+    main.tick();
+    assert.equal(recordOf(h, chain).succession?.state, "launching");
+
+    mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => {
+      assert.ok(record.succession);
+      return {
+        result: undefined,
+        record: {
+          ...record,
+          succession: { ...record.succession, state: "failed", tokenDigest: null, owed: [] },
+        },
+      };
+    });
+    await main.runCommand("succession");
+    assert.equal(recordOf(h, chain).succession?.state, "armed");
+
+    rejectExec?.(new Error("late split-window failure"));
+    await flush();
+    const after = recordOf(h, chain).succession;
+    assert.equal(after?.state, "armed", "the older launch cannot change the newer attempt");
+    assert.equal(after?.failure, null);
+    assert.equal(registry(h).handover?.phase, "prepared", "the newer attempt's handover is not cancelled");
+  });
+
+  test("a claim that wins before a late split-window failure leaves it claimed and every handover prepared (D29)", async () => {
+    setTmuxEnv();
+    const { h, main, chain } = await readyToLaunch();
+    main.setCurrentModel({ provider: "deepseek", id: "flash" });
+    let rejectExec: ((error: Error) => void) | undefined;
+    let argv: string[] = [];
+    main.pi.exec = (_command, args) => {
+      argv = [...args];
+      return new Promise((_resolve, reject) => {
+        rejectExec = reject;
+      });
+    };
+    main.tick();
+    const token = /subagent_claim_succession \{"token":"([^"]+)"\}/.exec(argv.at(-1) ?? "")?.[1];
+    assert.ok(token, "the pending split-window carried the token");
+    const claimant = await h.addSession({ id: "main-b", kind: "main" });
+    const claimed = await claimant.callTool("subagent_claim_succession", { token });
+    assert.ok(!claimed.isError, text(claimed));
+    const before = recordOf(h, chain);
+
+    rejectExec?.(new Error("late split-window failure"));
+    await flush();
+    const after = recordOf(h, chain);
+    assert.deepEqual(after, before, "the winning claim is never overwritten");
+    assert.equal(after.succession?.state, "claimed");
+    assert.equal(after.succession?.owed.length, 1);
+    assert.equal(registry(h).handover?.phase, "prepared", "the winning claim's handover is not cancelled");
+    assert.equal(
+      main.notifies.filter((notice) => notice.type === "error").length,
+      0,
+      "a late failure for a claimed attempt is not reported as a new failure",
+    );
+  });
 });
 
 describe("after the claim (stories 38, 39, 40, 41)", () => {
@@ -535,6 +642,37 @@ describe("after the claim (stories 38, 39, 40, 41)", () => {
     const after = recordOf(h, chain).succession;
     assert.deepEqual(after?.owed, [], "the abandoned handover is no longer owed");
     assert.equal(after?.state, "closed", "the record closes when the abandoned handover owed the last commit");
+  });
+  test("a stale owed entry is settled by a tick and /succession arms again (D26)", async () => {
+    setTmuxEnv();
+    const { h, main, chain } = await readyToLaunch();
+    launch(main, { thinking: "high" });
+    await flush();
+    const claimant = await h.addSession({ id: "main-b", kind: "main" });
+    const claimed = await claimant.callTool("subagent_claim_succession", { token: launchedToken(main) });
+    assert.ok(!claimed.isError, text(claimed));
+    const owedId = recordOf(h, chain).succession!.owed[0]!.handoverId;
+
+    // The cancel is durable but its owed-settlement write failed: the entry is
+    // stale and the registry no longer shows a prepared or committed handover.
+    cancelPreparedHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: claimant.sessionId,
+      isSubagentProcess: false,
+      handoverId: owedId,
+    });
+    assert.equal(registry(h).handover?.phase, "cancelled");
+    assert.equal(recordOf(h, chain).succession?.state, "claimed");
+    assert.equal(recordOf(h, chain).succession?.owed.length, 1);
+
+    claimant.tick();
+    const settled = recordOf(h, chain).succession;
+    assert.deepEqual(settled?.owed, [], "the tick settles the stale owed entry");
+    assert.equal(settled?.state, "closed", "the record closes when nothing remains owed");
+
+    await claimant.runCommand("succession");
+    assert.equal(recordOf(h, chain).succession?.state, "armed", "re-arm is possible again");
   });
 });
 

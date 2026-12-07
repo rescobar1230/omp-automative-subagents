@@ -44,27 +44,40 @@ function normalizeHeading(text: string): string {
   return text.replace(/\s+#+\s*$/, "").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-/** Markdown headings in document order, normalized for comparison. */
+/** Level-two (`##`) headings in document order, normalized for comparison. */
 function headingsOf(markdown: string): string[] {
   const headings: string[] = [];
   for (const line of markdown.split(/\r?\n/)) {
-    const match = /^\s*#{1,6}\s+(.*)$/.exec(line);
+    // Exactly `##`: `#` and `###` headings are not brief sections.
+    const match = /^\s{0,3}##(?!#)\s+(.*)$/.exec(line);
     if (match) headings.push(normalizeHeading(match[1]!));
   }
   return headings;
 }
 
 /**
- * Check the brief's five required sections. Missing headings are reported in
- * `BRIEF_SECTIONS` order; extra headings are ignored. When every heading is
- * present but out of order, the refusal names the one section the forward scan
- * could not place.
+ * Check that the brief carries exactly the five required `##` headings, in
+ * order, with no other `##` heading (D31). Missing sections are reported in
+ * `BRIEF_SECTIONS` order; an extra or repeated `##` heading is reported in
+ * `unexpected`. When every heading is present but out of order, the refusal
+ * names the one section the forward scan could not place.
  */
-export function checkBrief(markdown: string): { ok: true } | { ok: false; missing: string[] } {
+export function checkBrief(
+  markdown: string,
+): { ok: true } | { ok: false; missing: string[]; unexpected?: string[] } {
   const headings = headingsOf(markdown);
+  const required = new Set(BRIEF_SECTIONS.map(normalizeHeading));
   const present = new Set(headings);
+  const counts = new Map<string, number>();
+  for (const heading of headings) counts.set(heading, (counts.get(heading) ?? 0) + 1);
+  const unexpected = headings.filter(
+    (heading) => !required.has(heading) || (counts.get(heading) ?? 0) > 1,
+  );
   const missing = BRIEF_SECTIONS.filter((section) => !present.has(normalizeHeading(section)));
-  if (missing.length > 0) return { ok: false, missing };
+  if (missing.length > 0) {
+    return { ok: false, missing, ...(unexpected.length > 0 ? { unexpected } : {}) };
+  }
+  if (unexpected.length > 0) return { ok: false, missing: [], unexpected };
   let next = 0;
   for (const heading of headings) {
     if (next < BRIEF_SECTIONS.length && heading === normalizeHeading(BRIEF_SECTIONS[next]!)) {

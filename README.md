@@ -23,6 +23,8 @@ extensions:
 
 For a single run, use `omp -e /home/rigo/projects/omp-automative-subagents` instead.
 
+Load the extension once per process: either from `extensions:` in `config.yml` or with `-e`, never both, because the successor pane loads the configured extensions itself.
+
 omp's default compaction trigger sits far above the default 127,000-token handover threshold (690,000 tokens on 1M-context models), so the managed handover fires first without any per-agent compaction override. Leave `task.agentCompactionThresholdOverrides` unset for the owner agent: an override below the default only makes omp compact the owner earlier.
 
 Automatic handover applies only to the owner agents named in `OMP_AUTOMATIC_HANDOVER_AGENTS` (comma-separated). Unset means `mp-orchestrator`; empty turns it off for every agent.

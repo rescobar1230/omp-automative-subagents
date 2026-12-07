@@ -39,6 +39,7 @@ import {
   ensureChainForSession,
   findChainForSession,
   readSuccessionRecord,
+  successionArmRefusal,
 } from "../../core/succession.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext } from "../host.ts";
@@ -109,33 +110,34 @@ export function tryArmSuccession(
   };
 
   // Resolve the chain and its attempt first: an in-progress attempt makes this
-  // call a no-op, and an armed tick must not scan the registries twice. This
-  // only reads; a chain is still created after the scribe check.
+  // call a no-op, and an armed tick must not scan the registries twice. A lazy
+  // scan runs only to decide whether a claimed attempt still owes a live
+  // handover (D26). This only reads; a chain is still created after the scribe
+  // check.
   let chain: string | null;
+  let scannedStates: ImplementationState[] | null = null;
+  const statesOnce = (): ImplementationState[] => {
+    scannedStates ??= [...supervisedImplementations(ctx, coordinationDir, "succession watch")];
+    return scannedStates;
+  };
   try {
     chain = findChainForSession(coordinationDir, supervisor.sessionId);
     if (chain) {
       const record = readSuccessionRecord(coordinationDir, chain);
-      const attempt = record?.succession;
-      // A claimed attempt that still owes commits is not replaceable: only the
-      // supervisor that claimed it may commit or cancel them first.
-      if (attempt?.state === "claimed" && attempt.owed.length > 0) {
-        if (reason === "threshold") return { status: "in-progress", chain };
-        return {
-          status: "failed",
-          message:
-            `Chain "${chain}" cannot be armed: its claimed succession still owes commits for handover(s) ` +
-            `${attempt.owed.map((entry) => entry.handoverId).join(", ")}; commit or cancel them first.`,
-        };
+      const attempt = record?.succession ?? null;
+      const needsStates = attempt?.state === "claimed" && attempt.owed.length > 0;
+      const refusal = successionArmRefusal({
+        chain,
+        attempt,
+        reason,
+        states: needsStates ? statesOnce() : undefined,
+      });
+      if (refusal) {
+        if (refusal.code === "owed-commits" && reason === "command") {
+          return { status: "failed", message: refusal.message };
+        }
+        return { status: "in-progress", chain };
       }
-      // A failed attempt is not retried by the threshold (the Spec excludes
-      // automatic retry); `/succession` may replace it. Both may replace an
-      // already claimed or closed attempt.
-      const replaceable =
-        reason === "threshold"
-          ? attempt?.state === "claimed" || attempt?.state === "closed"
-          : attempt?.state === "failed" || attempt?.state === "claimed" || attempt?.state === "closed";
-      if (attempt && !replaceable) return { status: "in-progress", chain };
     }
   } catch (error) {
     return { status: "failed", message: errorMessage(error) };
@@ -143,7 +145,7 @@ export function tryArmSuccession(
 
   let states: ImplementationState[];
   try {
-    states = [...supervisedImplementations(ctx, coordinationDir, "succession watch")];
+    states = scannedStates ?? [...supervisedImplementations(ctx, coordinationDir, "succession watch")];
   } catch (error) {
     return { status: "failed", message: errorMessage(error) };
   }
@@ -169,7 +171,7 @@ export function tryArmSuccession(
   }
 
   try {
-    armSuccession({ coordinationDir, chain, supervisor, reason });
+    armSuccession({ coordinationDir, chain, supervisor, reason, states });
     return { status: "armed", chain };
   } catch (error) {
     if (error instanceof CoordinationError && error.code === "conflict") {

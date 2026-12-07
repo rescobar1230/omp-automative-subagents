@@ -36,6 +36,7 @@ import {
   resolveSupervisor,
   mutateSuccessionRecord,
   settleSuccessionOwed,
+  successionAttemptIdentity,
   successionChainDir,
   successionTermDir,
   type SuccessionRecord,
@@ -499,6 +500,7 @@ describe("succession record", () => {
         coordinationDir,
         chain: created.chain,
         reason: "ready acknowledgement timed out",
+        expected: successionAttemptIdentity(launched.succession!),
         io,
       });
       assert.equal(failed.succession?.state, "failed");
@@ -676,6 +678,67 @@ describe("succession record", () => {
     });
   });
 
+  it("refuses a failure pinned to an attempt a claim already replaced, leaving it claimed (D29)", async () => {
+    await withTempDir("core-succession-fail-race", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
+      const fresh: SupervisorIdentity = { sessionId: "session-fresh", sessionFile: null };
+      const created = createChain({ coordinationDir, supervisor: alice, io });
+      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", io });
+      mutateSuccessionRecord<void>(
+        coordinationDir,
+        created.chain,
+        (record) => {
+          assert.ok(record.succession);
+          return {
+            result: undefined,
+            record: {
+              ...record,
+              succession: {
+                ...record.succession,
+                handovers: [{ implementationId: "impl-1", handoverId: "handover-1", owner: "OwnerOne" }],
+              },
+            },
+          };
+        },
+        { io },
+      );
+      const { token, record: launched } = issueSuccessionToken({
+        coordinationDir,
+        chain: created.chain,
+        supervisor: alice,
+        launchedAt: io.now(),
+        pane: "%3",
+        io,
+      });
+      const launchedIdentity = successionAttemptIdentity(launched.succession!);
+      claimSuccession({ coordinationDir, token, claimant: fresh, io });
+      const claimed = readSuccessionRecord(coordinationDir, created.chain, io);
+      assert.equal(claimed?.succession?.state, "claimed");
+
+      const error = expectError(
+        () =>
+          failSuccession({
+            coordinationDir,
+            chain: created.chain,
+            reason: "claim timeout",
+            expected: launchedIdentity,
+            io,
+          }),
+        "conflict",
+      );
+      assert.match(error.message, /no longer holds|nothing was changed/i);
+      assert.deepEqual(
+        readSuccessionRecord(coordinationDir, created.chain, io),
+        claimed,
+        "a claim that won the race keeps authority and every owed handover",
+      );
+      assert.equal(claimed?.succession?.owed.length, 1);
+    });
+  });
+
   it("refuses a claim at or past the 120 s launch deadline and accepts one just before (D9)", async () => {
     await withTempDir("core-succession-claim-deadline", async (root) => {
       const clock = createFakeClock();
@@ -760,7 +823,24 @@ describe("succession record", () => {
 
       const empty = readSuccessionRecord(coordinationDir, created.chain, io);
       assert.ok(empty);
-      expectError(() => failSuccession({ coordinationDir, chain: created.chain, reason: "no attempt", io }), "conflict");
+      const emptyIdentity = {
+        state: "armed" as const,
+        fromTerm: 1,
+        preparedAt: null,
+        launchedAt: null,
+        tokenDigest: null,
+      };
+      expectError(
+        () =>
+          failSuccession({
+            coordinationDir,
+            chain: created.chain,
+            reason: "no attempt",
+            expected: emptyIdentity,
+            io,
+          }),
+        "conflict",
+      );
       assert.deepEqual(readSuccessionRecord(coordinationDir, created.chain, io), empty, "a missing attempt writes nothing");
 
       armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", io });
@@ -783,7 +863,14 @@ describe("succession record", () => {
         const before = readSuccessionRecord(coordinationDir, created.chain, io);
         assert.ok(before);
         expectError(
-          () => failSuccession({ coordinationDir, chain: created.chain, reason: "again", io }),
+          () =>
+            failSuccession({
+              coordinationDir,
+              chain: created.chain,
+              reason: "again",
+              expected: successionAttemptIdentity(before.succession!),
+              io,
+            }),
           "conflict",
         );
         assert.deepEqual(

@@ -36,7 +36,7 @@ import { openUnspawnedReservationIds } from "./actions/establish.ts";
 import { checkpointRequest } from "./actions/prepare.ts";
 import { implementationStatusText } from "./actions/status.ts";
 import { ownerAgentTarget } from "./caller.ts";
-import { isExecutionFenced, type ImplementationState } from "../core/coordination.ts";
+import { CoordinationError, isExecutionFenced, type ImplementationState } from "../core/coordination.ts";
 import {
   failSuccession,
   findChainForSession,
@@ -44,8 +44,13 @@ import {
   issueSuccessionToken,
   mutateSuccessionRecord,
   readSuccessionRecord,
+  recordSuccessionLaunchedPane,
+  settleSuccessionOwed,
   SUCCESSION_CLAIM_TIMEOUT_MS,
+  successionAttemptIdentity,
+  successionOwedOutstanding,
   type SuccessionAttempt,
+  type SuccessionAttemptIdentity,
   type SuccessionRecord,
   type SuccessionState,
 } from "../core/succession.ts";
@@ -148,7 +153,12 @@ function scribeTaskCall(
  * idempotent, so a failed write retries on the next tick instead of losing
  * the scribe's inputs or accepting the old brief.
  */
-function enterBriefing(runtime: Runtime, chain: string, states: ImplementationState[]): void {
+function enterBriefing(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  chain: string,
+  states: ImplementationState[],
+): void {
   const record = readSuccessionRecord(runtime.coordinationDir, chain);
   const attempt = record?.succession;
   if (!record || !attempt || attempt.state !== "briefing" || attempt.steps.includes("scribe")) return;
@@ -162,29 +172,48 @@ function enterBriefing(runtime: Runtime, chain: string, states: ImplementationSt
     });
     rmSync(briefPath(runtime.coordinationDir, chain, attempt.fromTerm), { force: true });
   } catch (error) {
-    console.error(`[omp-automative-subagents] succession briefing inputs not prepared: ${errorMessage(error)}`);
+    failSuccessionAttempt(
+      ctx,
+      runtime,
+      chain,
+      `succession briefing inputs could not be written: ${errorMessage(error)}`,
+      states,
+    );
     return;
   }
   if (!markStep(runtime.coordinationDir, chain, "scribe", "briefing")) return;
   const taskCall = scribeTaskCall(runtime.coordinationDir, chain, attempt.fromTerm, record, states);
-  sendFollowUp(
-    runtime,
-    `Succession is briefing (chain "${chain}"). Issue exactly this task call once:\n\n` +
-      `task ${JSON.stringify(taskCall)}\n\n` +
-      `The scribe writes only the brief at ${briefPath(runtime.coordinationDir, chain, attempt.fromTerm)}. ` +
-      "Wait for the brief before the launch step.",
-  );
+  try {
+    sendFollowUp(
+      runtime,
+      `Succession is briefing (chain "${chain}"). Issue exactly this task call once:\n\n` +
+        `task ${JSON.stringify(taskCall)}\n\n` +
+        `The scribe writes only the brief at ${briefPath(runtime.coordinationDir, chain, attempt.fromTerm)}. ` +
+        "Wait for the brief before the launch step.",
+    );
+  } catch (error) {
+    failSuccessionAttempt(
+      ctx,
+      runtime,
+      chain,
+      `succession briefing follow-up could not be sent: ${errorMessage(error)}`,
+      states,
+    );
+  }
 }
 
 /**
  * Preparing → briefing. The next poll tick enters the briefing phase: it
  * writes the snapshots and sends the single scribe follow-up (advanceBriefing).
  */
-function moveToBriefing(coordinationDir: string, chain: string): void {
+function moveToBriefing(coordinationDir: string, chain: string, now: number): void {
   mutateSuccessionRecord<void>(coordinationDir, chain, (record) => {
     const attempt = record.succession;
     if (!attempt || attempt.state !== "preparing") return { result: undefined };
-    return { result: undefined, record: { ...record, succession: { ...attempt, state: "briefing" } } };
+    return {
+      result: undefined,
+      record: { ...record, succession: { ...attempt, state: "briefing", briefingAt: now } },
+    };
   });
 }
 
@@ -234,8 +263,8 @@ function launchSuccessor(
       sessionFile: ctx.sessionManager.getSessionFile() ?? null,
     },
     launchedAt: runtime.now(),
-    pane,
   });
+  const expected = successionAttemptIdentity(issued.record.succession!);
   const args = splitWindowArgs({
     pane,
     cwd: ctx.cwd,
@@ -258,6 +287,22 @@ function launchSuccessor(
           chain,
           `tmux split-window exited ${result.code}; no fresh supervisor pane was opened`,
           states,
+          expected,
+        );
+        return;
+      }
+      const paneId = result.stdout.trim().split(/\s+/)[0];
+      if (!paneId) return;
+      try {
+        recordSuccessionLaunchedPane({
+          coordinationDir: runtime.coordinationDir,
+          chain,
+          expected,
+          pane: paneId,
+        });
+      } catch (error) {
+        console.error(
+          `[omp-automative-subagents] succession launched pane ${paneId} not recorded: ${errorMessage(error)}`,
         );
       }
     })
@@ -265,14 +310,16 @@ function launchSuccessor(
       // The rejection may quote the argv, which carries the token; the token is
       // a credential that must never reach the failure record, a notice or a log.
       const message = errorMessage(error).split(issued.token).join("<redacted token>");
-      failSuccessionAttempt(ctx, runtime, chain, `tmux split-window failed: ${message}`, states);
+      failSuccessionAttempt(ctx, runtime, chain, `tmux split-window failed: ${message}`, states, expected);
     });
 }
 
 /**
  * Briefing: after the scribe's task call was observed, a present brief must
- * carry all five sections (→ launching) or the attempt fails naming the
- * missing ones. A missing brief past the 600 s deadline takes the failure path.
+ * carry exactly the five sections (→ launching) or the attempt fails naming the
+ * problem. A missing brief past the 600 s deadline takes the failure path, and
+ * so does an attempt that never observed a scribe task call within 600 s of
+ * entering briefing (D28).
  */
 function advanceBriefing(
   ctx: ExtensionContext,
@@ -283,12 +330,27 @@ function advanceBriefing(
   let attempt = readSuccessionRecord(runtime.coordinationDir, chain)?.succession;
   if (!attempt || attempt.state !== "briefing") return;
   if (!attempt.steps.includes("scribe")) {
-    enterBriefing(runtime, chain, states);
+    enterBriefing(ctx, runtime, chain, states);
     attempt = readSuccessionRecord(runtime.coordinationDir, chain)?.succession;
     if (!attempt || attempt.state !== "briefing") return;
   }
   const issuedAt = attempt.scribe?.taskIssuedAt ?? null;
-  if (issuedAt === null) return;
+  if (issuedAt === null) {
+    if (
+      attempt.briefingAt !== null &&
+      runtime.now() - attempt.briefingAt >= SUCCESSION_SCRIBE_TIMEOUT_MS
+    ) {
+      failSuccessionAttempt(
+        ctx,
+        runtime,
+        chain,
+        `succession scribe timeout: no scribe task call was observed within ` +
+          `${Math.round(SUCCESSION_SCRIBE_TIMEOUT_MS / 1000)} s of entering briefing`,
+        states,
+      );
+    }
+    return;
+  }
 
   const path = briefPath(runtime.coordinationDir, chain, attempt.fromTerm);
   if (existsSync(path)) {
@@ -297,11 +359,15 @@ function advanceBriefing(
       launchSuccessor(ctx, runtime, chain, attempt, states);
       return;
     }
+    const problem =
+      check.missing.length > 0
+        ? `missing required section(s): ${check.missing.join(", ")}`
+        : `unexpected heading(s): ${(check.unexpected ?? []).join(", ")}`;
     failSuccessionAttempt(
       ctx,
       runtime,
       chain,
-      `succession brief at ${path} is missing required section(s): ${check.missing.join(", ")}`,
+      `succession brief at ${path} is invalid: ${problem}`,
       states,
     );
     return;
@@ -353,7 +419,7 @@ function beginPreparing(
   if (!transitioned) return;
 
   if (targets.length === 0) {
-    moveToBriefing(runtime.coordinationDir, chain);
+    moveToBriefing(runtime.coordinationDir, chain, runtime.now());
     return;
   }
   if (!markStep(runtime.coordinationDir, chain, "prepare", "preparing")) return;
@@ -431,7 +497,7 @@ function advancePreparing(
 ): void {
   const targets = states.filter((state) => !attempt.identityOnly.includes(state.implementationId));
   if (targets.length === 0) {
-    moveToBriefing(runtime.coordinationDir, chain);
+    moveToBriefing(runtime.coordinationDir, chain, runtime.now());
     return;
   }
   const byId = new Map(states.map((state) => [state.implementationId, state]));
@@ -489,7 +555,7 @@ function advancePreparing(
 
   const allAcked = withHandovers.handovers.every((entry) => ackFor(entry) != null);
   if (allAcked) {
-    moveToBriefing(runtime.coordinationDir, chain);
+    moveToBriefing(runtime.coordinationDir, chain, runtime.now());
     return;
   }
 
@@ -506,12 +572,15 @@ function advancePreparing(
 }
 
 /**
- * Failure path shared with later succession tickets. Cancels every prepared
- * handover this attempt owns through the existing core cancel path, then marks
- * the attempt failed with its reason (plus any cancellation failure) and
- * revokes the token. Tells the supervisor to resume the restored owners and
- * emits exactly one error notice. The old supervisor keeps authority; nothing
- * re-arms itself.
+ * Failure path shared with later succession tickets. The record write comes
+ * first, pinned to the attempt this call decided to fail (D29): a claim or a
+ * re-armed attempt that wins the race keeps its state and no handover is
+ * touched. Only after that write wins does it cancel every prepared handover the
+ * recorded attempt owns through the existing core cancel path. It tells the
+ * supervisor to resume the restored owners and emits exactly one error notice.
+ * The old supervisor keeps authority; nothing re-arms itself.
+ *
+ * Returns true only when this call wrote `failed`.
  */
 export function failSuccessionAttempt(
   ctx: ExtensionContext,
@@ -519,9 +588,37 @@ export function failSuccessionAttempt(
   chain: string,
   reason: string,
   states?: readonly ImplementationState[],
-): void {
+  expected?: SuccessionAttemptIdentity,
+): boolean {
   const before = readSuccessionRecord(runtime.coordinationDir, chain)?.succession;
-  if (!before || before.state === "failed" || before.state === "claimed" || before.state === "closed") return;
+  if (!before || before.state === "failed" || before.state === "claimed" || before.state === "closed") {
+    return false;
+  }
+
+  let failed: SuccessionRecord;
+  try {
+    failed = failSuccession({
+      coordinationDir: runtime.coordinationDir,
+      chain,
+      reason,
+      expected: expected ?? successionAttemptIdentity(before),
+    });
+  } catch (error) {
+    if (error instanceof CoordinationError && error.code === "conflict") {
+      console.error(
+        `[omp-automative-subagents] succession failure not recorded for an older attempt: ${errorMessage(error)}`,
+      );
+      return false;
+    }
+    console.error(`[omp-automative-subagents] succession failure record not written: ${errorMessage(error)}`);
+    ctx.ui.notify(
+      `Succession failure for chain "${chain}" could not be recorded: ${errorMessage(error)}. ` +
+        "Check the succession record before arming again.",
+      "error",
+    );
+    return false;
+  }
+  const attempt = failed.succession!;
 
   let scannedStates: readonly ImplementationState[] = states ?? [];
   let scanFailure: string | null = null;
@@ -543,11 +640,11 @@ export function failSuccessionAttempt(
     // after the prepare step but before its evidence), cancel only handovers
     // requested at or after this attempt entered preparing.
     const belongs =
-      before.handovers.length > 0
-        ? before.handovers.some(
+      attempt.handovers.length > 0
+        ? attempt.handovers.some(
             (entry) => entry.implementationId === state.implementationId && entry.handoverId === handover.id,
           )
-        : before.preparedAt !== null && handover.requestedAt >= before.preparedAt;
+        : attempt.preparedAt !== null && handover.requestedAt >= attempt.preparedAt;
     if (!belongs) continue;
     try {
       const outcome = performCancel({ handover_id: handover.id }, ctx, state);
@@ -559,28 +656,10 @@ export function failSuccessionAttempt(
     }
   }
 
-  const failureNotes: string[] = [];
-  if (cancelFailures.length > 0) failureNotes.push(`cancellation failed for ${cancelFailures.join("; ")}`);
-  if (scanFailure !== null) {
-    failureNotes.push(`cancellation could not be confirmed: the registry scan failed (${scanFailure})`);
-  }
-  const failureReason = failureNotes.length === 0 ? reason : `${reason}; ${failureNotes.join("; ")}`;
-  try {
-    failSuccession({ coordinationDir: runtime.coordinationDir, chain, reason: failureReason });
-  } catch (error) {
-    console.error(`[omp-automative-subagents] succession failure record not written: ${errorMessage(error)}`);
-    ctx.ui.notify(
-      `Succession failure for chain "${chain}" could not be recorded: ${errorMessage(error)}. ` +
-        "Check the succession record before arming again.",
-      "error",
-    );
-    return;
-  }
-
   if (resume.length > 0) {
     sendFollowUp(
       runtime,
-      `Succession failed (chain "${chain}"): ${failureReason}. This supervisor keeps authority. ` +
+      `Succession failed (chain "${chain}"): ${reason}. This supervisor keeps authority. ` +
         "Send each resume message once:\n\n" +
         resume.map((instruction) => `write ${instruction.path}\n${instruction.content}`).join("\n\n"),
     );
@@ -592,10 +671,11 @@ export function failSuccessionAttempt(
         ? "Every prepared handover was cancelled"
         : `Cancellation failed for ${cancelFailures.join("; ")}; inspect those handovers`;
   ctx.ui.notify(
-    `Succession failed (chain "${chain}"): ${failureReason}. ${cancellation}. This supervisor keeps authority ` +
+    `Succession failed (chain "${chain}"): ${reason}. ${cancellation}. This supervisor keeps authority ` +
       "and no retry starts automatically. Re-arm with /succession when ready.",
     "error",
   );
+  return true;
 }
 
 /** A launching attempt whose claim deadline passed fails and revokes its token (D9). */
@@ -608,23 +688,57 @@ function expireLaunch(
 ): void {
   if (attempt.launchedAt === null) return;
   if (runtime.now() - attempt.launchedAt < SUCCESSION_CLAIM_TIMEOUT_MS) return;
-  failSuccessionAttempt(
+  const failed = failSuccessionAttempt(
     ctx,
     runtime,
     chain,
     `claim timeout: no claim within ${Math.round(SUCCESSION_CLAIM_TIMEOUT_MS / 1000)} s of split-window`,
     states,
+    successionAttemptIdentity(attempt),
   );
+  if (failed) killLaunchedPaneOnce(runtime, chain, attempt.pane);
+}
+
+/** Best-effort kill of the fresh pane a failed launch opened; at most once (D30). */
+function killLaunchedPaneOnce(runtime: Runtime, chain: string, pane: string | null): void {
+  if (pane === null) return;
+  const marked = mutateSuccessionRecord<boolean>(runtime.coordinationDir, chain, (record) => {
+    const attempt = record.succession;
+    if (!attempt || attempt.state !== "failed" || attempt.steps.includes("kill-failed-pane")) {
+      return { result: false };
+    }
+    return {
+      result: true,
+      record: { ...record, succession: { ...attempt, steps: [...attempt.steps, "kill-failed-pane"] } },
+    };
+  });
+  if (!marked) return;
+  void runtime
+    .exec("tmux", ["kill-pane", "-t", pane])
+    .then((result) => {
+      if (result.code !== 0) {
+        console.error(
+          `[omp-automative-subagents] succession could not kill failed launch pane ${pane}: ` +
+            `tmux kill-pane exited ${result.code}`,
+        );
+      }
+    })
+    .catch((error: unknown) => {
+      console.error(
+        `[omp-automative-subagents] succession could not kill failed launch pane ${pane}: ${errorMessage(error)}`,
+      );
+    });
 }
 
 /**
- * After the claim, the old session kills the pane it launched from. The durable
- * `kill-pane` step marker is written before the exec, so a reload or a later
- * tick never kills twice; a pane that is already gone only logs.
+ * After the claim, the old session kills its own pane. The durable `kill-pane`
+ * step marker is written before the exec, so a reload or a later tick never
+ * kills twice; a pane that is already gone only logs.
  */
 function killPaneOnce(runtime: Runtime, chain: string, attempt: SuccessionAttempt): void {
-  if ((attempt.state !== "claimed" && attempt.state !== "closed") || attempt.pane === null) return;
-  if (process.env.TMUX_PANE !== attempt.pane) return;
+  if (attempt.state !== "claimed" && attempt.state !== "closed") return;
+  const ownPane = process.env.TMUX_PANE;
+  if (!ownPane) return;
   if (attempt.steps.includes("kill-pane")) return;
   const marked = mutateSuccessionRecord<boolean>(runtime.coordinationDir, chain, (record) => {
     const current = record.succession;
@@ -642,17 +756,46 @@ function killPaneOnce(runtime: Runtime, chain: string, attempt: SuccessionAttemp
   });
   if (!marked) return;
   void runtime
-    .exec("tmux", ["kill-pane", "-t", attempt.pane])
+    .exec("tmux", ["kill-pane", "-t", ownPane])
     .then((result) => {
       if (result.code !== 0) {
         console.error(
-          `[omp-automative-subagents] succession could not kill pane ${attempt.pane}: tmux kill-pane exited ${result.code}`,
+          `[omp-automative-subagents] succession could not kill pane ${ownPane}: tmux kill-pane exited ${result.code}`,
         );
       }
     })
     .catch((error: unknown) => {
-      console.error(`[omp-automative-subagents] succession could not kill pane ${attempt.pane}: ${errorMessage(error)}`);
+      console.error(`[omp-automative-subagents] succession could not kill pane ${ownPane}: ${errorMessage(error)}`);
     });
+}
+
+/**
+ * Settle every owed commit whose handover is no longer prepared or committed on
+ * its registry, or whose registry is gone (D26). Each settlement is one locked
+ * record write; the last one closes a claimed attempt.
+ */
+function settleStaleOwed(
+  runtime: Runtime,
+  chain: string,
+  attempt: SuccessionAttempt,
+  states: ImplementationState[],
+): void {
+  for (const entry of attempt.owed) {
+    if (successionOwedOutstanding(entry, states)) continue;
+    try {
+      settleSuccessionOwed({
+        coordinationDir: runtime.coordinationDir,
+        chain,
+        implementationId: entry.implementationId,
+        handoverId: entry.handoverId,
+      });
+    } catch (error) {
+      console.error(
+        `[omp-automative-subagents] succession stale owed commit not settled for ` +
+          `${entry.implementationId} (${entry.handoverId}): ${errorMessage(error)}`,
+      );
+    }
+  }
 }
 
 /**
@@ -684,6 +827,7 @@ export const checkSuccession: SupervisorScanCheck = ({ ctx, runtime, key }, stat
     killPaneOnce(runtime, chain, attempt);
     return;
   }
+  if (attempt.owed.length > 0) settleStaleOwed(runtime, chain, attempt, states);
   if (attempt.state === "launching") {
     expireLaunch(ctx, runtime, chain, attempt, states);
     return;
