@@ -243,30 +243,58 @@ describe("supervisor chain and one supervisor resolver", () => {
     assert.equal(triggered.contextHandover?.generation, 2);
   });
 
+  test("a claimed supervisor's child completes the establishment the old supervisor reserved (stories 27, 43, 44)", async () => {
+    assert.equal(details(await establish(supervisorA, "impl-1")).status, "reserved");
+    const chain = registry("impl-1").supervisorChain;
+    assert.ok(chain);
+    const { token } = issueSuccessionToken({
+      coordinationDir: h.coordinationDir,
+      chain,
+      supervisor: { sessionId: supervisorA.sessionId, sessionFile: supervisorA.sessionFile },
+    });
+    claimSuccession({
+      coordinationDir: h.coordinationDir,
+      token,
+      claimant: { sessionId: supervisorB.sessionId, sessionFile: supervisorB.sessionFile },
+    });
+
+    // D8: B observes the spawn and its child completes the open reservation,
+    // even though the reservation's establishment evidence still names A.
+    assert.equal(await supervisorB.fire("before_subagent_spawn", { agent: OWNER_AGENT }), undefined);
+    const child = await h.addSession({ id: "Owner", kind: "sub", parent: supervisorB, agentName: OWNER_AGENT });
+
+    const completed = registry("impl-1");
+    assert.equal(completed.owner?.sessionFile, child.sessionFile, "the claimed supervisor's child became owner");
+    assert.equal(completed.owner?.generation, 1);
+    assert.equal(completed.supervisorSessionId, supervisorA.sessionId, "establishment evidence stays A's");
+    assert.equal(completed.supervisorChain, chain);
+  });
+
   test("a legacy registry keeps deciding authority from its establishment fields (legacy)", async () => {
     const owner = await h.addSession({ id: "Owner", kind: "sub", parent: supervisorA, agentName: OWNER_AGENT });
+    const lease = ownerFromInput(
+      {
+        generation: 1,
+        name: owner.agentId,
+        agent: OWNER_AGENT,
+        runtimeId: owner.agentId,
+        surface: owner.agentId,
+        sessionFile: owner.sessionFile,
+        sessionId: owner.sessionId,
+        activityFile: null,
+        contextStateFile: null,
+        task: "legacy brief",
+        loadout: null,
+        ownerIdentity: { agentId: owner.agentId, sessionFile: owner.sessionFile, runtimeId: "rt-legacy" },
+      },
+      1_700_000_000_000,
+    );
     establishImplementation({
       coordinationDir: h.coordinationDir,
       implementationId: "impl-legacy",
       supervisorSessionId: supervisorA.sessionId,
       supervisorSessionFile: supervisorA.sessionFile,
-      owner: ownerFromInput(
-        {
-          generation: 1,
-          name: owner.agentId,
-          agent: OWNER_AGENT,
-          runtimeId: owner.agentId,
-          surface: owner.agentId,
-          sessionFile: owner.sessionFile,
-          sessionId: owner.sessionId,
-          activityFile: null,
-          contextStateFile: null,
-          task: "legacy brief",
-          loadout: null,
-          ownerIdentity: { agentId: owner.agentId, sessionFile: owner.sessionFile, runtimeId: "rt-legacy" },
-        },
-        1_700_000_000_000,
-      ),
+      owner: lease,
     });
     assert.equal(registry("impl-legacy").supervisorChain, null, "the fixture is a legacy registry");
 
@@ -287,5 +315,19 @@ describe("supervisor chain and one supervisor resolver", () => {
       assert.equal(result.isError, true, `${action}: ${text(result)}`);
       assert.equal(details(result).code, "forbidden", `${action}: ${text(result)}`);
     }
+
+    // A legacy registry with no stored supervisor session file has no file
+    // lineage to check: its establishment supervisor is accepted.
+    establishImplementation({
+      coordinationDir: h.coordinationDir,
+      implementationId: "impl-legacy-null",
+      supervisorSessionId: supervisorA.sessionId,
+      supervisorSessionFile: null,
+      owner: lease,
+    });
+    const nullFileStatus = await handover(supervisorA, "impl-legacy-null", "status");
+    assert.equal(details(nullFileStatus).status, "ok", text(nullFileStatus));
+    const nullFileMandate = await handover(supervisorA, "impl-legacy-null", "mandate", { mandate: mandatePacket() });
+    assert.equal(details(nullFileMandate).status, "mandate-recorded", text(nullFileMandate));
   });
 });

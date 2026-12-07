@@ -30,7 +30,7 @@ import {
   reserveManagedEstablishment,
   type ImplementationState,
 } from "../../core/coordination.ts";
-import { classifyCaller } from "../caller.ts";
+import { classifyCaller, supervisorArtifactsDir } from "../caller.ts";
 import { findCommittedLaunch } from "../registry.ts";
 import {
   createChain,
@@ -301,8 +301,8 @@ export function completeEstablishment(
       );
       continue;
     }
-    if (!supervisor.sessionFile) continue;
-    if (resolve(supervisor.sessionFile.replace(/\.jsonl$/, "")) !== sessionDir) continue;
+    const supervisorDir = supervisorArtifactsDir(supervisor);
+    if (!supervisorDir || resolve(supervisorDir) !== sessionDir) continue;
     const agentId = ctx.agent.id;
     const owner = ownerFromInput(
       {
