@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -26,6 +26,7 @@ import {
 import {
   claimSuccession,
   createChain,
+  ensureChainForSession,
   findChainForSession,
   issueSuccessionToken,
   readSuccessionRecord,
@@ -220,7 +221,7 @@ describe("succession record", () => {
       const path = join(successionChainDir(coordinationDir, created.chain), "record.json");
       writeFileSync(path, '{"version": 1, "chain": "', "utf8");
       expectError(() => readSuccessionRecord(coordinationDir, created.chain, io), "corrupt");
-      expectError(() => findChainForSession(coordinationDir, "session-nobody", io), "corrupt");
+      expectError(() => findChainForSession(coordinationDir, fresh.sessionId, io), "corrupt");
       expectError(
         () => mutateSuccessionRecord(coordinationDir, created.chain, (record) => ({ result: record }), { io }),
         "corrupt",
@@ -231,6 +232,78 @@ describe("succession record", () => {
         readFile: (file: string) => (file.endsWith("record.json") ? null : io.readFile(file)),
       };
       expectError(() => readSuccessionRecord(coordinationDir, created.chain, unreadableIo), "corrupt");
+    });
+  });
+
+  it("find-or-create is atomic across processes: one session ends with one chain (stories 27, 43)", async () => {
+    await withTempDir("core-succession", async (root) => {
+      const coordinationDir = join(root, "coord");
+      const sessionId = "session-race";
+      const workerScript = join(root, "ensure-worker.mjs");
+      writeFileSync(
+        workerScript,
+        [
+          "import { setTimeout as delay } from 'node:timers/promises';",
+          "const [successionUrl, coordinationDir, sessionId] = process.argv.slice(2);",
+          "// The core's URL is only known at run time (the parent passes it), so the import is dynamic.",
+          "const succession = await import(successionUrl);",
+          "// `busy` is lock contention, not a chain outcome: retry it, bounded.",
+          "for (let attempt = 0; attempt < 200; attempt += 1) {",
+          "  try {",
+          "    const record = succession.ensureChainForSession({",
+          "      coordinationDir,",
+          "      supervisor: { sessionId, sessionFile: null },",
+          "    });",
+          "    process.stdout.write(JSON.stringify({ ok: true, chain: record.chain, term: record.current.term }));",
+          "    process.exit(0);",
+          "  } catch (error) {",
+          "    if (error.code === 'busy') {",
+          "      await delay(10);",
+          "      continue;",
+          "    }",
+          "    process.stdout.write(JSON.stringify({ ok: false, code: error.code, message: error.message }));",
+          "    process.exit(0);",
+          "  }",
+          "}",
+          "process.stdout.write(JSON.stringify({ ok: false, code: 'busy' }));",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const runs = Array.from({ length: 6 }, async () => {
+        const child = spawn(
+          process.execPath,
+          ["--import", "tsx", workerScript, pathToFileURL(SUCCESSION_PATH).href, coordinationDir, sessionId],
+          { cwd: REPO_ROOT, stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk;
+        });
+        const [code] = await once(child, "close");
+        if (code !== 0) throw new Error(`finder exited ${code}: ${stderr}`);
+        try {
+          return JSON.parse(stdout) as { ok: boolean; chain?: string; term?: number; code?: string; message?: string };
+        } catch {
+          throw new Error(`finder produced unreadable output: ${stdout} ${stderr}`);
+        }
+      });
+
+      const outcomes = await Promise.all(runs);
+      for (const outcome of outcomes) assert.equal(outcome.ok, true, JSON.stringify(outcome));
+      const chains = new Set(outcomes.map((outcome) => outcome.chain));
+      assert.equal(chains.size, 1, `expected one chain, got ${JSON.stringify(outcomes)}`);
+
+      const chainDirs = readdirSync(join(coordinationDir, "successions")).filter((name) =>
+        existsSync(join(coordinationDir, "successions", name, "record.json")),
+      );
+      assert.deepEqual(chainDirs, [...chains], "only the winning chain has a record");
+      assert.equal(findChainForSession(coordinationDir, sessionId), [...chains][0]);
     });
   });
 

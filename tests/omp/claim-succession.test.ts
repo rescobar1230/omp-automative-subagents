@@ -199,6 +199,16 @@ describe("subagent_claim_succession", () => {
     assert.equal(malformed.isError, true, text(malformed));
     assert.equal(details(malformed).code, "invalid", text(malformed));
 
+    // A malformed token whose chain part is invalid must not be echoed, even
+    // in part, by the refusal: the token is a credential.
+    const oversizedPrefix = "z".repeat(70);
+    const malformedChain = `${oversizedPrefix}.${"A".repeat(43)}`;
+    const echoed = await claim(supervisorB, malformedChain);
+    assert.equal(echoed.isError, true, text(echoed));
+    assert.equal(details(echoed).code, "invalid", text(echoed));
+    assert.equal(text(echoed).includes(oversizedPrefix), false, "a malformed token's chain part was echoed");
+    assertNoTokenLeak(echoed, malformedChain);
+
     const wrongSecret = `${chain()}.${"A".repeat(43)}`;
     const wrong = await claim(supervisorB, wrongSecret);
     assert.equal(wrong.isError, true, text(wrong));

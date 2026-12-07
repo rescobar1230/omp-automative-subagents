@@ -313,8 +313,12 @@ export function defaultCoordinationDir(home: string = homedir()): string {
   return join(home, ".omp", "agent", "coordination");
 }
 
+export function isImplementationId(id: unknown): id is string {
+  return typeof id === "string" && IMPLEMENTATION_ID_RE.test(id);
+}
+
 export function assertImplementationId(id: unknown): string {
-  if (typeof id !== "string" || !IMPLEMENTATION_ID_RE.test(id)) {
+  if (!isImplementationId(id)) {
     throw new CoordinationError(
       "invalid",
       `Invalid implementation identity ${JSON.stringify(id)}. Use 1-${IMPLEMENTATION_ID_MAX_LENGTH} characters of A-Z a-z 0-9 . _ - (must start alphanumeric).`,
@@ -3445,6 +3449,7 @@ export function assertSupervisor(
   state: ImplementationState,
   supervisorSessionId: string,
   context: { isSubagentProcess: boolean },
+  io: CoordinationIo = nodeCoordinationIo,
 ): void {
   if (context.isSubagentProcess) {
     throw new CoordinationError(
@@ -3453,7 +3458,7 @@ export function assertSupervisor(
       { recoverable: false },
     );
   }
-  if (!supervisorSessionId || resolveSupervisor(state).sessionId !== supervisorSessionId) {
+  if (!supervisorSessionId || resolveSupervisor(state, io).sessionId !== supervisorSessionId) {
     throw new CoordinationError(
       "forbidden",
       `This session is not the supervisor of implementation "${state.implementationId}" ` +
@@ -3731,7 +3736,7 @@ export function restartExecution(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess });
+      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess }, io);
       const supervisor = resolveSupervisor(state, io);
       if (
         params.supervisorSessionFile &&
@@ -3922,7 +3927,7 @@ export function requestStop(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess });
+      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess }, io);
       if (isExecutionFenced(state)) {
         // Preserve the exact original provenance: no timestamp or reason
         // rewrite and no second external effect. Repeated calls may only
@@ -5015,9 +5020,12 @@ export function beginHandover(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      assertSupervisor(state, params.supervisorSessionId, {
-        isSubagentProcess: params.isSubagentProcess,
-      });
+      assertSupervisor(
+        state,
+        params.supervisorSessionId,
+        { isSubagentProcess: params.isSubagentProcess },
+        io,
+      );
       assertExecutionRunning(state, "Preparing a handover");
       if (!state.owner || state.owner.status !== "active") {
         if (params.contextTrigger && state.owner && state.contextHandover?.generation === state.owner.generation) {
@@ -5238,7 +5246,7 @@ export function commitHandover(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess });
+      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess }, io);
       assertExecutionRunning(state, "Committing a handover");
       const handover = state.handover;
       if (!handover || handover.id !== params.handoverId) {
@@ -5445,7 +5453,7 @@ export function cancelHandover(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess });
+      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess }, params.io);
       const handover = state.handover;
       if (!handover || handover.id !== params.handoverId) {
         throw new CoordinationError("not-found", `Unknown handover "${params.handoverId}".`);
@@ -5530,7 +5538,7 @@ export function failHandover(params: {
     params.implementationId,
     (state) => {
       if (!state) throw new CoordinationError("not-found", `No managed implementation "${params.implementationId}".`);
-      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess });
+      assertSupervisor(state, params.supervisorSessionId, { isSubagentProcess: params.isSubagentProcess }, params.io);
       const handover = state.handover;
       if (!handover || handover.id !== params.handoverId) {
         throw new CoordinationError("not-found", `Unknown handover "${params.handoverId}".`);
@@ -6427,9 +6435,10 @@ function assertRecoverySupervisor(
   state: ImplementationState,
   expectedSupervisorSessionId: string | undefined,
   expectedSupervisorSessionFile: string | undefined,
+  io: CoordinationIo = nodeCoordinationIo,
 ): void {
   if (expectedSupervisorSessionId === undefined) return;
-  const supervisor = resolveSupervisor(state);
+  const supervisor = resolveSupervisor(state, io);
   if (supervisor.sessionId !== expectedSupervisorSessionId) {
     throw new CoordinationError(
       "forbidden",
@@ -6498,6 +6507,7 @@ export function clearStaleLock(params: {
       authority,
       params.expectedSupervisorSessionId,
       params.expectedSupervisorSessionFile ?? undefined,
+      io,
     );
   }
   io.remove(paths.lockPath);
@@ -6540,6 +6550,7 @@ export function restoreBackup(params: {
       restored,
       params.expectedSupervisorSessionId,
       params.expectedSupervisorSessionFile ?? undefined,
+      io,
     );
     // A backup predating a durable stop must never resurrect execution
     // authority. Preserve the newer stop evidence verbatim; this is recovery

@@ -20,6 +20,7 @@ import {
   assertImplementationId,
   CoordinationError,
   coordinationPaths,
+  isImplementationId,
   nodeCoordinationIo,
   type CoordinationIo,
   type ImplementationState,
@@ -48,6 +49,11 @@ export interface SuccessionRecord {
   revision: number;
   current: SupervisorTerm;
   succession: SuccessionAttempt | null;
+  /**
+   * Session ids whose term a claim superseded. A claimed-away session keeps no
+   * authority, so supervisor tools refuse it even when no registry names it.
+   */
+  supersededSessionIds: string[];
   updatedAt: number;
 }
 
@@ -61,6 +67,9 @@ const RECORD_FILE = "record.json";
 const LOCK_FILE = "record.lock";
 /** 32 random bytes, base64url. */
 const TOKEN_SECRET_LENGTH = 43;
+const TOKEN_SECRET_RE = new RegExp(`^[A-Za-z0-9_-]{${TOKEN_SECRET_LENGTH}}$`);
+/** Index of supervisor session id digest to the chain it heads; not a chain. */
+const SESSION_INDEX_DIR = "by-session";
 const SUCCESSION_STATES: readonly SuccessionState[] = [
   "armed",
   "preparing",
@@ -105,9 +114,46 @@ function recordPath(coordinationDir: string, chain: string): string {
   return join(successionChainDir(coordinationDir, chain), RECORD_FILE);
 }
 
+function sessionIndexDir(coordinationDir: string): string {
+  return join(successionRoot(coordinationDir), SESSION_INDEX_DIR);
+}
+
+/** The index entry is named by the session id digest, never by the id itself. */
+function sessionIndexPath(coordinationDir: string, sessionId: string): string {
+  const digest = createHash("sha256").update(sessionId).digest("hex");
+  return join(sessionIndexDir(coordinationDir), digest);
+}
+
+function readSessionIndex(coordinationDir: string, sessionId: string, io: CoordinationIo): string | null {
+  const path = sessionIndexPath(coordinationDir, sessionId);
+  const raw = io.readFile(path);
+  if (raw == null) return null;
+  const chain = raw.trim();
+  if (!isImplementationId(chain)) {
+    throw corrupt(`session index at ${path} names no valid chain`);
+  }
+  return chain;
+}
+
+/** Exclusive create: exactly one concurrent find-or-create wins for a session. */
+function createSessionIndex(
+  coordinationDir: string,
+  sessionId: string,
+  chain: string,
+  io: CoordinationIo,
+): boolean {
+  io.ensureDir(sessionIndexDir(coordinationDir));
+  return io.createExclusive(sessionIndexPath(coordinationDir, sessionId), `${chain}\n`);
+}
+
 function chainLockTarget(coordinationDir: string, chain: string): LockTarget {
   const dir = successionChainDir(coordinationDir, chain);
-  return { dir, lockPath: join(dir, LOCK_FILE) };
+  return {
+    dir,
+    lockPath: join(dir, LOCK_FILE),
+    label: `Succession record lock for chain "${chain}"`,
+    staleHint: `Confirm no omp session is running, then remove successions/${chain}/record.lock manually.`,
+  };
 }
 
 function serialize(record: SuccessionRecord): string {
@@ -173,6 +219,13 @@ function validateRecord(value: unknown, chain: string): SuccessionRecord {
   if (typeof term.startedAt !== "number" || !Number.isFinite(term.startedAt)) {
     throw corrupt("current term startedAt is invalid");
   }
+  const supersededSessionIds = record.supersededSessionIds ?? [];
+  if (
+    !Array.isArray(supersededSessionIds) ||
+    supersededSessionIds.some((id) => typeof id !== "string" || !id.trim())
+  ) {
+    throw corrupt("superseded session ids are invalid");
+  }
   return {
     version: RECORD_VERSION,
     chain,
@@ -184,6 +237,7 @@ function validateRecord(value: unknown, chain: string): SuccessionRecord {
       startedAt: term.startedAt as number,
     },
     succession: validateAttempt(record.succession),
+    supersededSessionIds: supersededSessionIds as string[],
     updatedAt: record.updatedAt as number,
   };
 }
@@ -219,6 +273,7 @@ export function createChain(params: {
       startedAt: now,
     },
     succession: null,
+    supersededSessionIds: [],
     updatedAt: now,
   };
   const path = recordPath(params.coordinationDir, chain);
@@ -227,6 +282,53 @@ export function createChain(params: {
     throw new CoordinationError("exists", `A succession record for chain "${chain}" already exists.`);
   }
   io.writeAtomic(path, serialize(validateRecord(record, chain)));
+  // The record precedes the index: a loser of the create race that reads the
+  // winner's index always finds the winner's record already written.
+  if (!createSessionIndex(params.coordinationDir, supervisor.sessionId, chain, io)) {
+    io.remove(path);
+    throw new CoordinationError("exists", "A succession chain already exists for this supervisor session.");
+  }
+  return record;
+}
+
+/**
+ * The chain a supervisor session heads, created at its first call. The
+ * exclusive-create index makes find-or-create atomic: one concurrent call wins
+ * the index and the others return its chain, so one supervisor never splits
+ * authority between two chains.
+ */
+export function ensureChainForSession(params: {
+  coordinationDir: string;
+  supervisor: SupervisorIdentity;
+  io?: CoordinationIo;
+}): SuccessionRecord {
+  const io = params.io ?? nodeCoordinationIo;
+  const supervisor = assertIdentity(params.supervisor, "Supervisor");
+  const { coordinationDir } = params;
+  const existing = findChainForSession(coordinationDir, supervisor.sessionId, io);
+  if (existing) return requireRecord(coordinationDir, existing, io);
+  try {
+    return createChain({ coordinationDir, supervisor, io });
+  } catch (error) {
+    // A concurrent find-or-create won the index; its chain is ours too.
+    if (!(error instanceof CoordinationError) || error.code !== "exists") throw error;
+  }
+  const chain = findChainForSession(coordinationDir, supervisor.sessionId, io);
+  if (!chain) {
+    throw new CoordinationError(
+      "conflict",
+      "Another session won the succession chain creation race; retry the establishment.",
+      { recoverable: false },
+    );
+  }
+  return requireRecord(coordinationDir, chain, io);
+}
+
+function requireRecord(coordinationDir: string, chain: string, io: CoordinationIo): SuccessionRecord {
+  const record = readSuccessionRecord(coordinationDir, chain, io);
+  if (!record) {
+    throw corrupt(`chain "${chain}" named by the session index has no record`);
+  }
   return record;
 }
 
@@ -248,24 +350,40 @@ export function readSuccessionRecord(
   return validateRecord(parsed, chain);
 }
 
+/**
+ * The chain whose current term names `sessionId`. The index decides where to
+ * look; a session whose term a claim moved is not returned even though its old
+ * index entry remains, and an index entry with no record fails closed.
+ */
 export function findChainForSession(
   coordinationDir: string,
   sessionId: string,
   io: CoordinationIo = nodeCoordinationIo,
 ): string | null {
   if (typeof sessionId !== "string" || !sessionId.trim()) return null;
-  const root = successionRoot(coordinationDir);
-  const entries = io.readDir(root).slice().sort();
-  for (const chain of entries) {
-    try {
-      assertImplementationId(chain);
-    } catch {
-      continue; // not a chain directory this module created
-    }
+  const chain = readSessionIndex(coordinationDir, sessionId, io);
+  if (!chain) return null;
+  const record = requireRecord(coordinationDir, chain, io);
+  return record.current.sessionId === sessionId ? chain : null;
+}
+
+/**
+ * Whether a claim superseded this session's term in any chain. `establish` of a
+ * new implementation has no registry to resolve, so this history is its only
+ * authority evidence (story 38).
+ */
+export function isSupersededSession(
+  coordinationDir: string,
+  sessionId: string,
+  io: CoordinationIo = nodeCoordinationIo,
+): boolean {
+  if (typeof sessionId !== "string" || !sessionId.trim()) return false;
+  for (const chain of io.readDir(successionRoot(coordinationDir)).slice().sort()) {
+    if (chain === SESSION_INDEX_DIR || !isImplementationId(chain)) continue;
     const record = readSuccessionRecord(coordinationDir, chain, io);
-    if (record && record.current.sessionId === sessionId) return chain;
+    if (record?.supersededSessionIds.includes(sessionId)) return true;
   }
-  return null;
+  return false;
 }
 
 export function mutateSuccessionRecord<T>(
@@ -344,8 +462,13 @@ function parseToken(token: unknown): { chain: string; digest: string } {
   if (separator <= 0 || separator === token.length - 1) {
     throw invalid("A succession token has the form <chain>.<secret>.");
   }
-  const chain = assertImplementationId(token.slice(0, separator));
-  if (!/^[A-Za-z0-9_-]{43}$/.test(token.slice(separator + 1))) {
+  // The token is a credential: no refusal may echo any part of it, so these
+  // checks never pass the presented value to an error that quotes its input.
+  const chain = token.slice(0, separator);
+  if (!isImplementationId(chain)) {
+    throw invalid("The succession token's chain prefix is invalid.");
+  }
+  if (!TOKEN_SECRET_RE.test(token.slice(separator + 1))) {
     throw invalid("A succession token secret is 32 random bytes in base64url.");
   }
   return { chain, digest: digestToken(token) };
@@ -431,6 +554,13 @@ export function claimSuccession(params: {
         );
       }
       const now = io.now();
+      // Register the claimant before the record write so a later establish
+      // finds and reuses this chain; the record is the authority either way.
+      io.ensureDir(sessionIndexDir(params.coordinationDir));
+      io.writeAtomic(sessionIndexPath(params.coordinationDir, claimant.sessionId), `${chain}\n`);
+      const supersededSessionIds = record.supersededSessionIds.includes(record.current.sessionId)
+        ? record.supersededSessionIds
+        : [...record.supersededSessionIds, record.current.sessionId];
       const next: SuccessionRecord = {
         ...record,
         current: {
@@ -440,6 +570,7 @@ export function claimSuccession(params: {
           startedAt: now,
         },
         succession: { ...attempt, state: "claimed", updatedAt: now },
+        supersededSessionIds,
       };
       return { result: next, record: next };
     },
