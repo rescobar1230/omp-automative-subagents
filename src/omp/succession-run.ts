@@ -21,6 +21,12 @@
  * missing section, a missing brief after `SUCCESSION_SCRIBE_TIMEOUT_MS`, or a
  * scribe that ends early takes the same failure path as `preparing`.
  *
+ * In `launching` the driver issues the token and opens the fresh supervisor's
+ * tmux pane (no tmux or no model fails first, before any token exists). The new
+ * session claims the token within `SUCCESSION_CLAIM_TIMEOUT_MS`; a later poll
+ * of the superseded old session kills its pane once. The attempt closes when
+ * every handover it owed has been committed or cancelled.
+ *
  * The extension never calls `prepare` itself and never stops an owner.
  */
 import { existsSync, readFileSync, rmSync } from "node:fs";
@@ -34,8 +40,11 @@ import { isExecutionFenced, type ImplementationState } from "../core/coordinatio
 import {
   failSuccession,
   findChainForSession,
+  findChainForSupersededSession,
+  issueSuccessionToken,
   mutateSuccessionRecord,
   readSuccessionRecord,
+  SUCCESSION_CLAIM_TIMEOUT_MS,
   type SuccessionAttempt,
   type SuccessionRecord,
   type SuccessionState,
@@ -45,6 +54,7 @@ import type { ExtensionContext } from "./host.ts";
 import { supervisedImplementations } from "./registry.ts";
 import { errorMessage } from "./results.ts";
 import { evaluateQuietPoint } from "./succession-quiet.ts";
+import { cliExtensionPaths, firstPrompt, splitWindowArgs } from "./succession-launch.ts";
 import {
   briefPath,
   checkBrief,
@@ -178,12 +188,85 @@ function moveToBriefing(coordinationDir: string, chain: string): void {
   });
 }
 
-function moveToLaunching(coordinationDir: string, chain: string): void {
-  mutateSuccessionRecord<void>(coordinationDir, chain, (record) => {
-    const attempt = record.succession;
-    if (!attempt || attempt.state !== "briefing") return { result: undefined };
-    return { result: undefined, record: { ...record, succession: { ...attempt, state: "launching" } } };
+/**
+ * Briefing → launching: check the launch preconditions, issue the token and
+ * open the fresh supervisor's tmux pane. The order is load-bearing: no token is
+ * issued unless tmux and a model exist, and the token, `launchedAt` and the
+ * owed commits are written in one mutation before `exec`, so no later tick can
+ * launch twice. A refused or failed `split-window` takes the shared failure
+ * path exactly once.
+ */
+function launchSuccessor(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  chain: string,
+  attempt: SuccessionAttempt,
+  states: ImplementationState[],
+): void {
+  const pane = process.env.TMUX_PANE;
+  if (!process.env.TMUX || !pane) {
+    const missing = process.env.TMUX ? "$TMUX_PANE" : "$TMUX";
+    failSuccessionAttempt(
+      ctx,
+      runtime,
+      chain,
+      `succession launch requires ${missing}; succession always fails without tmux`,
+      states,
+    );
+    return;
+  }
+  const model = ctx.models.current();
+  if (!model) {
+    failSuccessionAttempt(
+      ctx,
+      runtime,
+      chain,
+      "succession launch requires a current model, but ctx.models.current() returned none",
+      states,
+    );
+    return;
+  }
+  const issued = issueSuccessionToken({
+    coordinationDir: runtime.coordinationDir,
+    chain,
+    supervisor: {
+      sessionId: ctx.sessionManager.getSessionId(),
+      sessionFile: ctx.sessionManager.getSessionFile() ?? null,
+    },
+    launchedAt: runtime.now(),
+    pane,
   });
+  const args = splitWindowArgs({
+    pane,
+    cwd: ctx.cwd,
+    env: process.env,
+    model,
+    thinking: runtime.getThinkingLevel(),
+    extensions: cliExtensionPaths(process.argv, ctx.cwd),
+    firstPrompt: firstPrompt({
+      briefPath: briefPath(runtime.coordinationDir, chain, attempt.fromTerm),
+      token: issued.token,
+    }),
+  });
+  void runtime
+    .exec("tmux", args)
+    .then((result) => {
+      if (result.code !== 0) {
+        failSuccessionAttempt(
+          ctx,
+          runtime,
+          chain,
+          `tmux split-window exited ${result.code}; no fresh supervisor pane was opened`,
+          states,
+        );
+      }
+    })
+    .catch((error: unknown) => {
+      // The rejection may quote the argv, which carries the token; the token is
+      // a credential that must never reach the failure record, a notice or a log.
+      const message = errorMessage(error).split(issued.token).join("<redacted token>");
+      failSuccessionAttempt(ctx, runtime, chain, `tmux split-window failed: ${message}`, states);
+    });
 }
 
 /**
@@ -211,7 +294,7 @@ function advanceBriefing(
   if (existsSync(path)) {
     const check = checkBrief(readFileSync(path, "utf8"));
     if (check.ok) {
-      moveToLaunching(runtime.coordinationDir, chain);
+      launchSuccessor(ctx, runtime, chain, attempt, states);
       return;
     }
     failSuccessionAttempt(
@@ -515,22 +598,100 @@ export function failSuccessionAttempt(
   );
 }
 
+/** A launching attempt whose claim deadline passed fails and revokes its token (D9). */
+function expireLaunch(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  chain: string,
+  attempt: SuccessionAttempt,
+  states: ImplementationState[],
+): void {
+  if (attempt.launchedAt === null) return;
+  if (runtime.now() - attempt.launchedAt < SUCCESSION_CLAIM_TIMEOUT_MS) return;
+  failSuccessionAttempt(
+    ctx,
+    runtime,
+    chain,
+    `claim timeout: no claim within ${Math.round(SUCCESSION_CLAIM_TIMEOUT_MS / 1000)} s of split-window`,
+    states,
+  );
+}
+
+/**
+ * After the claim, the old session kills the pane it launched from. The durable
+ * `kill-pane` step marker is written before the exec, so a reload or a later
+ * tick never kills twice; a pane that is already gone only logs.
+ */
+function killPaneOnce(runtime: Runtime, chain: string, attempt: SuccessionAttempt): void {
+  if ((attempt.state !== "claimed" && attempt.state !== "closed") || attempt.pane === null) return;
+  if (process.env.TMUX_PANE !== attempt.pane) return;
+  if (attempt.steps.includes("kill-pane")) return;
+  const marked = mutateSuccessionRecord<boolean>(runtime.coordinationDir, chain, (record) => {
+    const current = record.succession;
+    if (
+      !current ||
+      (current.state !== "claimed" && current.state !== "closed") ||
+      current.steps.includes("kill-pane")
+    ) {
+      return { result: false };
+    }
+    return {
+      result: true,
+      record: { ...record, succession: { ...current, steps: [...current.steps, "kill-pane"] } },
+    };
+  });
+  if (!marked) return;
+  void runtime
+    .exec("tmux", ["kill-pane", "-t", attempt.pane])
+    .then((result) => {
+      if (result.code !== 0) {
+        console.error(
+          `[omp-automative-subagents] succession could not kill pane ${attempt.pane}: tmux kill-pane exited ${result.code}`,
+        );
+      }
+    })
+    .catch((error: unknown) => {
+      console.error(`[omp-automative-subagents] succession could not kill pane ${attempt.pane}: ${errorMessage(error)}`);
+    });
+}
+
 /**
  * Supervisor poll tick, on the tick's single registry scan: reads the attempt
  * after the arming check, then runs one quiet-point evaluation that feeds both
  * the step driver and the armed waiting notice. The quiet point's unspawned
  * reservation ids are read from that same scan; this never re-lists the
  * registries.
+ *
+ * A superseded old session has no current chain, so the lookup falls back to
+ * its history: while the attempt is `claimed` or `closed` it kills its pane,
+ * and does nothing else. The current term expires a `launching` attempt past
+ * the claim deadline before any step runs.
  */
 export const checkSuccession: SupervisorScanCheck = ({ ctx, runtime, key }, states) => {
   if (ctx.agent.kind !== "main") return;
-  const chain = findChainForSession(runtime.coordinationDir, ctx.sessionManager.getSessionId());
-  if (!chain) return;
+  const sessionId = ctx.sessionManager.getSessionId();
+  let chain = findChainForSession(runtime.coordinationDir, sessionId);
+  let superseded = false;
+  if (!chain) {
+    chain = findChainForSupersededSession(runtime.coordinationDir, sessionId);
+    if (!chain) return;
+    superseded = true;
+  }
   const record = readSuccessionRecord(runtime.coordinationDir, chain);
   const attempt = record?.succession;
+  if (!attempt) return;
+  if (superseded) {
+    killPaneOnce(runtime, chain, attempt);
+    return;
+  }
+  if (attempt.state === "launching") {
+    expireLaunch(ctx, runtime, chain, attempt, states);
+    return;
+  }
   if (
-    !attempt ||
-    (attempt.state !== "armed" && attempt.state !== "preparing" && attempt.state !== "briefing")
+    attempt.state !== "armed" &&
+    attempt.state !== "preparing" &&
+    attempt.state !== "briefing"
   ) {
     return;
   }

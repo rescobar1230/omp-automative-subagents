@@ -112,6 +112,10 @@ export interface Runtime {
   now: () => number;
   /** This session's `pi.sendMessage`; hooks deliver messages into their own session only. */
   sendMessage: ExtensionAPI["sendMessage"];
+  /** This session's `pi.exec`; the succession launch and pane kill run through it. */
+  exec: ExtensionAPI["exec"];
+  /** This session's `pi.getThinkingLevel`; the launch forwards it as `--thinking`. */
+  getThinkingLevel: ExtensionAPI["getThinkingLevel"];
 }
 
 const HOOK_EVENTS: readonly ExtensionEventName[] = [
@@ -219,6 +223,8 @@ function register(
       agentsDir,
       now: Date.now,
       sendMessage: (message, options) => pi.sendMessage(message, options),
+      exec: (command, args, options) => pi.exec(command, args, options),
+      getThinkingLevel: () => pi.getThinkingLevel(),
     };
     sessionCtx = ctx;
     await runHooks("session_start", event, ctx, runtime);

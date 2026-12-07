@@ -25,6 +25,7 @@ import {
   armSuccession,
   createChain,
   findChainForSession,
+  issueSuccessionToken,
   mutateSuccessionRecord,
   readSuccessionRecord,
   type SuccessionRecord,
@@ -437,6 +438,49 @@ describe("arming supervisor succession", () => {
     assert.match(main.notifies.at(-1)!.message, /already in progress/);
   });
 
+  test("/succession reports the owed re-arm refusal and arms nothing (D17, story 12)", async () => {
+    const { h, main, otherMain } = await setup();
+    installScribe(h);
+    await main.runCommand("succession");
+    const chain = chainOf(h, main);
+    mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => {
+      assert.ok(record.succession);
+      return {
+        result: undefined,
+        record: {
+          ...record,
+          succession: {
+            ...record.succession,
+            state: "launching",
+            handovers: [{ implementationId: IMPL, handoverId: "handover-owed", owner: "Owner" }],
+          },
+        },
+      };
+    });
+    const { token } = issueSuccessionToken({
+      coordinationDir: h.coordinationDir,
+      chain,
+      supervisor: { sessionId: main.sessionId, sessionFile: main.sessionFile },
+      launchedAt: Date.now(),
+      pane: "%1",
+    });
+    const claimed = await otherMain.callTool("subagent_claim_succession", { token });
+    assert.ok(!claimed.isError, text(claimed));
+    const before = readSuccessionRecord(h.coordinationDir, chain);
+    assert.equal(before?.succession?.state, "claimed");
+    assert.equal(before?.succession?.owed.length, 1);
+
+    await otherMain.runCommand("succession");
+    const after = readSuccessionRecord(h.coordinationDir, chain);
+    assert.equal(after?.revision, before?.revision, "the refusal writes nothing");
+    assert.equal(after?.succession?.state, "claimed", "nothing is armed");
+    assert.deepEqual(after?.succession?.owed, before?.succession?.owed);
+    const notice = otherMain.notifies.at(-1);
+    assert.equal(notice?.type, "warning");
+    assert.match(notice?.message ?? "", /handover-owed/);
+    assert.match(notice?.message ?? "", /commit or cancel/i);
+  });
+
   test("/succession does nothing in a subagent (story 12)", async () => {
     const { h, owner } = await setup();
     installScribe(h);
@@ -507,6 +551,9 @@ describe("succession core rules (D3)", () => {
           updatedAt: Date.now(),
           reason: "threshold",
           preparedAt: null,
+          launchedAt: null,
+          pane: null,
+          owed: [],
           handovers: [],
           identityOnly: [],
           failure: null,
@@ -539,6 +586,9 @@ describe("succession core rules (D3)", () => {
           updatedAt: Date.now(),
           reason: "threshold",
           preparedAt: null,
+          launchedAt: null,
+          pane: null,
+          owed: [],
           handovers: [],
           identityOnly: [],
           failure: null,

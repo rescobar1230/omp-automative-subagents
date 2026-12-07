@@ -17,6 +17,7 @@ import {
   type ImplementationStatus,
   type OwnerExitDiagnosticsProjection,
 } from "../../core/projection.ts";
+import { readSuccessionRecord } from "../../core/succession.ts";
 import { assertSupervisorSessionFile, classifyCaller } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
@@ -57,6 +58,19 @@ function assertMayInspect(ctx: ExtensionContext, state: ImplementationState): vo
   );
 }
 
+/**
+ * The succession commit this implementation still owes the claimed supervisor,
+ * as one status line. Only a `claimed` attempt owes commits; `closed` means
+ * every one was committed or cancelled.
+ */
+function successionOwedText(state: ImplementationState): string | null {
+  if (state.supervisorChain == null) return null;
+  const attempt = readSuccessionRecord(state.coordinationDir, state.supervisorChain)?.succession;
+  if (attempt?.state !== "claimed") return null;
+  const owed = attempt.owed.find((entry) => entry.implementationId === state.implementationId);
+  return owed ? `succession commit owed (handover ${owed.handoverId})` : null;
+}
+
 function renderImplementationStatus(
   state: ImplementationState,
   snapshot: ImplementationStatus,
@@ -64,7 +78,7 @@ function renderImplementationStatus(
   continuation: ContinuationView,
 ): string {
   return (
-    `${handoverStatusText(snapshot, ownerLaunchText(state), pendingOwner)}\n\n` +
+    `${handoverStatusText(snapshot, ownerLaunchText(state), pendingOwner, successionOwedText(state))}\n\n` +
     `${continuationStatusText(continuation)}`
   );
 }
@@ -143,6 +157,7 @@ function handoverStatusText(
   status: ImplementationStatus,
   launch: string,
   pendingOwner: PendingEstablishment | null,
+  owed: string | null,
 ): string {
   const owner = status.owner
     ? `generation ${status.owner.generation}, ${status.owner.status}, session ${status.owner.sessionFile}`
@@ -177,6 +192,7 @@ function handoverStatusText(
       ? `Owner exit: ${formatOwnerExitDiagnostics(status.owner.exitDiagnostics)}`
       : "",
     `Checkpoint: ${status.checkpointPath ?? "none"}`,
+    owed ?? "",
     `Workers: ${workers}`,
     `Events: ${eventSummary}`,
     accounting

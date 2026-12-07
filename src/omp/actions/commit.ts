@@ -24,9 +24,11 @@ import {
   ownerFromInput,
   type ImplementationState,
 } from "../../core/coordination.ts";
+import { settleSuccessionOwed } from "../../core/succession.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
 import { ownerQuiescence } from "../quiescence.ts";
+import { errorMessage } from "../results.ts";
 import { coordinationErrorResult } from "./continuation.ts";
 import type { ActionHandler } from "./index.ts";
 import { findOpenReservation } from "./establish.ts";
@@ -202,6 +204,23 @@ export function commitPreparedHandover(state: ImplementationState, ctx: Extensio
       committedAt: runtime.now(),
       usedAt: null,
     });
+    if (committed.supervisorChain != null) {
+      // The commit is durable; a record that cannot be settled must not turn it
+      // into an error or lose the launch token.
+      try {
+        settleSuccessionOwed({
+          coordinationDir,
+          chain: committed.supervisorChain,
+          implementationId: committed.implementationId,
+          handoverId: handover.id,
+        });
+      } catch (error) {
+        console.error(
+          `[omp-automative-subagents] succession owed commit not settled for ${committed.implementationId} ` +
+            `(${handover.id}): ${errorMessage(error)}`,
+        );
+      }
+    }
     const taskCall = { agent: old.agent, task: freshOwnerTask(committed, token) };
     return {
       content: [

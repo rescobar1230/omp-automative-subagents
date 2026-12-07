@@ -310,6 +310,8 @@ describe("commit (hand 433, 2024, 3992 commit/cancel/reload)", () => {
       agentsDir: join(h.root, "agents"),
       now: Date.now,
       sendMessage: () => {},
+      exec: (command, args, options) => main.pi.exec(command, args, options),
+      getThinkingLevel: () => main.pi.getThinkingLevel(),
     };
     const result = commitPreparedHandover(state, main.ctx, runtime);
     assert.equal(result.details?.status, "committed", text(result));

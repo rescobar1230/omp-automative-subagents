@@ -478,14 +478,27 @@ describe("the bound scribe's write fence (story 18)", () => {
 
 describe("the brief check drives the attempt (stories 19–24)", () => {
   test("a full brief moves the attempt to launching", async () => {
-    const { h, main, owners } = await setup();
-    const { chain } = await reachBriefing(h, main, owners);
-    await spawnScribe(h, main);
-    writeFileSync(briefPath(h.coordinationDir, chain, 1), briefMarkdown());
+    const savedTmux = process.env.TMUX;
+    const savedPane = process.env.TMUX_PANE;
+    process.env.TMUX = "/tmp/tmux-test/default,1,0";
+    process.env.TMUX_PANE = "%1";
+    try {
+      const { h, main, owners } = await setup();
+      const { chain } = await reachBriefing(h, main, owners);
+      await spawnScribe(h, main);
+      writeFileSync(briefPath(h.coordinationDir, chain, 1), briefMarkdown());
 
-    main.tick();
-    assert.equal(recordOf(h, main).succession?.state, "launching");
-    assert.ok(recordOf(h, main).succession?.scribe?.sessionFile, "the scribe binding stays on the attempt");
+      main.setCurrentModel({ provider: "deepseek", id: "flash" });
+      main.queueExecResult({ stdout: "%9\n", stderr: "", code: 0, killed: false });
+      main.tick();
+      assert.equal(recordOf(h, main).succession?.state, "launching");
+      assert.ok(recordOf(h, main).succession?.scribe?.sessionFile, "the scribe binding stays on the attempt");
+    } finally {
+      if (savedTmux === undefined) delete process.env.TMUX;
+      else process.env.TMUX = savedTmux;
+      if (savedPane === undefined) delete process.env.TMUX_PANE;
+      else process.env.TMUX_PANE = savedPane;
+    }
   });
 
   test("re-arming after a failed brief deletes the stale brief before the next scribe task", async () => {

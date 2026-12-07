@@ -13,10 +13,12 @@ import {
   isExecutionFenced,
   type ImplementationState,
 } from "../../core/coordination.ts";
+import { settleSuccessionOwed } from "../../core/succession.ts";
 import { projectStatus } from "../../core/projection.ts";
 import { ownerAgentTarget } from "../caller.ts";
 import { markResultsDelivered } from "../delivery.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
+import { errorMessage } from "../results.ts";
 import { coordinationErrorResult } from "./continuation.ts";
 import type { ActionHandler } from "./index.ts";
 import { assertSupervisorCaller, readAddressedImplementation } from "./mandate.ts";
@@ -55,6 +57,23 @@ export function performCancel(
     isSubagentProcess: false,
     handoverId,
   });
+  if (cancelled.supervisorChain != null) {
+    // The cancel is durable; a record that cannot be settled must not turn it
+    // into an error.
+    try {
+      settleSuccessionOwed({
+        coordinationDir: cancelled.coordinationDir,
+        chain: cancelled.supervisorChain,
+        implementationId: cancelled.implementationId,
+        handoverId,
+      });
+    } catch (error) {
+      console.error(
+        `[omp-automative-subagents] succession owed cancel not settled for ${cancelled.implementationId} ` +
+          `(${handoverId}): ${errorMessage(error)}`,
+      );
+    }
+  }
   // The restored lease may deliver again unless stopped or exited (delivery.ts).
   markResultsDelivered(cancelled);
   const owner = cancelled.owner;
