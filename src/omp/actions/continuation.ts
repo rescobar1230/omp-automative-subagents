@@ -3,7 +3,12 @@
  * (`status`, `mandate`, `reconcile`, `record`, and the wave 2 actions).
  * Ported from pi `index.ts` 5097–5391 at 747e11b.
  */
-import { CoordinationError, type ImplementationState, type OwnerLease } from "../../core/coordination.ts";
+import {
+  CoordinationError,
+  reconcileInstruction,
+  type ImplementationState,
+  type OwnerLease,
+} from "../../core/coordination.ts";
 import {
   projectContinuation,
   projectMilestones,
@@ -246,7 +251,7 @@ export function continuationStatusText(view: ContinuationView): string {
     ? ` Omitted from this bounded view: ${baselineOmissions.join(", ")}.`
     : "";
   const mandateSummary = mandateBaseline
-    ? `baseline revision ${mandateBaseline.revision} (digest ${mandateBaseline.digest.slice(0, 12)}, set ${iso(mandateBaseline.setAt)}); ` +
+    ? `baseline revision ${mandateBaseline.revision} (digest ${mandateBaseline.digest}, set ${iso(mandateBaseline.setAt)}); ` +
       `brief: ${mandateBaseline.briefRef || "(missing)"}; frontier: ${mandateBaseline.frontierRef || "(missing)"}; ` +
       `contracts: ${mandateBaseline.contracts.map((entry) => `${entry.id}@${entry.revision}`).join(", ") || "(none)"}; ` +
       `unresolved choices: ${mandateBaseline.unresolvedChoices.join(", ") || "none recorded"}; ` +
@@ -286,6 +291,19 @@ export function continuationStatusText(view: ContinuationView): string {
   const mandateOmissionText = mandateOmissions.length
     ? ` Omitted from this bounded view: ${mandateOmissions.join(", ")}.`
     : "";
+  // An unreconciled or stale gate with nothing for the supervisor to repair
+  // first: name the exact call the owner runs, verbatim, with the full digest.
+  const gate = view.mandate.gate;
+  const reconcilable =
+    mandateBaseline &&
+    view.ownership?.status === "active" &&
+    (gate.status === "unreconciled" || gate.status === "stale-reconciliation") &&
+    gate.conflicts.length === 0 &&
+    gate.unassignedRunningWorkerIds.length === 0;
+  const reconcileText = reconcilable
+    ? `To reconcile, the exact current owner must ` +
+      `${reconcileInstruction(view.implementationId, mandateBaseline.revision, mandateBaseline.digest)}.`
+    : "";
   return [
     `Continuation view: registry revision ${view.freshness.registryRevision}, updated ${iso(view.freshness.registryUpdatedAt)}, ` +
       `retained-event max createdAt ${iso(view.freshness.retainedEventMaxCreatedAt)} ` +
@@ -298,6 +316,7 @@ export function continuationStatusText(view: ContinuationView): string {
     `Mandate gate: ${view.mandate.gate.status}; applies: ${view.mandate.gate.applies ? "yes" : "no"}; ` +
       `mandate gate permits work: ${mandateGateResult}; effective dispatch authorized: ${effectiveDispatch}; ` +
       `${mandateReconciliation}${mandateCoverage}.${mandateReasons}${mandateOmissionText}`,
+    reconcileText,
     view.ownership
       ? `Owner: generation ${view.ownership.generation}, recorded status ${view.ownership.status} ` +
         `(${view.ownership.sessionFile}); recorded status is not process liveness`

@@ -21,6 +21,7 @@ import { dirname, join, resolve } from "node:path";
 import { getSubagentActivityFile } from "../../core/activity.ts";
 import { isCompleteSubagentLoadout, type SubagentLoadout } from "../../core/session.ts";
 import {
+  checkpointDirInput,
   CoordinationError,
   coordinationPaths,
   establishImplementation,
@@ -206,6 +207,7 @@ export async function establish(
     const implementationId = requiredText(params, "implementation");
     const agent = requiredText(params, "agent");
     const task = requiredText(params, "task");
+    const checkpointDir = checkpointDirInput(params.checkpoint_dir);
     coordinationPaths(runtime.coordinationDir, implementationId);
     const supervisorSessionId = ctx.sessionManager.getSessionId();
     const supervisorSessionFile = ctx.sessionManager.getSessionFile() ?? null;
@@ -263,6 +265,7 @@ export async function establish(
       implementationId,
       supervisorSessionId,
       supervisorSessionFile,
+      checkpointDir,
       // Find-or-create before the reservation and without nesting locks: the
       // exclusive index names one chain per supervisor, and the registry lock
       // is acquired only afterwards. A refused reservation can leave a freshly

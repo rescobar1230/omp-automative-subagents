@@ -994,6 +994,12 @@ export interface ImplementationState {
    * are never rewritten by a claim.
    */
   supervisorChain: string | null;
+  /**
+   * Absolute, resolved directory where the supervisor's process keeps this
+   * implementation's narrative checkpoints. The fenced exact current owner may
+   * still `write`/`edit` inside it. Null (legacy or not supplied) allows none.
+   */
+  checkpointDir: string | null;
   createdAt: number;
   updatedAt: number;
   /** Monotonic generation high-water; never lowered by history pruning. */
@@ -1061,6 +1067,18 @@ function boundedText(value: unknown, field: string, max = MAX_TEXT_CHARS): strin
     throw new CoordinationError("invalid", `${field} must not contain NUL bytes.`, { recoverable: false });
   }
   return value;
+}
+
+/** A supervisor-supplied checkpoint directory: absolute and normalized, or null. */
+export function checkpointDirInput(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  const dir = boundedText(value, "checkpoint_dir");
+  if (!isAbsolute(dir)) {
+    throw new CoordinationError("invalid", `checkpoint_dir must be an absolute path (got ${JSON.stringify(dir)}).`, {
+      recoverable: false,
+    });
+  }
+  return resolve(dir);
 }
 
 function optionalText(value: unknown, field: string, max = MAX_TEXT_CHARS): string | null {
@@ -2382,7 +2400,10 @@ export function mandateConflicts(baseline: MandateBaseline, state: Implementatio
   return conflicts;
 }
 
-function unassignedRunningWorkerIds(baseline: MandateBaseline, state: ImplementationState): string[] {
+function unassignedRunningWorkerIds(
+  baseline: Pick<MandateBaseline, "assignments">,
+  state: ImplementationState,
+): string[] {
   const assigned = new Set(baseline.assignments.map((entry) => entry.workerId));
   return Object.values(state.workers)
     .filter((worker) => worker.status === "running" && !assigned.has(worker.workerId))
@@ -2432,6 +2453,14 @@ function validateState(value: unknown): ImplementationState {
     } catch {
       throw corrupt("supervisorChain is invalid");
     }
+  }
+  // Absent legacy field reads as null; anything else must be an absolute path.
+  let checkpointDir: string | null = null;
+  if (value.checkpointDir !== undefined && value.checkpointDir !== null) {
+    if (typeof value.checkpointDir !== "string" || !isAbsolute(value.checkpointDir)) {
+      throw corrupt("checkpointDir must be an absolute path or null");
+    }
+    checkpointDir = value.checkpointDir;
   }
   if (!isPlainObject(value.workers)) throw corrupt("workers must be an object");
   const workers: Record<string, WorkerRecord> = {};
@@ -2547,6 +2576,7 @@ function validateState(value: unknown): ImplementationState {
     supervisorSessionId: value.supervisorSessionId,
     supervisorSessionFile: isStringOrNull(value.supervisorSessionFile) ? value.supervisorSessionFile : null,
     supervisorChain,
+    checkpointDir,
     createdAt: isFiniteNumber(value.createdAt) ? value.createdAt : 0,
     updatedAt: isFiniteNumber(value.updatedAt) ? value.updatedAt : 0,
     generationHighWater: highWater,
@@ -3374,6 +3404,7 @@ export function establishImplementation(params: {
         supervisorSessionId: params.supervisorSessionId,
         supervisorSessionFile: params.supervisorSessionFile ?? null,
         supervisorChain: params.supervisorChain ?? null,
+        checkpointDir: null,
         createdAt: now,
         updatedAt: now,
         generationHighWater: Math.max(1, params.owner.generation),
@@ -3408,6 +3439,8 @@ export function reserveManagedEstablishment(params: {
   supervisorSessionFile: string | null;
   /** Chain named by the reservation skeleton; existing registries keep their own. */
   supervisorChain?: string | null;
+  /** Checkpoint directory named by the reservation skeleton (see `checkpointDir`). */
+  checkpointDir?: string | null;
   /** Explicit replaceExisting opt-in; false rejects another in-flight skeleton. */
   allowOwnerlessReplacement?: boolean;
   io?: CoordinationIo;
@@ -3429,6 +3462,7 @@ export function reserveManagedEstablishment(params: {
           supervisorSessionId: params.supervisorSessionId,
           supervisorSessionFile: params.supervisorSessionFile ?? null,
           supervisorChain: params.supervisorChain ?? null,
+          checkpointDir: params.checkpointDir ?? null,
           createdAt: now,
           updatedAt: now,
           generationHighWater: 1,
@@ -3613,6 +3647,18 @@ export function setMandateBaseline(params: {
       // Recording scope is not dispatch: a stopped implementation may still be
       // repaired, but execution remains fenced until a separate restart.
       const payload = normalizeMandatePacket(params.packet);
+      // Refuse a packet that leaves a live worker without an assignment: the
+      // owner's reconcile would refuse it anyway (checked again there, since
+      // workers can start between mandate and reconcile), and the supervisor
+      // must learn it now. Nothing is mutated on this path.
+      const unassigned = unassignedRunningWorkerIds(payload, state);
+      if (unassigned.length > 0) {
+        throw new CoordinationError(
+          "conflict",
+          `Mandate assigns no work for running worker(s): ${unassigned.join(", ")}; no mandate was written. ` +
+            "List every worker status shows as running in worker_assignments, so the owner can reconcile without duplicate dispatch.",
+        );
+      }
       const revision = (state.mandate?.baseline?.revision ?? 0) + 1;
       const carried = carriedForwardChoices(state.mandate?.baseline ?? null, payload);
       // Refuse rather than truncate: dropping a carried choice would silently

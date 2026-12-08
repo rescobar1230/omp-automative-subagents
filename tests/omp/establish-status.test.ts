@@ -245,6 +245,7 @@ describe("managed establishment through before_subagent_spawn and the child's se
     for (const [label, params] of [
       ["missing agent", { agent: "" }],
       ["missing task", { task: "  " }],
+      ["relative checkpoint_dir", { checkpoint_dir: "coord/impl-bad" }],
       ["invalid implementation", {}],
     ] as const) {
       const implementation = label === "invalid implementation" ? "../escape" : "impl-bad";
@@ -255,6 +256,54 @@ describe("managed establishment through before_subagent_spawn and the child's se
     assert.equal(readImplementation(h.coordinationDir, "impl-bad"), null);
     const valid = await establish(main, "impl-bad");
     assert.equal(valid.details?.status, "reserved", text(valid));
+  });
+
+  test("records an absolute checkpoint_dir, normalized, on the reservation", async () => {
+    const dir = join(h.root, "coord", "..", "coord", "impl-1");
+    const reserved = await establish(main, "impl-1", { checkpoint_dir: dir });
+    assert.equal(reserved.details?.status, "reserved", text(reserved));
+    assert.equal(readImplementation(h.coordinationDir, "impl-1")?.checkpointDir, join(h.root, "coord", "impl-1"));
+    assert.equal((await establish(main, "impl-2")).details?.status, "reserved");
+    assert.equal(readImplementation(h.coordinationDir, "impl-2")?.checkpointDir, null, "omitted means none");
+  });
+
+  test("establish, mandate, then spawn: the owner's first status carries the verbatim reconcile command", async () => {
+    await establish(main, "impl-1");
+    const recorded = await main.callTool("subagent_handover", {
+      action: "mandate",
+      implementation: "impl-1",
+      mandate: {
+        brief_ref: "brief.md",
+        frontier_ref: "frontier",
+        frontier_contract_ids: ["c1"],
+        contracts: [{ id: "c1", revision: "r1" }],
+        decisions: [],
+        unresolved_choices: [],
+        integrated: [],
+        candidates: [],
+        worker_assignments: [],
+        next_actions: ["work"],
+        exclusions: [],
+      },
+    });
+    assert.equal(recorded.details?.status, "mandate-recorded", text(recorded));
+    const owner = await spawnChild(h, main, "Owner");
+    assert.equal(readImplementation(h.coordinationDir, "impl-1")?.owner?.sessionFile, owner.sessionFile);
+
+    const status = await owner.callTool("subagent_handover", { action: "status", implementation: "impl-1" });
+    okStatus(status);
+    const command = /`(subagent_handover -j '[^']*')`/.exec(text(status))?.[1];
+    assert.ok(command, `no runnable reconcile command in status: ${text(status)}`);
+    const input = JSON.parse(/'([^']*)'/.exec(command)![1]) as Record<string, unknown>;
+    assert.match(String(input.expected_digest), /^[0-9a-f]{64}$/, "the full digest, not a prefix");
+    assert.ok(text(status).includes(`digest ${String(input.expected_digest)}`), "the baseline line shows the full digest");
+
+    // The owner runs it verbatim: the fence lets it through and reconcile succeeds.
+    assert.equal(await owner.fire("tool_call", { toolName: "bash", toolCallId: "rc", input: { command } }), undefined);
+    const reconciled = await owner.callTool("subagent_handover", input);
+    assert.equal(reconciled.details?.status, "reconciled", text(reconciled));
+    const after = await owner.callTool("subagent_handover", { action: "status", implementation: "impl-1" });
+    assert.doesNotMatch(text(after), /subagent_handover -j/, "no reconcile command once reconciled");
   });
 });
 

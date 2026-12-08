@@ -5,16 +5,21 @@
  * built with `src/core` APIs, never through sibling actions.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 
 import {
+  adoptGeneration,
+  beginHandover,
+  commitHandover,
   ensureEvent,
   establishImplementation,
   finishWorker,
+  mutateImplementation,
   ownerFromInput,
   readImplementation,
+  recordReadyAck,
   recordWorkerShutdown,
   registerWorker,
   requestStop,
@@ -569,5 +574,160 @@ describe("stop relay to running workers (hand 4269 relay, 4373, 4559, 4611)", ()
     assert.equal(record?.terminal?.provenance, "result_event");
     assert.equal(record?.delivery, null, "the claim did not pretend an attempt was recorded");
     assert.equal(current(h).execution.state, "stopped", "the durable event resolves the run");
+  });
+});
+
+describe("a fenced exact owner can report to its supervisor and save checkpoints (retro finding 2)", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let owner: FakeSession;
+  let checkpointDir: string;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "Main", kind: "main" });
+    owner = await h.addSession({ id: "Orch", kind: "sub", parent: main });
+    establish(h, main, owner);
+    checkpointDir = join(h.root, "coord", "impl-1");
+    mkdirSync(checkpointDir, { recursive: true });
+    mutateImplementation(h.coordinationDir, IMPL, (state) => ({ ...state!, checkpointDir }));
+  });
+  afterEach(() => h.dispose());
+
+  function prepare(): void {
+    beginHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      isSubagentProcess: false,
+    });
+  }
+
+  function mandate(): void {
+    setMandateBaseline({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+      packet: {
+        brief_ref: "brief.md",
+        frontier_ref: "frontier",
+        frontier_contract_ids: ["c1"],
+        contracts: [{ id: "c1", revision: "r1" }],
+        decisions: [],
+        unresolved_choices: [],
+        integrated: [],
+        candidates: [],
+        worker_assignments: [],
+        next_actions: ["work"],
+        exclusions: [],
+      },
+    });
+  }
+
+  const fences: Array<[string, () => void]> = [
+    ["stopped", () => stop(h, main)],
+    ["prepared", () => prepare()],
+    ["mandate-unreconciled", () => mandate()],
+  ];
+
+  for (const [label, fenceOwner] of fences) {
+    test(`while ${label}, a message to the supervisor passes and a message to another agent stays fenced`, async () => {
+      fenceOwner();
+      assert.equal(await call(owner, "write", { path: "agent://Main", content: "fenced; need a decision" }), undefined);
+      const other = await call(owner, "write", { path: "agent://Peer", content: "hello" });
+      assert.equal(other?.block, true);
+    });
+
+    test(`while ${label}, writes and edits inside checkpoint_dir pass and nothing outside it does`, async () => {
+      fenceOwner();
+      const inside = join(checkpointDir, "checkpoints", "owner.md");
+      assert.equal(await call(owner, "write", { path: inside, content: "# checkpoint" }), undefined);
+      assert.equal(await call(owner, "edit", { input: `[${inside}#AB12]\nPUT 1.=1:\n+x` }), undefined);
+      for (const path of [
+        join(h.root, "notes.md"),
+        `${checkpointDir}/../escape.md`,
+        `${checkpointDir}-sibling/x.md`,
+        checkpointDir,
+      ]) {
+        const result = await call(owner, "write", { path, content: "x" });
+        assert.equal(result?.block, true, `${path} must stay fenced`);
+      }
+      const mixed = await call(owner, "edit", { input: `[${inside}#AB12]\nPUT 1.=1:\n+x\n[${join(h.root, "x.ts")}#CD34]\nPUT 1.=1:\n+y` });
+      assert.equal(mixed?.block, true, "one target outside the directory fences the whole edit");
+      assert.equal((await call(owner, "bash", { command: `echo x > ${inside}` }))?.block, true);
+    });
+  }
+
+  test("a symlink inside checkpoint_dir that points outside it stays fenced", async () => {
+    stop(h, main);
+    const outside = join(h.root, "outside");
+    mkdirSync(outside);
+    symlinkSync(outside, join(checkpointDir, "link"));
+    const result = await call(owner, "write", { path: join(checkpointDir, "link", "x.md"), content: "x" });
+    assert.equal(result?.block, true);
+  });
+
+  test("after the prepared checkpoint is acknowledged, files are fenced but the supervisor is still reachable", async () => {
+    prepare();
+    recordReadyAck({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      generation: 1,
+      handoverId: current(h).handover!.id,
+      checkpoint: "# checkpoint",
+    });
+    assert.equal(await call(owner, "write", { path: "agent://Main", content: "acked" }), undefined);
+    assert.equal((await call(owner, "write", { path: join(checkpointDir, "x.md"), content: "x" }))?.block, true);
+  });
+
+  test("without a checkpoint_dir, a fenced owner may only message the supervisor", async () => {
+    mutateImplementation(h.coordinationDir, IMPL, (state) => ({ ...state!, checkpointDir: null }));
+    stop(h, main);
+    assert.equal(await call(owner, "write", { path: "agent://Main", content: "stopped" }), undefined);
+    assert.equal((await call(owner, "write", { path: join(checkpointDir, "x.md"), content: "x" }))?.block, true);
+  });
+
+  test("a retired owner stays fully fenced, also toward the supervisor and checkpoint_dir", async () => {
+    const fresh = await h.addSession({ id: "Orch2", kind: "sub", parent: main });
+    prepare();
+    const handoverId = current(h).handover!.id;
+    recordReadyAck({ coordinationDir: h.coordinationDir, implementationId: IMPL, generation: 1, handoverId, checkpoint: "# c" });
+    const from = current(h).handover!.fromOwner;
+    commitHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      isSubagentProcess: false,
+      handoverId,
+      expectedFromGeneration: 1,
+      toOwner: {
+        ...from,
+        generation: current(h).handover!.toGeneration,
+        status: "pending_adoption",
+        runtimeId: fresh.agentId,
+        surface: fresh.agentId,
+        sessionFile: fresh.sessionFile,
+        sessionId: fresh.sessionId,
+        ownerIdentity: { agentId: fresh.agentId, sessionFile: fresh.sessionFile, runtimeId: "rt-fresh" },
+      },
+    });
+    adoptGeneration({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      generation: current(h).handover!.toGeneration,
+      handoverId,
+      sessionFile: fresh.sessionFile,
+      sessionId: fresh.sessionId,
+      surface: fresh.agentId,
+    });
+    for (const input of [
+      { path: "agent://Main", content: "still here" },
+      { path: join(checkpointDir, "x.md"), content: "x" },
+    ]) {
+      const result = await call(owner, "write", input);
+      assert.equal(result?.block, true, `${input.path} must be fenced for the retired owner`);
+      assert.match(result?.reason ?? "", /no longer the owner/);
+    }
   });
 });

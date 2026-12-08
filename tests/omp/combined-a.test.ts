@@ -544,22 +544,16 @@ describe("combined scenario 4: contradictory mandate, stop, restart", () => {
     assert.equal(staleRestart.isError, true, "a pre-stop baseline can never restart the implementation");
     assert.equal(read(w).revision, afterStop.revision, "the refused restart wrote nothing");
 
-    // 4. A renewed baseline that does not assign the unresolved run is refused.
-    const unassigned = await recordMandate(
-      w.supervisor,
-      mandatePacket(null, {
+    // 4. A renewed baseline that does not assign the unresolved run is refused
+    // at mandate time, before any restart can cite it.
+    const beforeRefusal = read(w);
+    const refused = await handover(w.supervisor, "mandate", {
+      mandate: mandatePacket(null, {
         decisions: ["decision-use-existing-lifecycle-seam", "decision-renew-after-stop"],
         next_actions: ["complete the approved frontier after restart"],
       }),
-    );
-    assert.equal(unassigned.baseline.revision, 2);
-    const beforeRefusal = read(w);
-    const refused = await handover(w.supervisor, "restart", {
-      expected_mandate_revision: 2,
-      expected_mandate_digest: unassigned.baseline.digest,
-      reason: "renewal without the unresolved assignment",
     });
-    assert.equal(refused.isError, true, "restart is refused while an unresolved run is unassigned");
+    assert.equal(refused.isError, true, "a renewal is refused while an unresolved run is unassigned");
     assert.ok(text(refused).includes(worker.workerId), "the refusal names the unresolved worker");
     assert.equal(read(w).revision, beforeRefusal.revision, "the refusal mutates nothing");
     assert.deepEqual(read(w).execution, beforeRefusal.execution);
@@ -574,10 +568,10 @@ describe("combined scenario 4: contradictory mandate, stop, restart", () => {
         next_actions: ["continue the assigned bounded work after restart"],
       }),
     );
-    assert.equal(assigned.baseline.revision, 3);
+    assert.equal(assigned.baseline.revision, 2);
     const sentBefore = sentCount(w);
     const restarted = await handover(w.supervisor, "restart", {
-      expected_mandate_revision: 3,
+      expected_mandate_revision: 2,
       expected_mandate_digest: assigned.baseline.digest,
       reason: "renewed and assigned",
     });

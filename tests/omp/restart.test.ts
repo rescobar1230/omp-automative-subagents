@@ -415,18 +415,20 @@ describe("fresh restart authorization (#6) — unresolved worker dispositions", 
     assert.equal(disposition?.delivery?.state, "uncertain");
     assert.equal(disposition?.terminal, null);
 
-    // A renewal that does not assign the unresolved run is refused, naming it.
-    const unassigned = mandate(f, [], {
-      decisions: ["decision-use-existing-lifecycle-seam", "decision-renew-after-stop"],
-      nextActions: ["complete the approved frontier after restart"],
-    });
-    assert.equal(unassigned.revision, 2);
+    // A renewal that does not assign the unresolved (still running) run is
+    // refused at mandate time, naming it, so no restart can cite it.
     const beforeRefusal = read(f.h);
-    const refused = await restart(f.supervisor, cite(unassigned, "unassigned unresolved worker must not restart"));
-    assert.equal(details(refused).code, "conflict", text(refused));
-    assert.ok(text(refused).includes(worker.workerId), `the refusal names the unresolved worker:\n${text(refused)}`);
+    assert.throws(
+      () =>
+        mandate(f, [], {
+          decisions: ["decision-use-existing-lifecycle-seam", "decision-renew-after-stop"],
+          nextActions: ["complete the approved frontier after restart"],
+        }),
+      (error: unknown) =>
+        error instanceof CoordinationError && error.code === "conflict" && error.message.includes(worker.workerId),
+    );
     const afterRefusal = read(f.h);
-    assert.equal(afterRefusal.revision, beforeRefusal.revision, "a refused restart writes nothing");
+    assert.equal(afterRefusal.revision, beforeRefusal.revision, "a refused mandate writes nothing");
     assert.deepEqual(afterRefusal.execution, afterStop.execution);
     assert.deepEqual(afterRefusal.shutdown, afterStop.shutdown, "the uncertain send is not reclaimed");
 
@@ -435,7 +437,7 @@ describe("fresh restart authorization (#6) — unresolved worker dispositions", 
       decisions: ["decision-use-existing-lifecycle-seam", "decision-renew-after-stop"],
       nextActions: ["account for the unresolved run and continue"],
     });
-    assert.equal(assigned.revision, 3);
+    assert.equal(assigned.revision, 2);
     const restarted = await restartOk(f.supervisor, assigned, "supervisor reconciled the unresolved run explicitly");
     const afterRestart = read(f.h);
     assert.equal(afterRestart.execution.state, "running");
@@ -771,14 +773,16 @@ describe("fresh restart authorization (#6) — legacy stop accounting", () => {
     mandate(f, [worker.workerId]);
     reconcile(f);
     stop(f, "legacy stop");
-    const renewed = mandate(f, [], {
+    const renewed = mandate(f, [worker.workerId], {
       decisions: ["decision-use-existing-lifecycle-seam", "decision-legacy-renewal"],
       nextActions: ["restart the legacy stop"],
     });
     assert.equal(renewed.revision, 2);
 
     // A pre-v3 stopped registry: inventory present, no shutdown accounting,
-    // no restart history, no stop-time mandate revision.
+    // no restart history, no stop-time mandate revision. Its inventory holds a
+    // second running run the renewal never saw (mandate time refuses a packet
+    // that omits a running worker, so only legacy inventory can carry one).
     const statePath = coordinationPaths(f.h.coordinationDir, IMPL).statePath;
     const legacy = JSON.parse(readFileSync(statePath, "utf8"));
     legacy.version = 2;
@@ -787,15 +791,24 @@ describe("fresh restart authorization (#6) — legacy stop accounting", () => {
     delete legacy.execution.history;
     delete legacy.execution.stop.mandateRevisionAtStop;
     legacy.mandate.baseline.setAt = legacy.execution.stop.requestedAt + 1;
+    const lateId = `${worker.workerId}-late`;
+    legacy.workers[lateId] = {
+      ...legacy.workers[worker.workerId],
+      workerId: lateId,
+      runId: `${worker.runId}-late`,
+      runtimeId: lateId,
+      name: `${worker.name}-late`,
+      sessionFile: `${worker.sessionFile}.late`,
+    };
     writeFileSync(statePath, `${JSON.stringify(legacy, null, 2)}\n`, "utf8");
     const rawBefore = readFileSync(statePath, "utf8");
 
-    const refused = await restart(f.supervisor, cite(renewed, "legacy restart must account for the running worker"));
+    const refused = await restart(f.supervisor, cite(renewed, "legacy restart must account for every running worker"));
     assert.equal(details(refused).code, "conflict", text(refused));
-    assert.ok(text(refused).includes(worker.workerId), `the refusal names the reconstructed worker:\n${text(refused)}`);
+    assert.ok(text(refused).includes(lateId), `the refusal names the reconstructed worker:\n${text(refused)}`);
     assert.equal(readFileSync(statePath, "utf8"), rawBefore, "a refused legacy restart writes nothing");
 
-    const reassigned = mandate(f, [worker.workerId], {
+    const reassigned = mandate(f, [worker.workerId, lateId], {
       decisions: ["decision-use-existing-lifecycle-seam", "decision-legacy-renewal"],
       nextActions: ["restart after reconstructing accounting"],
     });
@@ -806,9 +819,12 @@ describe("fresh restart authorization (#6) — legacy stop accounting", () => {
     const accounting = afterRestart.execution.history[0]?.priorAccounting;
     assert.equal(accounting?.kind, "incomplete");
     assert.deepEqual(
-      accounting?.dispositions.map((entry) => [entry.workerId, entry.runId, entry.disposition]),
-      [[worker.workerId, worker.runId, "pending"]],
-      "the reconstructed run is archived as an unresolved disposition",
+      accounting?.dispositions.map((entry) => [entry.workerId, entry.runId, entry.disposition]).sort(),
+      [
+        [worker.workerId, worker.runId, "pending"],
+        [lateId, `${worker.runId}-late`, "pending"],
+      ].sort(),
+      "the reconstructed runs are archived as unresolved dispositions",
     );
   });
 });

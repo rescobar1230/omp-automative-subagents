@@ -27,6 +27,11 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
     action: oneOf(ACTIONS, "The handover action to run."),
     implementation: string("Managed implementation identity (required for every action)."),
     agent: string("For action=establish: the agent definition the managed owner runs (for example mp-orchestrator)."),
+    checkpoint_dir: string(
+      "For action=establish: optional absolute directory holding this implementation's narrative checkpoints. " +
+        "While fenced (stop, prepared handover, unreconciled mandate), the exact current owner may still write/edit " +
+        "files inside it and message the supervisor.",
+    ),
     task: string("For action=establish: the approved brief handed to the managed owner."),
     handover_id: string("Handover id; defaults to the current handover."),
     reason: string(

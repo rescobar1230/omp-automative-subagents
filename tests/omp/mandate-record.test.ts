@@ -515,14 +515,28 @@ describe("managed mandate reconciliation (#5)", () => {
 
   test("every retained running worker needs an assignment, and reconciliation never overrides a durable stop", async () => {
     const f = await committedWithWorker();
-    const gap = await recordMandate(f.supervisor, mandatePacket(null));
-    assert.deepEqual(gap.conflicts, []);
+    // A packet that leaves a running worker unassigned is refused at mandate
+    // time, naming the worker, and no revision is written.
+    const gap = await handover(f.supervisor, "mandate", { mandate: mandatePacket(null) });
+    assert.equal(details(gap).code, "conflict");
+    assert.match(text(gap), new RegExp(`running worker\\(s\\): ${f.worker.workerId}\\b`));
+    assert.match(text(gap), /every worker status shows as running/);
+    assert.equal(read(f.h).mandate, null);
+
+    const first = await recordMandate(f.supervisor, mandatePacket(f.worker));
+    assert.equal(first.baseline.revision, 1);
     const adopted = f.adopt();
     assert.equal(adopted.mandate?.reconciliation, null);
-    const view = projectContinuation(adopted);
-    assert.deepEqual(view.mandate.gate.unassignedRunningWorkerIds, [f.worker.workerId]);
+
+    // Reconcile keeps the check: a worker that starts between mandate and
+    // reconcile is unassigned in the recorded baseline.
+    const lateSession = await f.h.addSession({ id: "Orch2.Late", kind: "sub", parent: f.fresh, agentName: "mp-worker" });
+    const late = workerRecord(lateSession, 2);
+    registerWorker({ coordinationDir: f.h.coordinationDir, implementationId: IMPL, generation: 2, worker: late });
+    const view = projectContinuation(read(f.h));
+    assert.deepEqual(view.mandate.gate.unassignedRunningWorkerIds, [late.workerId]);
     assert.equal(view.mandate.gate.status, "unreconciled");
-    assert.match(view.mandate.gate.reasons.join(" "), new RegExp(`without an assignment: ${f.worker.workerId}`));
+    assert.match(view.mandate.gate.reasons.join(" "), new RegExp(`without an assignment: ${late.workerId}`));
 
     const refused = await handover(f.fresh, "reconcile", {
       expected_revision: view.mandate.baseline?.revision,
@@ -532,7 +546,13 @@ describe("managed mandate reconciliation (#5)", () => {
     assert.match(text(refused), /assigns no work for retained running worker/i);
     assert.equal(read(f.h).mandate?.reconciliation, null);
 
-    const repaired = await recordMandate(f.supervisor, mandatePacket(f.worker));
+    const repaired = await recordMandate(f.supervisor, {
+      ...mandatePacket(f.worker),
+      worker_assignments: [f.worker, late].map((worker) => ({
+        worker_id: worker.workerId,
+        assignment: `continue bounded work: ${worker.task}`,
+      })),
+    });
     assert.equal(repaired.baseline.revision, 2);
     const reconciled = await reconcileOwner(f.fresh, read(f.h));
     assert.equal(reconciled.continuation.mandate.gate.status, "reconciled");
@@ -833,7 +853,9 @@ describe("managed mandate reconciliation (#5)", () => {
 
   test("bounds mandate run and conflict lists with explicit omitted counts", async () => {
     const f = await committedWithWorker();
-    // Eleven more running workers, recorded directly in the registry.
+    await recordMandate(f.supervisor, mandatePacket(f.worker));
+    // Eleven more running workers, recorded directly in the registry after the
+    // mandate (mandate time refuses unassigned running workers).
     const addedIds: string[] = [];
     mutateImplementation(f.h.coordinationDir, IMPL, (current) => {
       const base = current!.workers[f.worker.workerId];
@@ -851,25 +873,26 @@ describe("managed mandate reconciliation (#5)", () => {
       }
       return current;
     });
-    await recordMandate(f.supervisor, mandatePacket(f.worker));
     const unassignedView = buildContinuation(f.adopt());
     assert.equal(unassignedView.mandate.gate.unassignedRunningWorkerIds.length, 10, "the bounded list stays bounded");
     assert.equal(unassignedView.mandate.gate.unassignedRunningWorkerIdsOmitted, 1, "the omitted count is explicit");
     assert.match(continuationStatusText(unassignedView), /Omitted from this bounded view: 1 unassigned worker id/i);
 
     const choices = Array.from({ length: 12 }, (_, index) => `choice-bounded-${index}`);
-    const conflicted = await recordMandate(f.supervisor, mandatePacket(f.worker, { unresolved_choices: choices }));
+    const everyAssignment = [
+      { worker_id: f.worker.workerId, assignment: `continue bounded work: ${f.worker.task}` },
+      ...addedIds.map((workerId) => ({ worker_id: workerId, assignment: `continue ${workerId} work` })),
+    ];
+    const conflictedPacket = mandatePacket(null, { worker_assignments: everyAssignment, unresolved_choices: choices });
+    const conflicted = await recordMandate(f.supervisor, conflictedPacket);
     assert.equal(conflicted.continuation.mandate.gate.conflicts.length, 10);
     assert.equal(conflicted.continuation.mandate.gate.conflictsOmitted, 2);
-    assert.match(text(await handover(f.supervisor, "mandate", { mandate: mandatePacket(f.worker, { unresolved_choices: choices }) })), /Omitted from this bounded view: 2 conflict/i);
+    assert.match(text(await handover(f.supervisor, "mandate", { mandate: conflictedPacket })), /Omitted from this bounded view: 2 conflict/i);
 
     await recordMandate(
       f.supervisor,
       mandatePacket(null, {
-        worker_assignments: [
-          { worker_id: f.worker.workerId, assignment: `continue bounded work: ${f.worker.task}` },
-          ...addedIds.map((workerId) => ({ worker_id: workerId, assignment: `continue ${workerId} work` })),
-        ],
+        worker_assignments: everyAssignment,
         decisions: ["decision-use-existing-lifecycle-seam", ...choices],
       }),
     );

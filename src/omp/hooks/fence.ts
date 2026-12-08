@@ -1,8 +1,10 @@
-import { resolve } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import {
   canDispatch,
   claimWorkerShutdownSend,
+  evaluateMandate,
   isExecutionFenced,
   recordWorkerShutdown,
   type ImplementationState,
@@ -200,6 +202,103 @@ function fenceWorker(call: EffectiveCall, state: ImplementationState, workerId: 
   );
 }
 
+/**
+ * Which owner fence holds: durable stop, a prepared handover (before or after
+ * the checkpoint acknowledgement), or a closed mandate gate. Null when none
+ * of those is what fences the owner.
+ */
+function ownerFence(state: ImplementationState): "stop" | "prepared" | "acknowledged" | "mandate" | null {
+  if (isExecutionFenced(state)) return "stop";
+  if (state.handover?.phase === "prepared") return state.handover.readyAck ? "acknowledged" : "prepared";
+  if (state.owner?.status === "active" && !evaluateMandate(state).dispatchAllowed) return "mandate";
+  return null;
+}
+
+/**
+ * The real path `path` would be written at: the nearest existing ancestor with
+ * its symlinks resolved, plus the components that do not exist yet. Null when
+ * an existing component cannot be resolved (for example a dangling symlink,
+ * whose write would land wherever it points).
+ */
+function realTarget(path: string): string | null {
+  const missing: string[] = [];
+  let existing = path;
+  for (;;) {
+    try {
+      lstatSync(existing);
+      break;
+    } catch {
+      const parent = dirname(existing);
+      if (parent === existing) return null;
+      missing.unshift(basename(existing));
+      existing = parent;
+    }
+  }
+  try {
+    return join(realpathSync(existing), ...missing);
+  } catch {
+    return null;
+  }
+}
+
+/** Strictly inside `dir`, lexically and after resolving symlinks (no `..` escape, no link out). */
+function isInsideDir(dir: string, target: string): boolean {
+  const inside = (from: string, to: string) => {
+    const rel = relative(from, to);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  };
+  if (!inside(dir, target)) return false;
+  const realDir = realTarget(dir);
+  const real = realTarget(target);
+  return !!realDir && !!real && inside(realDir, real);
+}
+
+/** Header lines of a hashline `edit` input: `[PATH#TAG]`. */
+const EDIT_HEADER = /^\[(.+)#[0-9A-Za-z]+\]\s*$/;
+
+/**
+ * Every file path a `write`/`edit` call touches, or null when one cannot be
+ * determined (an internal URL, a `~` path, an `MV` rename, no path at all).
+ */
+function fileTargets(call: EffectiveCall, cwd: string): string[] | null {
+  const input = call.input;
+  if (!input || (call.toolName !== "write" && call.toolName !== "edit")) return null;
+  const raw: string[] = [];
+  if (typeof input.path === "string") raw.push(input.path);
+  if (call.toolName === "edit" && typeof input.input === "string") {
+    for (const line of input.input.split("\n")) {
+      if (/^MV\s/.test(line)) return null;
+      const header = EDIT_HEADER.exec(line);
+      if (header) raw.push(header[1]);
+    }
+  }
+  if (raw.length === 0) return null;
+  if (raw.some((path) => path.includes("://") || path.startsWith("~"))) return null;
+  return raw.map((path) => resolve(cwd, path));
+}
+
+/**
+ * What the fenced exact current owner may still do (retro finding 2): message
+ * its supervisor, and save narrative checkpoints inside the implementation's
+ * `checkpointDir`. The supervisor is the owner's direct parent (establishment
+ * and adoption only bind direct children of the supervisor session), so its
+ * address is `agent://<ctx.agent.parentId>`. Messages to any other agent stay
+ * fenced. File writes stop once a prepared handover's checkpoint is acknowledged.
+ */
+function fencedOwnerAllowance(ctx: ExtensionContext, call: EffectiveCall, state: ImplementationState): boolean {
+  const fenced = ownerFence(state);
+  if (!fenced) return false;
+  const path = call.toolName === "write" ? call.input?.path : undefined;
+  if (typeof path === "string") {
+    const message = AGENT_TARGET.exec(path);
+    if (message) return !!ctx.agent.parentId && message[1] === ctx.agent.parentId;
+  }
+  if (fenced === "acknowledged" || !state.checkpointDir) return false;
+  const targets = fileTargets(call, ctx.cwd);
+  const dir = state.checkpointDir;
+  return !!targets && targets.every((target) => isInsideDir(dir, target));
+}
+
 /** Supervisor actions frozen from `preparing` until the attempt is claimed or fails. */
 const SUCCESSION_FROZEN_ACTIONS: Record<string, true> = {
   establish: true,
@@ -337,6 +436,7 @@ export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
     if (relay === "allow") return;
     if (relay) return relay;
   }
+  if (exact && found.caller === "current-owner" && fencedOwnerAllowance(ctx, call, state)) return;
   const decision = canDispatch(state, lease.generation, dispatchToolName(call), {
     sessionFile: ctx.sessionManager.getSessionFile() ?? null,
     runtimeId: ctx.agent.id,
