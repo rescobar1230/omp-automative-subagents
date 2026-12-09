@@ -7,11 +7,11 @@ import {
   type ShutdownEvidenceInput,
 } from "../../core/coordination.ts";
 import { projectStatus, type ImplementationStatus } from "../../core/projection.ts";
-import { classifyCaller, ownerAgentTarget } from "../caller.ts";
+import { classifyCaller } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext } from "../host.ts";
 import { coordinationErrorResult } from "./continuation.ts";
-import { stopMessage } from "../stop-message.ts";
+import { pendingStopDelivery } from "../stop-message.ts";
 import type { ActionHandler } from "./index.ts";
 
 /** The one `write` the supervisor issues to deliver a stop (brief invariant 4). */
@@ -84,17 +84,13 @@ function stopOne(
   });
 
   // Only a newly created stop issues the instruction; a repeat never does.
-  // Build it from the stop record's snapshot, never the live worker set.
+  // The one pending-delivery helper rebuilds it from the stop record's issued
+  // snapshot, never the live worker set, so issuer and fence agree.
+  const pending = stopped.created ? pendingStopDelivery(stopped.state) : null;
+  const instruction: StopInstruction | null = pending
+    ? { tool: "write", path: pending.target, content: pending.message }
+    : null;
   const workerPaths = stopped.state.execution.stop?.issuedWorkerPaths ?? runningWorkerPaths(stopped.state);
-  const owner = stopped.state.owner;
-  const instruction: StopInstruction | null =
-    stopped.created && owner
-      ? {
-          tool: "write",
-          path: ownerAgentTarget(owner),
-          content: stopMessage(stopped.state, workerPaths),
-        }
-      : null;
 
   const reconciliation = reconcileShutdown({ coordinationDir, implementationId });
   const snapshot = projectStatus(reconciliation.state);

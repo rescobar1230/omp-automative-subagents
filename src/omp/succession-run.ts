@@ -29,6 +29,7 @@
  *
  * The extension never calls `prepare` itself and never stops an owner.
  */
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 
 import { performCancel, type ResumeInstruction } from "./actions/cancel.ts";
@@ -66,7 +67,7 @@ import {
   snapshotDir,
   writeImplementationSnapshots,
 } from "./succession-brief.ts";
-import { notifySuccessionWaiting, successionTurnEnded } from "./hooks/succession-watch.ts";
+import { notifySuccessionWaiting, successionTurnEnded, successionWaitingSeverity } from "./hooks/succession-watch.ts";
 import type { SupervisorScanCheck } from "./hooks/supervisor-poll.ts";
 
 /** Every prepared owner acknowledges `subagent_ready` within this time. */
@@ -121,6 +122,33 @@ function markStep(
       record: { ...record, succession: { ...attempt, steps: [...attempt.steps, step] } },
     };
   });
+}
+
+/**
+ * Send the model the unmet quiet-point reasons the UI notices carry, at warning
+ * and error severity; info stays UI-only. Each follow-up is once per attempt,
+ * reason and severity. The marker lives in the attempt's durable `steps` (the
+ * reason is hashed to keep the marker bounded), so a reload does not resend.
+ * The reason text names the clearing action where one exists.
+ */
+function sendWaitingFollowUps(
+  runtime: Runtime,
+  chain: string,
+  attempt: { updatedAt: number },
+  reasons: readonly string[],
+): void {
+  const severity = successionWaitingSeverity(attempt.updatedAt, runtime.now());
+  if (severity === "info") return;
+  for (const reason of reasons) {
+    const digest = createHash("sha256").update(reason).digest("hex").slice(0, 16);
+    if (!markStep(runtime.coordinationDir, chain, `waiting-follow-up:${severity}:${digest}`, "armed")) continue;
+    const terminator = /[.!?]$/.test(reason) ? "" : ".";
+    sendFollowUp(
+      runtime,
+      `Succession is armed and ${reason}${terminator} Nothing beyond arming has run; clear the condition, ` +
+        "then wait for the next supervisor poll tick.",
+    );
+  }
 }
 
 /** The exact `task` call that launches the succession scribe. */
@@ -851,6 +879,7 @@ export const checkSuccession: SupervisorScanCheck = ({ ctx, runtime, key }, stat
     });
     if (!point.quiet) {
       notifySuccessionWaiting(ctx, runtime, key, chain, attempt, point.reasons);
+      sendWaitingFollowUps(runtime, chain, attempt, point.reasons);
       return;
     }
     beginPreparing(runtime, chain, states);

@@ -37,7 +37,7 @@ When the supervisor's own context fills, it can hand authority to a fresh main s
 
 `OMP_SUCCESSION_THRESHOLD_TOKENS` (a positive decimal integer of current context tokens) sets the automatic trigger. Unset, or anything that is not a positive decimal integer (`0`, `-3`, `1e5`, `abc` included), keeps the 127,000-token default. Set but empty or whitespace only turns succession off, so a user can opt out without a code change.
 
-`/succession` arms succession now. A main session only; subagents have no command surface. It ignores the context threshold and the off switch, so a rehearsal or a re-arm after a failure needs no environment change. It still only arms: the successor starts at the next quiet point, when the supervisor's turn has ended and no owner handover, stop delivery, running worker, or unspawned establishment is in flight. A refusal arms nothing and sends one notice: this session supervises no implementation, an attempt is already in progress, the succession scribe is missing, or arming failed (for example, a claimed succession still owes commits, or a succession record write failed).
+`/succession` arms succession now. A main session only; subagents have no command surface. It ignores the context threshold and the off switch, so a rehearsal or a re-arm after a failure needs no environment change. It still only arms: the successor starts at the next quiet point, when the supervisor's turn has ended and no owner handover, unsettled stop (`stop_requested`, or a delivery still sending), running worker, or unspawned establishment is in flight. A `stopped` implementation does not block it, even when its stop message was never delivered. While armed and waiting, warning- and error-severity waiting reasons also reach the supervisor model as one follow-up each. A refusal arms nothing and sends one notice: this session supervises no implementation, an attempt is already in progress, the succession scribe is missing, or arming failed (for example, a claimed succession still owes commits, or a succession record write failed).
 
 Install the succession scribe once by copying `agents/succession-scribe.md` from this repository to `~/.omp/agent/agents/`. Without it, `/succession` refuses and names the missing path; the threshold path sends one error notice per session instead of arming.
 
@@ -88,7 +88,7 @@ sequenceDiagram
   N->>N: subagent_adopt, status, reconcile
   S->>S: record check / acceptance
   S->>S: armed (/succession or threshold)
-  S->>S: quiet point: turn ended, no handover, stop, worker or reservation in flight
+  S->>S: quiet point: turn ended, no handover, unsettled stop, worker or reservation in flight
   S->>S: prepare per running owner
   S->>N: write agent:// (checkpoint request, per owner)
   N->>S: subagent_ready (per owner)

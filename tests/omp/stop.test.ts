@@ -444,3 +444,128 @@ describe("shutdown accounting through the stop action", () => {
     assert.equal(repeat.details?.instruction, null, "no instruction is replayed");
   });
 });
+
+/**
+ * #71: while a durable stop awaits delivery evidence, the supervisor's only
+ * write to the owner is the exact stop message; `status` reprints it. Seam:
+ * the fake omp host (`fire("tool_call")`, `callTool("status")`).
+ */
+describe("stop delivery fence and status reprint", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let owner: FakeSession;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    owner = await h.addSession({ id: "Orch", kind: "sub", parent: main });
+  });
+  afterEach(() => h.dispose());
+
+  async function stopAndInstruction(reason = "operator stop"): Promise<Instruction> {
+    const stopped = await main.callTool("subagent_handover", { action: "stop", implementation: IMPL, reason });
+    assert.ok(!stopped.isError, text(stopped));
+    return stopped.details?.instruction as Instruction;
+  }
+
+  function ownerWrite(content: string, toolCallId: string) {
+    return { toolName: "write", toolCallId, input: { path: "agent://Orch", content } };
+  }
+
+  test("refuses a paraphrased supervisor write while the stop awaits delivery and quotes the exact message", async () => {
+    establish(h, main, owner.agentId, owner.sessionFile);
+    const instruction = await stopAndInstruction();
+
+    const refused = await main.fire("tool_call", ownerWrite("Please stop now and save your work.", "tc-paraphrase"));
+    assert.equal(refused?.block, true, "a paraphrase of the stop message is refused");
+    assert.match(refused?.reason ?? "", /impl-1/, "the refusal names the implementation");
+    assert.ok(refused?.reason?.includes(instruction.content), "the refusal quotes the exact stop message");
+    assert.equal(
+      refused?.reason?.split("\n").at(-1),
+      instruction.content,
+      "the refusal's last line is exactly the content to copy",
+    );
+    assert.equal(registry(h).execution.shutdown, null, "a paraphrase records no delivery evidence");
+  });
+
+  test("passes the exact stop message, records delivery, and stops blocking afterwards", async () => {
+    establish(h, main, owner.agentId, owner.sessionFile);
+    const instruction = await stopAndInstruction();
+
+    const exact = ownerWrite(instruction.content, "tc-exact");
+    assert.equal(await main.fire("tool_call", exact), undefined, "the exact stop message is not blocked");
+    assert.equal(registry(h).execution.shutdown?.state, "sending");
+    await main.fire("tool_result", { ...exact, content: [{ type: "text", text: "sent" }], isError: false });
+    assert.equal(registry(h).execution.shutdown?.state, "delivered");
+
+    assert.equal(
+      await main.fire("tool_call", ownerWrite("ordinary supervisor message", "tc-after-delivery")),
+      undefined,
+      "after delivery evidence, ordinary writes go through",
+    );
+  });
+
+  test("does not block a supervisor write to an owner without a stop", async () => {
+    establish(h, main, owner.agentId, owner.sessionFile);
+    assert.equal(await main.fire("tool_call", ownerWrite("ordinary message", "tc-idle")), undefined);
+  });
+
+  test("status prints the pending exact write on one line until delivery evidence exists", async () => {
+    establish(h, main, owner.agentId, owner.sessionFile);
+    const idle = await main.callTool("subagent_handover", { action: "status", implementation: IMPL });
+    assert.ok(!idle.isError, text(idle));
+    assert.doesNotMatch(text(idle), /Pending stop delivery/, "no stop means no pending delivery");
+
+    const instruction = await stopAndInstruction();
+    const status = await main.callTool("subagent_handover", { action: "status", implementation: IMPL });
+    const line = text(status)
+      .split("\n")
+      .find((candidate) => candidate.includes("write agent://Orch"));
+    assert.ok(line, `status has no pending delivery line:\n${text(status)}`);
+    assert.equal(line, `Pending stop delivery: write agent://Orch ${instruction.content}`);
+
+    // Sending exactly the printed content records delivery.
+    const content = line.slice("Pending stop delivery: write agent://Orch ".length);
+    assert.equal(content, instruction.content, "the printed content is the exact stop message");
+    const printed = ownerWrite(content, "tc-printed");
+    assert.equal(await main.fire("tool_call", printed), undefined);
+    assert.equal(registry(h).execution.shutdown?.state, "sending");
+    await main.fire("tool_result", { ...printed, content: [{ type: "text", text: "sent" }], isError: false });
+    assert.equal(registry(h).execution.shutdown?.state, "delivered", "the printed write records delivery");
+
+    const after = await main.callTool("subagent_handover", { action: "status", implementation: IMPL });
+    assert.ok(
+      !text(after)
+        .split("\n")
+        .some((candidate) => candidate.includes("write agent://Orch")),
+      "after delivery evidence no pending delivery is printed",
+    );
+  });
+
+  test("a multi-line stop reason keeps the status reprint and the issued write single-line", async () => {
+    establish(h, main, owner.agentId, owner.sessionFile);
+    const instruction = await stopAndInstruction("a\nb");
+    assert.doesNotMatch(instruction.content, /[\r\n]/, "the issued stop message is single-line");
+    assert.ok(instruction.content.includes("Reason: a b."), "whitespace runs in the reason are collapsed");
+
+    const status = await main.callTool("subagent_handover", { action: "status", implementation: IMPL });
+    const line = text(status)
+      .split("\n")
+      .find((candidate) => candidate.includes("write agent://Orch"));
+    assert.ok(line, `status has no pending delivery line:\n${text(status)}`);
+    assert.equal(line, `Pending stop delivery: write agent://Orch ${instruction.content}`);
+
+    const content = line.slice("Pending stop delivery: write agent://Orch ".length);
+    const printed = ownerWrite(content, "tc-multiline");
+    assert.equal(await main.fire("tool_call", printed), undefined, "the printed single-line write is accepted");
+    assert.equal(registry(h).execution.shutdown?.state, "sending");
+    await main.fire("tool_result", { ...printed, content: [{ type: "text", text: "sent" }], isError: false });
+    assert.equal(registry(h).execution.shutdown?.state, "delivered", "the printed write records delivery");
+  });
+
+  test("a whitespace-only reason renders no Reason clause", async () => {
+    establish(h, main, owner.agentId, owner.sessionFile);
+    const instruction = await stopAndInstruction("  \n\t ");
+    assert.doesNotMatch(instruction.content, /Reason:/, "the normalized empty reason adds no clause");
+  });
+});

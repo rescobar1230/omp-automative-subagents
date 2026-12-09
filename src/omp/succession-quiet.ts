@@ -13,6 +13,7 @@ import {
   isExecutionFenced,
   type ImplementationState,
 } from "../core/coordination.ts";
+import { pendingStopDelivery } from "./stop-message.ts";
 
 export interface QuietPoint {
   quiet: boolean;
@@ -25,11 +26,31 @@ function reason(text: string): string {
   return `${QUIET_PREFIX}: ${text}`;
 }
 
-/** A durable stop whose single shutdown message is absent or still crossing. */
-function stopAwaitsDelivery(state: ImplementationState): boolean {
-  if (!isExecutionFenced(state)) return false;
+/**
+ * The stop condition that still holds the quiet point, or null. A `stopped`
+ * execution has settled its worker accounting, so a missing delivery no longer
+ * blocks (issue #72). A `stop_requested` execution still can change what is in
+ * flight, and a delivery still `sending` is unresolved evidence; both block.
+ * An undelivered stop names the exact write that records its delivery.
+ */
+function stopBlocker(state: ImplementationState): string | null {
+  if (!isExecutionFenced(state)) return null;
   const shutdown = state.execution.shutdown;
-  return shutdown === null || shutdown.state === "sending";
+  if (state.execution.state === "stop_requested") {
+    const pending = pendingStopDelivery(state);
+    const detail = pending
+      ? `; deliver the exact stop message to clear the delivery: ${pending.instruction}`
+      : shutdown
+        ? `; shutdown ${shutdown.state}`
+        : "";
+    return (
+      `registry "${state.implementationId}" has a stop_requested execution awaiting final worker accounting` + detail
+    );
+  }
+  if (shutdown?.state === "sending") {
+    return `registry "${state.implementationId}" has a stop awaiting owner delivery (shutdown sending)`;
+  }
+  return null;
 }
 
 export function evaluateQuietPoint(input: {
@@ -45,15 +66,8 @@ export function evaluateQuietPoint(input: {
     if (handover && handoverBlocksDelivery(state)) {
       reasons.push(reason(`registry "${state.implementationId}" has a ${handover.phase} handover "${handover.id}"`));
     }
-    const shutdown = state.execution.shutdown;
-    if (stopAwaitsDelivery(state)) {
-      reasons.push(
-        reason(
-          `registry "${state.implementationId}" has a stop awaiting owner delivery ` +
-            `(${shutdown === null ? "no shutdown attempt recorded" : `shutdown ${shutdown.state}`})`,
-        ),
-      );
-    }
+    const stop = stopBlocker(state);
+    if (stop) reasons.push(reason(stop));
     // Only a running owner keeps work alive; an exited or paused lease with a
     // stale worker row is not a blocker.
     if (state.owner?.status === "active") {

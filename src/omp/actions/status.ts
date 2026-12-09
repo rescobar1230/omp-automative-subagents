@@ -21,6 +21,7 @@ import { readSuccessionRecord } from "../../core/succession.ts";
 import { assertSupervisorSessionFile, classifyCaller } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
+import { pendingStopDelivery } from "../stop-message.ts";
 import {
   buildContinuation,
   continuationStatusText,
@@ -71,14 +72,27 @@ function successionOwedText(state: ImplementationState): string | null {
   return owed ? `succession commit owed (handover ${owed.handoverId})` : null;
 }
 
+/**
+ * The exact stop delivery the supervisor still owes, as one line so a
+ * line-oriented filter finds the target and the full message together. Absent
+ * once any shutdown evidence exists, or when no stop was requested.
+ */
+function pendingStopDeliveryText(state: ImplementationState): string | null {
+  const pending = pendingStopDelivery(state);
+  if (!pending) return null;
+  return `Pending stop delivery: ${pending.instruction}`;
+}
+
 function renderImplementationStatus(
   state: ImplementationState,
   snapshot: ImplementationStatus,
   pendingOwner: PendingEstablishment | null,
   continuation: ContinuationView,
 ): string {
+  const pendingStop = pendingStopDeliveryText(state);
   return (
     `${handoverStatusText(snapshot, ownerLaunchText(state), pendingOwner, successionOwedText(state))}\n\n` +
+    (pendingStop ? `${pendingStop}\n\n` : "") +
     `${continuationStatusText(continuation)}`
   );
 }

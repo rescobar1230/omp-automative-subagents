@@ -26,11 +26,10 @@
  * stays `sending` in the registry, which core reports as unresolved and never
  * replays.
  */
-import { recordStopShutdown, recordWorkerShutdown, runningWorkerPaths } from "../../core/coordination.ts";
-import { ownerAgentTarget } from "../caller.ts";
+import { recordStopShutdown, recordWorkerShutdown } from "../../core/coordination.ts";
 import { findCallerImplementation, supervisedImplementations } from "../registry.ts";
 import { errorMessage } from "../results.ts";
-import { stopMessage } from "../stop-message.ts";
+import { pendingStopDelivery } from "../stop-message.ts";
 import type { HookHandler } from "./index.ts";
 import { errorText, watchToolDelivery } from "./tool-delivery.ts";
 
@@ -75,21 +74,17 @@ const stopDelivery = watchToolDelivery<StopSend>({
         return null;
       }
       for (const state of supervisedImplementations(ctx, runtime.coordinationDir, "stop delivery")) {
-        const owner = state.owner;
-        const stop = state.execution.stop;
-        if (!owner || !stop || state.execution.shutdown) continue;
-        if (ownerAgentTarget(owner) !== path) continue;
         // Compare against the message issued at stop time. The snapshot keeps
         // the claim stable when a worker finishes or starts before this write.
-        const issuedPaths = stop.issuedWorkerPaths ?? runningWorkerPaths(state);
-        if (content !== stopMessage(state, issuedPaths)) continue;
+        const pending = pendingStopDelivery(state);
+        if (!pending || pending.target !== path || content !== pending.message) continue;
         recordStopShutdown({
           coordinationDir: runtime.coordinationDir,
           implementationId: state.implementationId,
           state: "sending",
-          targetSessionFile: owner.sessionFile,
+          targetSessionFile: pending.targetSessionFile,
         });
-        return { implementationId: state.implementationId, targetSessionFile: owner.sessionFile };
+        return { implementationId: state.implementationId, targetSessionFile: pending.targetSessionFile };
       }
       return null;
     },

@@ -15,6 +15,7 @@ import type { Runtime } from "../extension.ts";
 import type { BlockResult, ExtensionContext, ToolCallEvent } from "../host.ts";
 import { findCallerImplementation, supervisedImplementations } from "../registry.ts";
 import { block, errorMessage } from "../results.ts";
+import { pendingStopDelivery } from "../stop-message.ts";
 import { briefPath, findBoundScribe, type BriefingRecord } from "../succession-brief.ts";
 import type { HookHandler } from "./index.ts";
 import { noteRelayClaim } from "./relay-result.ts";
@@ -441,6 +442,35 @@ function fenceSupervisorAsk(ctx: ExtensionContext, runtime: Runtime, call: Effec
 }
 
 /**
+ * While a durable stop awaits delivery evidence, the supervisor's only write
+ * to the owner is the exact stop message the `stop` action issued. A paraphrase
+ * would be reported delivered by the host but record no shutdown evidence,
+ * leaving the stop unresolved; the refusal quotes the exact message instead.
+ * Owners of implementations without a stop, and every write once any shutdown
+ * evidence exists, are unaffected.
+ */
+function fenceStopParaphrase(ctx: ExtensionContext, runtime: Runtime, call: EffectiveCall): BlockResult | undefined {
+  if (ctx.agent.kind !== "main" || call.toolName !== "write") return undefined;
+  const path = call.input?.path;
+  const content = call.input?.content;
+  if (typeof path !== "string" || typeof content !== "string" || !path.startsWith("agent://")) return undefined;
+  try {
+    for (const state of supervisedImplementations(ctx, runtime.coordinationDir, "stop paraphrase fence")) {
+      const pending = pendingStopDelivery(state);
+      if (!pending || pending.target !== path) continue;
+      if (content === pending.message) return undefined;
+      return block(
+        `Implementation "${state.implementationId}" has an undelivered stop: only its exact stop message may be ` +
+          `sent to ${path}. Send this exact content to ${path}:\n${pending.message}`,
+      );
+    }
+  } catch (error) {
+    return block(`Coordination registry unreadable; refusing to run tools. ${errorMessage(error)}`);
+  }
+  return undefined;
+}
+
+/**
  * Ownership and stop fence for every tool call (pi `index.ts` 5551–5697).
  * Unmanaged sessions and the supervisor pass (invariant 8); an unreadable
  * registry blocks (fail closed).
@@ -453,6 +483,8 @@ export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
   if (scribe) return scribe;
   const ask = fenceSupervisorAsk(ctx, runtime, call);
   if (ask) return ask;
+  const paraphrase = fenceStopParaphrase(ctx, runtime, call);
+  if (paraphrase) return paraphrase;
   let found;
   try {
     found = findCallerImplementation(ctx, runtime.coordinationDir);

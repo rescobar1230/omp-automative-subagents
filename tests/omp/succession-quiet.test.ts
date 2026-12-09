@@ -125,10 +125,14 @@ function state(overrides: Partial<ImplementationState> = {}): ImplementationStat
   };
 }
 
-function stoppedState(overrides: Partial<ImplementationState> = {}, shutdown: StopShutdownRecord | null = null) {
+function stoppedState(
+  overrides: Partial<ImplementationState> = {},
+  shutdown: StopShutdownRecord | null = null,
+  executionState: "stop_requested" | "stopped" = "stopped",
+) {
   return state({
     execution: {
-      state: "stop_requested",
+      state: executionState,
       stop: {
         supervisorSessionId: "main",
         supervisorSessionFile: "/tmp/main.jsonl",
@@ -220,20 +224,38 @@ describe("quiet point (stories 8, 9)", () => {
     assert.match(reason, /impl-1/);
   });
 
-  test("a stop with no delivery attempt and one still sending wait; delivered, failed, uncertain and not_sent do not (story 9)", () => {
-    const noAttempt = evaluateQuietPoint({
+  test("a settled stop without delivery evidence does not wait; stop_requested and sending still do (story 9, issue 72)", () => {
+    const settled = evaluateQuietPoint({
       turnEnded: true,
       states: [stoppedState()],
       unspawnedReservationIds: [],
     });
-    assert.match(reasonMatching(noAttempt, /stop awaiting owner delivery/), /impl-1/);
+    assert.equal(settled.quiet, true, "stopped with final accounting and no delivery evidence no longer blocks");
+
+    const requested = evaluateQuietPoint({
+      turnEnded: true,
+      states: [stoppedState({}, null, "stop_requested")],
+      unspawnedReservationIds: [],
+    });
+    const requestedReason = reasonMatching(requested, /stop_requested/);
+    assert.match(requestedReason, /impl-1/);
+    assert.ok(requestedReason.includes("write agent://Owner"), "an undelivered stop names the exact write");
+    assert.ok(requestedReason.includes("STOP REQUESTED for implementation"), "and quotes the exact message");
+
+    const requestedDelivered = evaluateQuietPoint({
+      turnEnded: true,
+      states: [stoppedState({}, stopShutdown("delivered"), "stop_requested")],
+      unspawnedReservationIds: [],
+    });
+    assert.match(reasonMatching(requestedDelivered, /stop_requested/), /impl-1/);
 
     const sending = evaluateQuietPoint({
       turnEnded: true,
       states: [stoppedState({}, stopShutdown("sending"))],
       unspawnedReservationIds: [],
     });
-    assert.match(reasonMatching(sending, /stop awaiting owner delivery/), /sending/);
+    const sendingReason = reasonMatching(sending, /stop awaiting owner delivery/);
+    assert.match(sendingReason, /sending/);
 
     for (const delivered of ["delivered", "failed", "uncertain", "not_sent"] as const) {
       const point = evaluateQuietPoint({
@@ -278,7 +300,7 @@ describe("quiet point (stories 8, 9)", () => {
       states: [
         state({ workers: { "Owner.W1": worker() } }),
         state({ implementationId: "impl-2", handover: handover("prepared") }),
-        stoppedState({ implementationId: "impl-3" }),
+        stoppedState({ implementationId: "impl-3" }, stopShutdown("sending")),
       ],
       unspawnedReservationIds: ["impl-4"],
     });

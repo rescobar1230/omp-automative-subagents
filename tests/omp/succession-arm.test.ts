@@ -15,11 +15,15 @@ import { afterEach, describe, test } from "node:test";
 
 import {
   attachSupervisorChain,
+  beginHandover,
   CoordinationError,
   coordinationPaths,
   establishImplementation,
   ownerFromInput,
   readImplementation,
+  registerWorker,
+  requestStop,
+  type WorkerRecord,
 } from "../../src/core/coordination.ts";
 import {
   armSuccession,
@@ -128,6 +132,42 @@ function recordOf(h: Harness, session: FakeSession): SuccessionRecord {
 
 function warnings(session: FakeSession) {
   return session.notifies.filter((notice) => /quiet point/.test(notice.message));
+}
+
+/** Model-facing follow-ups (never the UI-only notices). */
+function followUps(session: FakeSession) {
+  return session.sent.filter(
+    (sent) => sent.options?.deliverAs === "followUp" && sent.options?.triggerTurn === true,
+  );
+}
+
+function registerRunningWorker(h: Harness, worker: FakeSession): WorkerRecord {
+  const record: WorkerRecord = {
+    workerId: worker.agentId,
+    runId: `call-${worker.agentId}`,
+    runtimeId: worker.agentId,
+    name: worker.agentId.split(".").at(-1) ?? worker.agentId,
+    agent: "mp-worker",
+    task: "issue 73 blocker",
+    surface: null,
+    sessionFile: worker.sessionFile,
+    sessionId: null,
+    activityFile: null,
+    contextStateFile: null,
+    loadout: null,
+    status: "running",
+    ownerGeneration: 1,
+    spawnedByWorkerId: null,
+    interactive: null,
+    cli: null,
+    sentinelFile: null,
+    entryCountAtRunStart: null,
+    startedAt: Date.now(),
+    finishedAt: null,
+    lastResultEventId: null,
+  };
+  registerWorker({ coordinationDir: h.coordinationDir, implementationId: IMPL, generation: 1, worker: record });
+  return record;
 }
 
 function text(result: ToolResult): string {
@@ -386,6 +426,88 @@ describe("arming supervisor succession", () => {
     assert.equal(types().length, atError, "no repeat at error");
 
     assert.ok(warnings(main).every((notice) => /quiet point/.test(notice.message)));
+  });
+
+  test("waiting reasons at warning and error reach the model once per severity and survive a reload (issue 73)", async () => {
+    const { h, main } = await setup();
+    installScribe(h);
+    beginHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: main.sessionId,
+      isSubagentProcess: false,
+    });
+    await main.runCommand("succession");
+    const chain = chainOf(h, main);
+    await main.fire("agent_end", {});
+
+    main.tick();
+    assert.equal(followUps(main).length, 0, "info severity stays UI-only");
+
+    backdateArmedAttempt(h, chain, 5 * 60_000);
+    main.tick();
+    const warning = followUps(main);
+    assert.equal(warning.length, 1, "one follow-up for the one unmet reason");
+    assert.match(warning[0]!.message.content, /quiet point/);
+    assert.match(warning[0]!.message.content, /prepared/);
+    main.tick();
+    assert.equal(followUps(main).length, 1, "a later tick does not repeat the warning follow-up");
+
+    // A reload is a fresh module instance on the same session: the durable
+    // attempt steps, not module memory, must suppress the repeat.
+    const reloaded = await h.addSession({ id: "main", kind: "main", instance: 2 });
+    await reloaded.fire("agent_end", {});
+    reloaded.tick();
+    assert.equal(followUps(reloaded).length, 0, "a reload sends no warning follow-up again");
+
+    backdateArmedAttempt(h, chain, 15 * 60_000);
+    reloaded.tick();
+    const error = followUps(reloaded);
+    assert.equal(error.length, 1, "error severity sends once more");
+    assert.match(error[0]!.message.content, /prepared/);
+    reloaded.tick();
+    assert.equal(followUps(reloaded).length, 1, "a later tick does not repeat the error follow-up");
+
+    const reloadedAgain = await h.addSession({ id: "main", kind: "main", instance: 3 });
+    await reloadedAgain.fire("agent_end", {});
+    reloadedAgain.tick();
+    assert.equal(followUps(reloadedAgain).length, 0, "a second reload still sends no repeat");
+  });
+
+  test("a follow-up for an undelivered stop names the exact write that clears it (issue 73)", async () => {
+    const { h, main, owner } = await setup();
+    installScribe(h);
+    const worker = await h.addSession({ id: "Owner.W1", kind: "sub", parent: owner, agentName: "mp-worker" });
+    registerRunningWorker(h, worker);
+
+    const stopped = await main.callTool("subagent_handover", {
+      action: "stop",
+      implementation: IMPL,
+      reason: "issue 73 clearing action",
+    });
+    assert.ok(!stopped.isError, text(stopped));
+    const execution = details(stopped).execution as { state: string };
+    assert.equal(execution.state, "stop_requested");
+    const instruction = details(stopped).instruction as { path: string; content: string };
+
+    await main.runCommand("succession");
+    const chain = chainOf(h, main);
+    backdateArmedAttempt(h, chain, 5 * 60_000);
+    await main.fire("agent_end", {});
+    main.tick();
+
+    const contents = followUps(main).map((sent) => sent.message.content);
+    const stopFollowUp = contents.find((content) => content.includes("stop_requested"));
+    assert.ok(stopFollowUp, `no stop_requested follow-up: ${JSON.stringify(contents)}`);
+    assert.ok(
+      stopFollowUp.includes(`write ${instruction.path} ${instruction.content}`),
+      "the follow-up quotes the exact stop write and message",
+    );
+    assert.doesNotMatch(stopFollowUp, /\.\./, "no double period after a reason that already ends in one");
+    assert.ok(
+      contents.some((content) => content.includes("running workers") && content.includes("Owner.W1")),
+      "each unmet reason gets its own follow-up",
+    );
   });
 
   test("/succession arms immediately even with succession off (story 12)", async () => {

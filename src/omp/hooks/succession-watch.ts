@@ -276,6 +276,12 @@ export function successionTurnEnded(ctx: ExtensionContext): boolean {
 /** The armed-but-waiting notices already sent, keyed per attempt, reason and severity. */
 const waitingNotified = new Set<string>();
 
+/** The armed-waiting severity for one attempt age (D15). */
+export function successionWaitingSeverity(armedAt: number, now: number): "info" | "warning" | "error" {
+  const armedForMs = Math.max(0, now - armedAt);
+  return armedForMs >= SUCCESSION_ERROR_MS ? "error" : armedForMs >= SUCCESSION_WARNING_MS ? "warning" : "info";
+}
+
 /**
  * Send the armed waiting notices for the reasons already computed on this tick.
  * At most one notice per (reason, severity) per attempt, so a reload or a later
@@ -290,9 +296,8 @@ export function notifySuccessionWaiting(
   reasons: readonly string[],
 ): void {
   if (reasons.length === 0) return;
+  const severity = successionWaitingSeverity(attempt.updatedAt, runtime.now());
   const armedForMs = Math.max(0, runtime.now() - attempt.updatedAt);
-  const severity =
-    armedForMs >= SUCCESSION_ERROR_MS ? "error" : armedForMs >= SUCCESSION_WARNING_MS ? "warning" : "info";
   const minutes = Math.floor(armedForMs / 60_000);
   const age = minutes < 1 ? "less than a minute" : `${minutes} minute${minutes === 1 ? "" : "s"}`;
   for (const reason of reasons) {

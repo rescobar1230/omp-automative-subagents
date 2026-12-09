@@ -49,5 +49,5 @@ The single-purpose agent that writes the succession brief for a supervisor whose
 _Avoid_: watcher, handoff agent, briefer
 
 **Quiet point**:
-A moment when the supervisor's turn has ended, no owner handover is prepared or committed, no establishment awaits its launch, no stop awaits delivery to its owner, and no running owner has workers.
+A moment when the supervisor's turn has ended, no owner handover is prepared or committed, no establishment awaits its launch, no stop is still `stop_requested` or has a delivery still `sending`, and no running owner has workers. A `stopped` execution whose worker accounting is final does not block it, even without stop delivery evidence.
 _Avoid_: idle, safe point

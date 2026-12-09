@@ -44,8 +44,8 @@ interface ExtensionModule {
  * dynamic import: the query string is what makes Node evaluate another module
  * instance with its own state, as an omp worker thread would (S3).
  */
-async function loadWorkerThreadFactory(): Promise<typeof createExtension> {
-  const module: ExtensionModule = await import(`${EXTENSION_URL}?instance=2`);
+async function loadWorkerThreadFactory(instance: 2 | 3): Promise<typeof createExtension> {
+  const module: ExtensionModule = await import(`${EXTENSION_URL}?instance=${instance}`);
   return module.createExtension;
 }
 
@@ -57,8 +57,8 @@ export interface SessionOptions {
   kind: AgentInfo["kind"];
   parent?: FakeSession;
   agentName?: string;
-  /** Module instance (1 = main thread, 2 = simulated worker thread). */
-  instance?: 1 | 2;
+  /** Module instance (1 = main thread, 2 = simulated worker thread, 3 = a second fresh instance). */
+  instance?: 1 | 2 | 3;
 }
 
 export interface SentMessage {
@@ -87,7 +87,7 @@ export interface FakeSession {
   readonly agentName: string;
   readonly sessionId: string;
   readonly sessionFile: string;
-  readonly instance: 1 | 2;
+  readonly instance: 1 | 2 | 3;
   readonly parent: FakeSession | undefined;
   readonly ctx: ExtensionContext;
   readonly pi: ExtensionAPI;
@@ -137,7 +137,7 @@ export interface Harness {
   readonly agentsDir: string;
   addSession(options: SessionOptions): Promise<FakeSession>;
   emitLifecycle(child: FakeSession, status: SubagentLifecycleEvent["status"]): void;
-  moduleFor(instance: 1 | 2): ExtensionFactory;
+  moduleFor(instance: 1 | 2 | 3): ExtensionFactory;
   dispose(): void;
 }
 
@@ -155,11 +155,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     successionThresholdTokens: options.successionThresholdTokens,
     agentsDir,
   };
-  const workerThreadFactory = await loadWorkerThreadFactory();
+  const workerThreadFactory = await loadWorkerThreadFactory(2);
   const modules: Record<1 | 2, ExtensionFactory> = {
     1: createExtension(extensionOptions),
     2: workerThreadFactory(extensionOptions),
   };
+  // A third separately evaluated module gives a second reload a genuinely
+  // fresh module memory (no shared module-level maps).
+  let thirdModule: ExtensionFactory | null = null;
   const lifecycleIndex = new Map<string, number>();
 
   async function addSession(options: SessionOptions): Promise<FakeSession> {
@@ -257,7 +260,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       return undefined as ExtensionEventResults[K];
     }
 
-    modules[instance](pi);
+    if (instance === 3) {
+      thirdModule ??= (await loadWorkerThreadFactory(3))(extensionOptions);
+    }
+    (instance === 3 ? thirdModule! : modules[instance])(pi);
     const session: FakeSession = {
       agentId: options.id,
       agentName: agent.name,
@@ -331,7 +337,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       };
       child.parent.emit(SUBAGENT_LIFECYCLE_CHANNEL, event);
     },
-    moduleFor: (instance) => modules[instance],
+    moduleFor(instance) {
+      if (instance === 3) {
+        if (!thirdModule) throw new Error("add an instance-3 session before requesting module 3");
+        return thirdModule;
+      }
+      return modules[instance];
+    },
     dispose() {
       rmSync(root, { recursive: true, force: true });
     },

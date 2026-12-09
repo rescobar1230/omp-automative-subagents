@@ -10,6 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
+import { setImmediate } from "node:timers/promises";
 import { afterEach, describe, test } from "node:test";
 
 import {
@@ -300,6 +301,113 @@ describe("quiet point waiting", () => {
     assert.deepEqual(attempt?.handovers, []);
     assert.equal(followUps(main).length, 0, "a fully stopped registry sends no prepare command");
     assert.equal(registry(h, ORCH.implementation).execution.state, "stopped", "succession never restarts it");
+  });
+
+  test("a settled stop without delivery evidence no longer holds the quiet point (issue 72)", async () => {
+    const { h, main } = await setup([ORCH, STOPPED]);
+    requestStop({
+      coordinationDir: h.coordinationDir,
+      implementationId: STOPPED.implementation,
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+      isSubagentProcess: false,
+    });
+    const settled = registry(h, STOPPED.implementation);
+    assert.equal(settled.execution.state, "stopped", "no workers means final accounting");
+    assert.equal(settled.execution.shutdown, null, "and no delivery evidence");
+
+    await arm(h, main);
+    await main.fire("agent_end", {});
+    main.tick();
+
+    const attempt = recordOf(h, main).succession;
+    assert.equal(attempt?.state, "preparing", "the settled stop no longer blocks the quiet point");
+    assert.deepEqual(attempt?.identityOnly, [STOPPED.implementation], "the stopped registry goes identity-only");
+  });
+
+  test("a stop_requested registry still blocks; settling its worker without delivery evidence lets the next tick prepare (issue 72)", async () => {
+    const { h, main, owners } = await setup([ORCH, MP_WORKER]);
+    const owner = owners.get(ORCH.implementation)!;
+    const workerSession = await h.addSession({ id: "Orch.W1", kind: "sub", parent: owner, agentName: "mp-worker" });
+    const worker = registerRunningWorker(h, ORCH.implementation, workerSession);
+    requestStop({
+      coordinationDir: h.coordinationDir,
+      implementationId: ORCH.implementation,
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+      isSubagentProcess: false,
+    });
+    assert.equal(registry(h, ORCH.implementation).execution.state, "stop_requested");
+
+    await arm(h, main);
+    await main.fire("agent_end", {});
+    main.tick();
+    assert.equal(recordOf(h, main).succession?.state, "armed", "stop_requested still blocks");
+    assert.ok(
+      main.notifies.some((notice) => /quiet point/.test(notice.message) && /stop_requested/.test(notice.message)),
+      JSON.stringify(main.notifies),
+    );
+
+    finishWorker({
+      coordinationDir: h.coordinationDir,
+      implementationId: ORCH.implementation,
+      generation: 1,
+      workerId: worker.workerId,
+      expectedRunId: worker.runId,
+      resultEventId: null,
+    });
+    const stopped = registry(h, ORCH.implementation);
+    assert.equal(stopped.execution.state, "stopped");
+    assert.equal(stopped.execution.shutdown, null, "still no delivery evidence");
+    main.tick();
+    assert.equal(recordOf(h, main).succession?.state, "preparing", "the settled stop no longer blocks");
+  });
+
+  test("a stop delivery still sending blocks the quiet point even when accounting is final (issue 72)", async () => {
+    const { h, main } = await setup([ORCH, MP_WORKER]);
+    requestStop({
+      coordinationDir: h.coordinationDir,
+      implementationId: ORCH.implementation,
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+      isSubagentProcess: false,
+    });
+    recordStopShutdown({ coordinationDir: h.coordinationDir, implementationId: ORCH.implementation, state: "sending" });
+    assert.equal(registry(h, ORCH.implementation).execution.state, "stopped", "accounting is final");
+
+    await arm(h, main);
+    await main.fire("agent_end", {});
+    main.tick();
+
+    assert.equal(recordOf(h, main).succession?.state, "armed", "a sending delivery still blocks");
+    assert.ok(
+      main.notifies.some((notice) => /quiet point/.test(notice.message) && /shutdown sending/.test(notice.message)),
+      JSON.stringify(main.notifies),
+    );
+  });
+
+  test("a settled stop without delivery evidence leaves the owner exit record unchanged (issue 72)", async () => {
+    const { h, main, owners } = await setup([ORCH]);
+    const owner = owners.get(ORCH.implementation)!;
+    requestStop({
+      coordinationDir: h.coordinationDir,
+      implementationId: ORCH.implementation,
+      supervisorSessionId: main.sessionId,
+      supervisorSessionFile: main.sessionFile,
+      isSubagentProcess: false,
+    });
+    const settled = registry(h, ORCH.implementation);
+    assert.equal(settled.execution.state, "stopped");
+    assert.equal(settled.execution.shutdown, null);
+
+    h.emitLifecycle(owner, "aborted");
+    await setImmediate();
+
+    const after = registry(h, ORCH.implementation);
+    assert.equal(after.owner?.status, "exited");
+    assert.equal(after.owner?.exitDiagnostics?.source, "lifecycle");
+    assert.equal(after.owner?.exitDiagnostics?.expected, null, "no delivery evidence, so the exit is not expected");
+    assert.equal(after.execution.shutdown, null, "the exit does not fabricate stop delivery evidence");
   });
 
   test("a prepared handover waits and the notice names it (story 9)", async () => {
