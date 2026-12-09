@@ -32,6 +32,12 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
         "While fenced (stop, prepared handover, unreconciled mandate), the exact current owner may still write/edit " +
         "files inside it and message the supervisor.",
     ),
+    defer_user_questions: {
+      type: "boolean",
+      description:
+        "For action=establish: unattended run. While this implementation is not stopped, the supervisor's ask " +
+        "tool is refused; questions wait until work is stopped, just before merge. Subagents are never affected.",
+    },
     task: string("For action=establish: the approved brief handed to the managed owner."),
     handover_id: string("Handover id; defaults to the current handover."),
     reason: string(

@@ -246,6 +246,7 @@ describe("managed establishment through before_subagent_spawn and the child's se
       ["missing agent", { agent: "" }],
       ["missing task", { task: "  " }],
       ["relative checkpoint_dir", { checkpoint_dir: "coord/impl-bad" }],
+      ["non-boolean defer_user_questions", { defer_user_questions: "yes" }],
       ["invalid implementation", {}],
     ] as const) {
       const implementation = label === "invalid implementation" ? "../escape" : "impl-bad";
@@ -265,6 +266,13 @@ describe("managed establishment through before_subagent_spawn and the child's se
     assert.equal(readImplementation(h.coordinationDir, "impl-1")?.checkpointDir, join(h.root, "coord", "impl-1"));
     assert.equal((await establish(main, "impl-2")).details?.status, "reserved");
     assert.equal(readImplementation(h.coordinationDir, "impl-2")?.checkpointDir, null, "omitted means none");
+  });
+
+  test("records defer_user_questions on the reservation; omitted means questions are not deferred", async () => {
+    assert.equal((await establish(main, "impl-1", { defer_user_questions: true })).details?.status, "reserved");
+    assert.equal(readImplementation(h.coordinationDir, "impl-1")?.deferUserQuestions, true);
+    assert.equal((await establish(main, "impl-2")).details?.status, "reserved");
+    assert.equal(readImplementation(h.coordinationDir, "impl-2")?.deferUserQuestions, false);
   });
 
   test("establish, mandate, then spawn: the owner's first status carries the verbatim reconcile command", async () => {

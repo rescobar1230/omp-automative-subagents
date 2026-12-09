@@ -657,6 +657,15 @@ describe("a fenced exact owner can report to its supervisor and save checkpoints
       assert.equal(mixed?.block, true, "one target outside the directory fences the whole edit");
       assert.equal((await call(owner, "bash", { command: `echo x > ${inside}` }))?.block, true);
     });
+
+    test(`while ${label}, a refusal names the supervisor message and checkpoint_dir write/edit allowance`, async () => {
+      fenceOwner();
+      const refused = await call(owner, "bash", { command: `echo x > ${join(checkpointDir, "x.md")}` });
+      assert.equal(refused?.block, true);
+      assert.ok(refused?.reason?.includes("write agent://Main"), refused?.reason);
+      assert.ok(refused?.reason?.includes(`the write and edit tools on files inside ${checkpointDir}`), refused?.reason);
+      assert.match(refused?.reason ?? "", /bash writes stay refused/);
+    });
   }
 
   test("a symlink inside checkpoint_dir that points outside it stays fenced", async () => {
@@ -678,7 +687,10 @@ describe("a fenced exact owner can report to its supervisor and save checkpoints
       checkpoint: "# checkpoint",
     });
     assert.equal(await call(owner, "write", { path: "agent://Main", content: "acked" }), undefined);
-    assert.equal((await call(owner, "write", { path: join(checkpointDir, "x.md"), content: "x" }))?.block, true);
+    const refused = await call(owner, "write", { path: join(checkpointDir, "x.md"), content: "x" });
+    assert.equal(refused?.block, true);
+    assert.ok(refused?.reason?.includes("write agent://Main"), refused?.reason);
+    assert.doesNotMatch(refused?.reason ?? "", /inside/, "acknowledged checkpoint: no file allowance is advertised");
   });
 
   test("without a checkpoint_dir, a fenced owner may only message the supervisor", async () => {
@@ -729,5 +741,53 @@ describe("a fenced exact owner can report to its supervisor and save checkpoints
       assert.equal(result?.block, true, `${input.path} must be fenced for the retired owner`);
       assert.match(result?.reason ?? "", /no longer the owner/);
     }
+  });
+});
+
+describe("unattended runs defer the supervisor's ask until work is stopped", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let owner: FakeSession;
+  let worker: FakeSession;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    owner = await h.addSession({ id: "Orch", kind: "sub", parent: main });
+    worker = await h.addSession({ id: "Worker", kind: "sub", parent: owner });
+    establish(h, main, owner);
+  });
+  afterEach(() => h.dispose());
+
+  const defer = () =>
+    mutateImplementation(h.coordinationDir, IMPL, (state) => ({ ...state!, deferUserQuestions: true }));
+
+  test("the supervisor's ask is refused while a marked implementation runs", async () => {
+    defer();
+    const result = await call(main, "ask", { html: "<form></form>" });
+    assert.equal(result?.block, true);
+    assert.ok(result?.reason?.includes(IMPL), result?.reason);
+  });
+
+  test("the supervisor's ask is allowed again once the marked implementation is stopped", async () => {
+    defer();
+    stop(h, main);
+    assert.equal(await call(main, "ask", { html: "<form></form>" }), undefined);
+  });
+
+  test("an unmarked implementation leaves the supervisor's ask open mid-run", async () => {
+    assert.equal(await call(main, "ask", { html: "<form></form>" }), undefined);
+  });
+
+  test("subagents are never refused ask by the marker", async () => {
+    defer();
+    register(h, worker);
+    assert.equal(await call(owner, "ask", { html: "<form></form>" }), undefined);
+    assert.equal(await call(worker, "ask", { html: "<form></form>" }), undefined);
+  });
+
+  test("the marker leaves the supervisor's other tools alone", async () => {
+    defer();
+    assert.equal(await call(main, "write", { path: "notes.md", content: "x" }), undefined);
   });
 });

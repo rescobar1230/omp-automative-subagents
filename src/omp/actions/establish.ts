@@ -208,6 +208,12 @@ export async function establish(
     const agent = requiredText(params, "agent");
     const task = requiredText(params, "task");
     const checkpointDir = checkpointDirInput(params.checkpoint_dir);
+    if (params.defer_user_questions !== undefined && typeof params.defer_user_questions !== "boolean") {
+      throw new CoordinationError("invalid", `action=establish "defer_user_questions" must be a boolean.`, {
+        recoverable: false,
+      });
+    }
+    const deferUserQuestions = params.defer_user_questions === true;
     coordinationPaths(runtime.coordinationDir, implementationId);
     const supervisorSessionId = ctx.sessionManager.getSessionId();
     const supervisorSessionFile = ctx.sessionManager.getSessionFile() ?? null;
@@ -266,6 +272,7 @@ export async function establish(
       supervisorSessionId,
       supervisorSessionFile,
       checkpointDir,
+      deferUserQuestions,
       // Find-or-create before the reservation and without nesting locks: the
       // exclusive index names one chain per supervisor, and the registry lock
       // is acquired only afterwards. A refused reservation can leave a freshly

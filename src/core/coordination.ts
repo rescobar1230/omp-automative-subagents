@@ -1000,6 +1000,13 @@ export interface ImplementationState {
    * still `write`/`edit` inside it. Null (legacy or not supplied) allows none.
    */
   checkpointDir: string | null;
+  /**
+   * Unattended run (Blueprint): while this implementation's execution is not
+   * stopped, the supervisor's `ask` is refused, so the user is asked only once
+   * work is stopped, just before merge. False (legacy or not supplied) leaves
+   * `ask` open, as ordinary delegation runs may ask mid-run.
+   */
+  deferUserQuestions: boolean;
   createdAt: number;
   updatedAt: number;
   /** Monotonic generation high-water; never lowered by history pruning. */
@@ -2462,6 +2469,10 @@ function validateState(value: unknown): ImplementationState {
     }
     checkpointDir = value.checkpointDir;
   }
+  if (value.deferUserQuestions !== undefined && typeof value.deferUserQuestions !== "boolean") {
+    throw corrupt("deferUserQuestions must be a boolean");
+  }
+  const deferUserQuestions = value.deferUserQuestions === true;
   if (!isPlainObject(value.workers)) throw corrupt("workers must be an object");
   const workers: Record<string, WorkerRecord> = {};
   for (const [id, record] of Object.entries(value.workers)) {
@@ -2577,6 +2588,7 @@ function validateState(value: unknown): ImplementationState {
     supervisorSessionFile: isStringOrNull(value.supervisorSessionFile) ? value.supervisorSessionFile : null,
     supervisorChain,
     checkpointDir,
+    deferUserQuestions,
     createdAt: isFiniteNumber(value.createdAt) ? value.createdAt : 0,
     updatedAt: isFiniteNumber(value.updatedAt) ? value.updatedAt : 0,
     generationHighWater: highWater,
@@ -2904,7 +2916,7 @@ function executionFenceMessage(state: ImplementationState): string {
   return (
     `Implementation "${state.implementationId}" has durable stop intent (execution ${state.execution.state}${provenance}). ` +
     `No new dispatch, worker resume, integration, handover progression, or owner replacement/recovery is authorized. ` +
-    `Only read-only evidence collection and subagent_ready checkpoint preservation remain available; report ` +
+    `Read-only evidence collection and subagent_ready checkpoint preservation remain available; report ` +
     `already-running tools and already-crossed sends instead of cancelling or replaying them.`
   );
 }
@@ -3405,6 +3417,7 @@ export function establishImplementation(params: {
         supervisorSessionFile: params.supervisorSessionFile ?? null,
         supervisorChain: params.supervisorChain ?? null,
         checkpointDir: null,
+        deferUserQuestions: false,
         createdAt: now,
         updatedAt: now,
         generationHighWater: Math.max(1, params.owner.generation),
@@ -3441,6 +3454,8 @@ export function reserveManagedEstablishment(params: {
   supervisorChain?: string | null;
   /** Checkpoint directory named by the reservation skeleton (see `checkpointDir`). */
   checkpointDir?: string | null;
+  /** Refuse the supervisor's `ask` while execution runs (see `deferUserQuestions`). */
+  deferUserQuestions?: boolean;
   /** Explicit replaceExisting opt-in; false rejects another in-flight skeleton. */
   allowOwnerlessReplacement?: boolean;
   io?: CoordinationIo;
@@ -3463,6 +3478,7 @@ export function reserveManagedEstablishment(params: {
           supervisorSessionFile: params.supervisorSessionFile ?? null,
           supervisorChain: params.supervisorChain ?? null,
           checkpointDir: params.checkpointDir ?? null,
+          deferUserQuestions: params.deferUserQuestions ?? false,
           createdAt: now,
           updatedAt: now,
           generationHighWater: 1,

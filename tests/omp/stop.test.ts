@@ -17,6 +17,7 @@ import {
   establishImplementation,
   finishWorker,
   markOwnerExited,
+  mutateImplementation,
   ownerFromInput,
   readImplementation,
   registerWorker,
@@ -146,6 +147,16 @@ describe("durable supervisor stop", () => {
     const after = registry(h);
     assert.equal(after.execution.state, "running", "the refused stop did not run");
     assert.equal(after.revision, before.revision, "a refused stop writes nothing");
+  });
+
+  test("the stop instruction tells the owner to save its checkpoint inside checkpoint_dir with write/edit", async () => {
+    establish(h, main, owner.agentId, owner.sessionFile);
+    const dir = join(h.root, "coord", "impl-1");
+    mutateImplementation(h.coordinationDir, IMPL, (state) => ({ ...state!, checkpointDir: dir }));
+    const stopped = await main.callTool("subagent_handover", { action: "stop", implementation: IMPL, reason: "r" });
+    const content = (stopped.details?.instruction as Instruction).content;
+    assert.ok(content.includes(`Update your checkpoint inside ${dir} with the write or edit tool`), content);
+    assert.match(content, /bash writes stay refused/);
   });
 
   test("persists stop provenance, issues exactly one owner instruction, and preserves evidence on repeats and unauthorized callers", async () => {

@@ -16,11 +16,14 @@ export function stopMessage(state: ImplementationState, workerPaths: string[]): 
         .map((path) => `write ${path}`)
         .join(", ")}. A worker shutdown is not a new task.`
     : "No running workers are registered.";
+  const checkpoint = state.checkpointDir
+    ? ` Update your checkpoint inside ${state.checkpointDir} with the write or edit tool (bash writes stay refused), then end your turn.`
+    : " Then end your turn.";
   return (
     `STOP REQUESTED for implementation "${state.implementationId}" by supervisor ${stop.supervisorSessionId} ` +
     `at ${new Date(stop.requestedAt).toISOString()}` +
     (stop.reason ? `. Reason: ${stop.reason}` : "") +
     `. Durable stop intent is recorded: no new dispatch, worker resume, integration, or handover progression is authorized. ` +
-    `${workers} Preserve dirty files and unintegrated work; do not clean up, retry, or start new work. Then end your turn.`
+    `${workers} Preserve dirty files and unintegrated work; do not clean up, retry, or start new work.${checkpoint}`
   );
 }

@@ -77,5 +77,6 @@ export function firstPrompt(input: { briefPath: string; token: string }): string
     `First call subagent_claim_succession ${JSON.stringify({ token: input.token })} to take over supervisor authority.`,
     `Then read the succession brief at ${input.briefPath} and reconcile it before dispatching further work.`,
     "Do not act as supervisor before the claim succeeds.",
+    "Do not ask the user anything while an implementation still runs: decide open choices yourself, and hold owed approvals until work is stopped, just before merge.",
   ].join(" ");
 }

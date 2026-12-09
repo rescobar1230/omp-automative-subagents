@@ -13,7 +13,7 @@ import {
 import { findChainForSession, readSuccessionRecord, type SuccessionState } from "../../core/succession.ts";
 import type { Runtime } from "../extension.ts";
 import type { BlockResult, ExtensionContext, ToolCallEvent } from "../host.ts";
-import { findCallerImplementation } from "../registry.ts";
+import { findCallerImplementation, supervisedImplementations } from "../registry.ts";
 import { block, errorMessage } from "../results.ts";
 import { briefPath, findBoundScribe, type BriefingRecord } from "../succession-brief.ts";
 import type { HookHandler } from "./index.ts";
@@ -299,6 +299,22 @@ function fencedOwnerAllowance(ctx: ExtensionContext, call: EffectiveCall, state:
   return !!targets && targets.every((target) => isInsideDir(dir, target));
 }
 
+/**
+ * The surface `fencedOwnerAllowance` still admits, appended to an owner's
+ * refusal so a fenced owner does not conclude every write is blocked. Null
+ * when no owner fence holds.
+ */
+function fencedOwnerAllowanceText(ctx: ExtensionContext, state: ImplementationState): string | null {
+  const fenced = ownerFence(state);
+  if (!fenced) return null;
+  const allowed: string[] = [];
+  if (ctx.agent.parentId) allowed.push(`messages to your supervisor with write agent://${ctx.agent.parentId}`);
+  const files = fenced !== "acknowledged" && !!state.checkpointDir;
+  if (files) allowed.push(`the write and edit tools on files inside ${state.checkpointDir}`);
+  if (allowed.length === 0) return null;
+  return `Still allowed while fenced: ${allowed.join("; ")}.${files ? " bash writes stay refused, even inside that directory." : ""}`;
+}
+
 /** Supervisor actions frozen from `preparing` until the attempt is claimed or fails. */
 const SUCCESSION_FROZEN_ACTIONS: Record<string, true> = {
   establish: true,
@@ -400,6 +416,31 @@ function fenceScribe(
 }
 
 /**
+ * Unattended runs ask the user only once work is stopped (just before merge):
+ * the main session's `ask` is refused while any implementation it supervises
+ * was established with `defer_user_questions` and is not yet stopped. A
+ * successor supervisor inherits the fence through the chain. Subagents and
+ * implementations without the marker are never affected.
+ */
+function fenceSupervisorAsk(ctx: ExtensionContext, runtime: Runtime, call: EffectiveCall): BlockResult | undefined {
+  if (ctx.agent.kind !== "main" || call.toolName !== "ask") return undefined;
+  const running: string[] = [];
+  try {
+    for (const state of supervisedImplementations(ctx, runtime.coordinationDir, "ask fence")) {
+      if (state.deferUserQuestions && !isExecutionFenced(state)) running.push(state.implementationId);
+    }
+  } catch (error) {
+    return block(`Coordination registry unreadable; refusing ask. ${errorMessage(error)}`);
+  }
+  if (running.length === 0) return undefined;
+  return block(
+    `This unattended run defers user questions until work is stopped: ${running.join(", ")} still running. ` +
+      "Decide the open choice yourself and record it, or hold the question for the completion report; " +
+      "ask becomes available once every such implementation is stopped, just before merge.",
+  );
+}
+
+/**
  * Ownership and stop fence for every tool call (pi `index.ts` 5551–5697).
  * Unmanaged sessions and the supervisor pass (invariant 8); an unreadable
  * registry blocks (fail closed).
@@ -410,6 +451,8 @@ export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
   if (frozen) return frozen;
   const scribe = fenceScribe(ctx, runtime, call);
   if (scribe) return scribe;
+  const ask = fenceSupervisorAsk(ctx, runtime, call);
+  if (ask) return ask;
   let found;
   try {
     found = findCallerImplementation(ctx, runtime.coordinationDir);
@@ -442,5 +485,7 @@ export const fence: HookHandler<"tool_call"> = (event, ctx, runtime) => {
     runtimeId: ctx.agent.id,
   });
   if (decision.allowed) return;
-  return block(decision.reason ?? "Blocked by the managed handover fence.");
+  const reason = decision.reason ?? "Blocked by the managed handover fence.";
+  const allowance = exact && found.caller === "current-owner" ? fencedOwnerAllowanceText(ctx, state) : null;
+  return block(allowance ? `${reason} ${allowance}` : reason);
 };

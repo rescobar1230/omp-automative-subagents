@@ -41,7 +41,9 @@ or identity-only transfer the new supervisor owes.
 ## Open user Approvals and conversation
 
 Approvals the user still owes, and conversation the fresh supervisor must
-continue.
+continue. Say when each owed approval is asked: once work is stopped, just
+before merge or at the completion report, never mid-run while an
+implementation still works. List every one so none is asked twice.
 
 ## Pending stop deliveries, integration and push work
 
