@@ -137,7 +137,7 @@ function sendWaitingFollowUps(
   attempt: { updatedAt: number },
   reasons: readonly string[],
 ): void {
-  const severity = successionWaitingSeverity(attempt.updatedAt, runtime.now());
+  const { severity } = successionWaitingSeverity(attempt.updatedAt, runtime.now());
   if (severity === "info") return;
   for (const reason of reasons) {
     const digest = createHash("sha256").update(reason).digest("hex").slice(0, 16);

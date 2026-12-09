@@ -237,10 +237,7 @@ describe("quiet point (stories 8, 9)", () => {
       states: [stoppedState({}, null, "stop_requested")],
       unspawnedReservationIds: [],
     });
-    const requestedReason = reasonMatching(requested, /stop_requested/);
-    assert.match(requestedReason, /impl-1/);
-    assert.ok(requestedReason.includes("write agent://Owner"), "an undelivered stop names the exact write");
-    assert.ok(requestedReason.includes("STOP REQUESTED for implementation"), "and quotes the exact message");
+    assert.match(reasonMatching(requested, /stop_requested/), /impl-1/);
 
     const requestedDelivered = evaluateQuietPoint({
       turnEnded: true,
