@@ -363,6 +363,7 @@ function launchSuccessor(
     firstPrompt: firstPrompt({
       briefPath: briefPath(runtime.coordinationDir, chain, attempt.fromTerm),
       token: issued.token,
+      form: attempt.form,
     }),
   });
   void runtime
