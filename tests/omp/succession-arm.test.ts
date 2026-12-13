@@ -1,5 +1,6 @@
 /**
- * S2-01: arming supervisor succession (stories 2–7, 10, 12, 27).
+ * S2-01: arming supervisor succession (Spec #44 stories 2–7, 10, 12, 27;
+ * Spec #74 stories 15, 18).
  *
  * Seam (user-confirmed): the `tests/omp/harness.ts` fake host. Sessions share
  * one temp coordination directory; context sampling is driven through
@@ -40,6 +41,7 @@ import {
   successionThresholdTokensFromEnv,
 } from "../../src/omp/extension.ts";
 import { successionScribePath } from "../../src/omp/hooks/succession-watch.ts";
+import { QUIET_REASON_TURN_NOT_ENDED } from "../../src/omp/succession-quiet.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness, type HarnessOptions } from "./harness.ts";
 
@@ -139,6 +141,11 @@ function followUps(session: FakeSession) {
   return session.sent.filter(
     (sent) => sent.options?.deliverAs === "followUp" && sent.options?.triggerTurn === true,
   );
+}
+
+/** Model-facing steers, the messages that never start a turn. */
+function steers(session: FakeSession) {
+  return session.sent.filter((sent) => sent.options?.deliverAs === "steer");
 }
 
 function registerRunningWorker(h: Harness, worker: FakeSession): WorkerRecord {
@@ -633,6 +640,160 @@ describe("arming supervisor succession", () => {
 
     await main.runCommand("succession");
     assert.equal(readSuccessionRecord(h.coordinationDir, chain)?.succession?.state, "armed");
+  });
+
+  test("threshold arming sends one steer naming the chain, tokens, and turn instructions (story 15)", async () => {
+    const { h, main } = await setup();
+    installScribe(h);
+    setContext(main, THRESHOLD);
+    await main.fire("turn_end", {});
+
+    const sent = steers(main);
+    assert.equal(sent.length, 1, "exactly one steer at arming");
+    const [steer] = sent;
+    assert.equal(steer.message.customType, "omp-succession");
+    assert.deepEqual(steer.options, { deliverAs: "steer", triggerTurn: false }, "a steer starts no turn");
+    assert.equal(steer.message.display, true);
+    const content = steer.message.content;
+    assert.ok(content.includes(chainOf(h, main)), `steer names the chain: ${content}`);
+    assert.ok(content.includes(String(THRESHOLD)), `steer names the context tokens: ${content}`);
+    assert.match(content, /dispatch nothing new/i);
+    assert.match(content, /let running work finish/i);
+    assert.match(content, /end your turn/i);
+    assert.ok(
+      recordOf(h, main).succession?.steps.includes("armed-steer"),
+      "the durable marker precedes the send",
+    );
+  });
+
+  test("/succession arms with the same single steer and names unknown tokens (story 15)", async () => {
+    const { h, main } = await setup({ successionThresholdTokens: null });
+    installScribe(h);
+    main.setContextUsage({ tokens: null, contextWindow: 200_000, percent: null });
+    await main.runCommand("succession");
+
+    const sent = steers(main);
+    assert.equal(sent.length, 1, "exactly one steer at arming");
+    assert.equal(sent[0]!.message.customType, "omp-succession");
+    assert.deepEqual(sent[0]!.options, { deliverAs: "steer", triggerTurn: false });
+    const content = sent[0]!.message.content;
+    assert.ok(content.includes(chainOf(h, main)), `steer names the chain: ${content}`);
+    assert.match(content, /tokens[^.]*unknown/i, `steer says the count is unknown: ${content}`);
+    assert.match(content, /dispatch nothing new/i);
+    assert.match(content, /let running work finish/i);
+    assert.match(content, /end your turn/i);
+  });
+
+  test("a failing context sample at arming does not consume the steer marker without a steer (story 15)", async () => {
+    const { h, main } = await setup({ successionThresholdTokens: null });
+    installScribe(h);
+    main.setContextUsageError("context usage sample failed");
+
+    await main.runCommand("succession");
+
+    const sent = steers(main);
+    assert.equal(sent.length, 1, "the steer is still sent when the sample throws");
+    assert.match(sent[0]!.message.content, /tokens[^.]*unknown/i, "a failed sample reads as unknown");
+    assert.ok(
+      recordOf(h, main).succession?.steps.includes("armed-steer"),
+      "the durable marker is consumed by a real steer",
+    );
+
+    main.tick();
+    assert.equal(steers(main).length, 1, "the next tick does not steer a second time");
+  });
+
+  test("a reload never resends the arming steer, but a re-armed attempt steers again (story 15)", async () => {
+    const { h, main } = await setup();
+    installScribe(h);
+    setContext(main, THRESHOLD);
+    await main.fire("turn_end", {});
+    assert.equal(steers(main).length, 1);
+
+    const reloaded = await h.addSession({ id: "main", kind: "main", instance: 2 });
+    await reloaded.fire("agent_end", {});
+    await reloaded.fire("turn_end", {});
+    reloaded.tick();
+    assert.equal(steers(reloaded).length, 0, "the durable marker suppresses the resend");
+
+    const chain = chainOf(h, main);
+    setAttemptState(h, chain, "failed");
+    await reloaded.runCommand("succession");
+    assert.equal(recordOf(h, main).succession?.state, "armed");
+    assert.equal(steers(reloaded).length, 1, "the re-armed attempt sends its own steer");
+  });
+
+  test("arming refusals send no steer (story 15)", async () => {
+    const below = await setup();
+    installScribe(below.h);
+    setContext(below.main, THRESHOLD - 1);
+    await below.main.fire("turn_end", {});
+    below.main.tick();
+    assert.equal(steers(below.main).length, 0, "below threshold sends no steer");
+
+    const empty = await createHarness();
+    harnesses.push(empty);
+    const solo = await empty.addSession({ id: "solo", kind: "main" });
+    installScribe(empty);
+    setContext(solo, THRESHOLD);
+    await solo.fire("turn_end", {});
+    solo.tick();
+    assert.equal(steers(solo).length, 0, "no implementations sends no steer");
+
+    const scribeless = await setup();
+    setContext(scribeless.main, THRESHOLD);
+    await scribeless.main.fire("turn_end", {});
+    assert.equal(steers(scribeless.main).length, 0, "scribe missing sends no steer");
+
+    const armed = await setup();
+    installScribe(armed.h);
+    await armed.main.runCommand("succession");
+    assert.equal(steers(armed.main).length, 1, "the in-progress case armed once, with one steer");
+    await armed.main.runCommand("succession");
+    assert.equal(steers(armed.main).length, 1, "an in-progress refusal sends no second steer");
+
+    const refused = await setup();
+    installScribe(refused.h);
+    establishLegacy(refused.h, refused.main, refused.owner, "impl-2");
+    const blocked = coordinationPaths(refused.h.coordinationDir, "impl-2").implementationDir;
+    setContext(refused.main, THRESHOLD);
+    chmodSync(blocked, 0o555);
+    try {
+      await refused.main.fire("turn_end", {});
+    } finally {
+      chmodSync(blocked, 0o755);
+    }
+    assert.equal(steers(refused.main).length, 0, "a failed arming sends no steer");
+  });
+
+  test("at warning and error the turn reason sends no follow-up while the notice names it (story 18)", async () => {
+    const { h, main } = await setup();
+    installScribe(h);
+    await main.runCommand("succession");
+    const chain = chainOf(h, main);
+
+    main.tick();
+    assert.equal(followUps(main).length, 0, "info severity stays UI-only");
+
+    backdateArmedAttempt(h, chain, 5 * 60_000);
+    main.tick();
+    assert.equal(followUps(main).length, 0, "the turn reason sends no warning follow-up");
+    assert.ok(
+      warnings(main).some(
+        (notice) => notice.type === "warning" && notice.message.includes(QUIET_REASON_TURN_NOT_ENDED),
+      ),
+      "the warning notice still names the turn reason",
+    );
+
+    backdateArmedAttempt(h, chain, 15 * 60_000);
+    main.tick();
+    assert.equal(followUps(main).length, 0, "the turn reason sends no error follow-up");
+    assert.ok(
+      warnings(main).some(
+        (notice) => notice.type === "error" && notice.message.includes(QUIET_REASON_TURN_NOT_ENDED),
+      ),
+      "the error notice still names the turn reason",
+    );
   });
 });
 

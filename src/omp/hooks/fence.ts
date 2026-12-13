@@ -11,9 +11,10 @@ import {
   type OwnerLease,
 } from "../../core/coordination.ts";
 import { findChainForSession, readSuccessionRecord, type SuccessionState } from "../../core/succession.ts";
+import { hasOpenUnspawnedReservation } from "../actions/establish.ts";
 import type { Runtime } from "../extension.ts";
 import type { BlockResult, ExtensionContext, ToolCallEvent } from "../host.ts";
-import { findCallerImplementation, supervisedImplementations } from "../registry.ts";
+import { findCallerImplementation, findCommittedLaunch, supervisedImplementations } from "../registry.ts";
 import { block, errorMessage } from "../results.ts";
 import { pendingStopDelivery } from "../stop-message.ts";
 import { briefPath, findBoundScribe, type BriefingRecord } from "../succession-brief.ts";
@@ -334,11 +335,82 @@ const SUCCESSION_FROZEN_STATES: Partial<Record<SuccessionState, true>> = {
   launching: true,
 };
 
+/** Supervisor actions frozen while the attempt is `armed`: new dispatch only. */
+const SUCCESSION_ARMED_FROZEN_ACTIONS: Record<string, true> = {
+  establish: true,
+  mandate: true,
+  restart: true,
+};
+
 /**
- * The succession freeze: while this main session's chain is `preparing`,
- * `briefing` or `launching`, its mutating supervisor actions are refused with a
- * reason naming the chain and state. Runs before the supervisor early return and
- * also when no registry is found, so `establish` of a brand-new id is covered.
+ * The agents a `task` call spawns (decision D3): `input.agent`, or each
+ * `input.tasks[i].agent` falling back to `input.agent`; an absent agent counts
+ * as the default agent `task`. Null when the call names no work or has no known
+ * shape, which the armed freeze refuses.
+ */
+function taskAgents(input: Record<string, unknown> | null): string[] | null {
+  if (!input) return null;
+  const fallback = input.agent === undefined ? "task" : input.agent;
+  if (typeof fallback !== "string" || !fallback.trim()) return null;
+  const tasks = input.tasks;
+  if (tasks === undefined) {
+    if (!Object.hasOwn(input, "task") && !Object.hasOwn(input, "agent")) return null;
+    return [fallback];
+  }
+  if (!Array.isArray(tasks) || tasks.length === 0) return null;
+  const agents: string[] = [];
+  for (const entry of tasks) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+    const raw = (entry as Record<string, unknown>).agent;
+    const agent = raw === undefined ? fallback : raw;
+    if (typeof agent !== "string" || !agent.trim()) return null;
+    agents.push(agent);
+  }
+  return agents;
+}
+
+/**
+ * The armed phase of the succession freeze for a `task` call. Every spawned
+ * agent must clear a quiet-point blocker: a committed owner launch of this
+ * supervisor or an open unspawned establish reservation opened before arming.
+ * Anything else is new work that would hold the quiet point, so it is refused.
+ * An unreadable registry or reservation fails closed.
+ */
+function armedTaskFreeze(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  chain: string,
+  call: EffectiveCall,
+): BlockResult | undefined {
+  const refusal =
+    `Succession chain "${chain}" is armed: a task call that starts new work is frozen for this supervisor ` +
+    "until the succession is claimed or fails. Only the spawn of a committed owner handover or of an " +
+    "establish reservation opened before arming may pass.";
+  const agents = taskAgents(call.input);
+  if (!agents) return block(`${refusal} This call names no spawned agent.`);
+  let exempt: boolean;
+  try {
+    exempt = agents.every(
+      (agent) =>
+        findCommittedLaunch(ctx, runtime.coordinationDir, agent, "armed succession freeze") !== null ||
+        hasOpenUnspawnedReservation(ctx, runtime.coordinationDir, agent),
+    );
+  } catch (error) {
+    return block(`Succession chain "${chain}" is armed: the owner launch check failed. ${errorMessage(error)}`);
+  }
+  if (exempt) return undefined;
+  return block(refusal);
+}
+
+/**
+ * The succession freeze, in two phases. While this main session's chain is
+ * `preparing`, `briefing` or `launching`, its mutating supervisor actions are
+ * refused with a reason naming the chain and state. While it is `armed`, only
+ * new dispatch is refused — `establish`, `mandate` and `restart`, and any
+ * `task` call whose spawned agents do not all clear a quiet-point blocker —
+ * with a reason naming the chain and `armed`; stop and steering actions stay
+ * open. Runs before the supervisor early return and also when no registry is
+ * found, so `establish` of a brand-new id is covered.
  */
 function successionFreeze(
   ctx: ExtensionContext,
@@ -346,9 +418,14 @@ function successionFreeze(
   call: EffectiveCall,
 ): BlockResult | undefined {
   if (ctx.agent.kind !== "main") return undefined;
-  if (call.toolName !== "subagent_handover" || !call.input) return undefined;
-  const action = call.input.action;
-  if (typeof action !== "string" || !Object.hasOwn(SUCCESSION_FROZEN_ACTIONS, action)) return undefined;
+  const input = call.input;
+  const action = input && typeof input.action === "string" ? input.action : undefined;
+  const handoverCall =
+    call.toolName === "subagent_handover" &&
+    action !== undefined &&
+    (Object.hasOwn(SUCCESSION_FROZEN_ACTIONS, action) || Object.hasOwn(SUCCESSION_ARMED_FROZEN_ACTIONS, action));
+  const taskCall = call.toolName === "task";
+  if (!handoverCall && !taskCall) return undefined;
   let state: SuccessionState | null | undefined;
   let chain: string | null;
   try {
@@ -358,11 +435,23 @@ function successionFreeze(
   } catch (error) {
     return block(`Succession record unreadable; refusing to run tools. ${errorMessage(error)}`);
   }
-  if (!state || !Object.hasOwn(SUCCESSION_FROZEN_STATES, state)) return undefined;
-  return block(
-    `Succession chain "${chain}" is ${state}: action "${action}" is frozen for the old supervisor until the ` +
-      "succession is claimed or fails. prepare, cancel, status and reconcile stay open.",
-  );
+  if (!state) return undefined;
+  if (Object.hasOwn(SUCCESSION_FROZEN_STATES, state)) {
+    if (!handoverCall || action === undefined || !Object.hasOwn(SUCCESSION_FROZEN_ACTIONS, action)) return undefined;
+    return block(
+      `Succession chain "${chain}" is ${state}: action "${action}" is frozen for the old supervisor until the ` +
+        "succession is claimed or fails. prepare, cancel, status and reconcile stay open.",
+    );
+  }
+  if (state !== "armed") return undefined;
+  if (handoverCall) {
+    if (action === undefined || !Object.hasOwn(SUCCESSION_ARMED_FROZEN_ACTIONS, action)) return undefined;
+    return block(
+      `Succession chain "${chain}" is armed: action "${action}" is frozen for this supervisor until the ` +
+        "succession is claimed or fails. stop, prepare, cancel, status, reconcile, record, commit and recover stay open.",
+    );
+  }
+  return armedTaskFreeze(ctx, runtime, chain, call);
 }
 
 /**

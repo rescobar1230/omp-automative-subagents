@@ -26,6 +26,9 @@ function reason(text: string): string {
   return `${QUIET_PREFIX}: ${text}`;
 }
 
+/** The quiet-point reason that only the supervisor's own turn can clear. */
+export const QUIET_REASON_TURN_NOT_ENDED = reason("the supervisor's turn has not ended");
+
 /**
  * The stop condition that still holds the quiet point, or null. A `stopped`
  * execution has settled its worker accounting, so a missing delivery no longer
@@ -59,7 +62,7 @@ export function evaluateQuietPoint(input: {
   unspawnedReservationIds: string[];
 }): QuietPoint {
   const reasons: string[] = [];
-  if (!input.turnEnded) reasons.push(reason("the supervisor's turn has not ended"));
+  if (!input.turnEnded) reasons.push(QUIET_REASON_TURN_NOT_ENDED);
 
   for (const state of input.states) {
     const handover = state.handover;

@@ -201,6 +201,8 @@ async function productionTurn(
     models: { current: () => undefined },
     ui: { notify() {} },
     getContextUsage: () => usage(tokens),
+    abort() {},
+    isIdle: () => false,
     setInterval: () => 0,
     clearTimer: () => {},
   };
