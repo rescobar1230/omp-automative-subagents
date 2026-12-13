@@ -119,9 +119,10 @@ function launchedPrompt(session: FakeSession): string {
 }
 
 function launchedToken(session: FakeSession): string {
-  const match = /subagent_claim_succession \{"token":"([^"]+)"\}/.exec(launchedPrompt(session));
-  assert.ok(match, "the first prompt tells the new session how to claim its token");
-  return match[1]!;
+  const prompt = launchedPrompt(session);
+  const command = /subagent_claim_succession (?:\{"token":"([^"]+)"\}|--token ([^`]+))/.exec(prompt);
+  assert.ok(command, "the first prompt tells the new session how to claim its token");
+  return (command[1] ?? command[2])!;
 }
 
 function markOwnerSettled(owner: FakeSession): void {
@@ -983,7 +984,8 @@ describe("the first prompt of the fresh session (stories 11, 14)", () => {
 
   test("plain: claims the token, names the brief and continues from Next Stage without supervisor wording (story 11)", () => {
     const prompt = firstPrompt({ briefPath: BRIEF, token: TOKEN, form: "plain" });
-    assert.ok(prompt.includes(CLAIM), prompt);
+    assert.ok(prompt.includes(`\`subagent_claim_succession --token ${TOKEN}\``), prompt);
+    assert.equal(prompt.includes(CLAIM), false, "the JSON text binds the whole object to the positional token");
     assert.ok(prompt.includes(BRIEF), prompt);
     assert.ok(prompt.includes('"Next Stage"'), prompt);
     assert.match(prompt, /continue the current Stage from its "Next Stage" section/i);

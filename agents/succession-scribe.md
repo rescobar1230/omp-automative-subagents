@@ -127,6 +127,18 @@ In a mid-Stage brief, the single next action inside the current Stage.
 
 - Write every heading exactly as spelled above. The real Checkpoint notes spell
   `## ETA was / now` with spaced slashes, not GRILL's "ETA was-now".
+- In a plain attempt, write only the eleven headings above. A managed heading
+  such as `Role`, `Implementations` or `Next step` is a defect: the brief check
+  refuses the attempt.
+- Every line under a heading above is an instruction to you, not text for the
+  brief. Write the session's facts in your own words; never copy instruction
+  wording or labels such as "Both clocks", "Proof line" or "marked by hand,
+  never computed".
+- In a plain attempt, describe only the outgoing session's own work as its
+  transcript shows it. Do not read another run's coordination files or
+  registries.
+- `Corrections` names only earlier statements the transcript shows were wrong.
+  Never retract a statement because you cannot find it.
 - A section with nothing to say reads exactly `None.`
 - Spend and Time are what the transcript shows, marked by hand, never computed.
 - "Next Stage" in a mid-Stage brief names the single next action inside the
