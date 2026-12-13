@@ -10,6 +10,7 @@
  * the harness's temp agents directory.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
@@ -111,6 +112,11 @@ function installScribe(h: Harness): string {
 
 function setContext(session: FakeSession, tokens: number = THRESHOLD): void {
   session.setContextUsage({ tokens, contextWindow: 200_000, percent: (tokens / 200_000) * 100 });
+}
+
+/** The by-session index entry for a session id, named by its digest as core does. */
+function sessionIndexFile(h: Harness, sessionId: string): string {
+  return join(h.coordinationDir, "successions", "by-session", createHash("sha256").update(sessionId).digest("hex"));
 }
 
 /** Chain ids with a durable record; the by-session index is not a chain. */
@@ -347,18 +353,46 @@ describe("arming supervisor succession", () => {
     installScribe(h);
     const worker = await h.addSession({ id: "Owner.W", kind: "sub", parent: owner, agentName: "worker" });
 
-    // A main session on the same coordination dir that supervises nothing.
-    const bystander = await h.addSession({ id: "bystander", kind: "main" });
-    for (const session of [bystander, owner, worker]) {
+    // Sub-sessions never arm, whatever their context or turns do.
+    for (const session of [owner, worker]) {
       setContext(session, 500_000);
       await session.fire("turn_end", {});
       session.tick();
     }
-    assert.deepEqual(chainRecords(h), [], "no actor created a chain");
-    for (const session of [bystander, owner, worker]) {
+    assert.deepEqual(chainRecords(h), [], "no sub-session created a chain");
+    for (const session of [owner, worker]) {
       assert.equal(session.notifies.length, 0, `${session.agentId} sent no succession notice`);
     }
-    assert.equal(findChainForSession(h.coordinationDir, main.sessionId), null, "the supervisor did not arm");
+    assert.equal(
+      findChainForSession(h.coordinationDir, main.sessionId),
+      null,
+      "the supervisor did not arm from a sub-session's events",
+    );
+  });
+
+  test("without opt-in, a main session that supervises nothing never arms, writes, or notifies (story 2)", async () => {
+    const { h, main: bystander } = await plainSetup();
+    installScribe(h);
+    setContext(bystander, 500_000);
+    for (let round = 0; round < 2; round += 1) {
+      await bystander.fire("turn_end", {});
+      bystander.tick();
+    }
+
+    assert.deepEqual(chainRecords(h), [], "no chain record was written");
+    const successionsRoot = join(h.coordinationDir, "successions");
+    assert.deepEqual(
+      existsSync(successionsRoot) ? readdirSync(successionsRoot) : [],
+      [],
+      "no chain directory and no by-session index exist under the successions dir",
+    );
+    assert.equal(
+      existsSync(sessionIndexFile(h, bystander.sessionId)),
+      false,
+      "no by-session index entry exists for the bystander",
+    );
+    assert.equal(bystander.notifies.length, 0, "no notice was sent");
+    assert.equal(bystander.sent.length, 0, "no message, steer, or follow-up was sent");
   });
 
   test("a missing scribe definition writes nothing and sends one error naming the file (D16)", async () => {
