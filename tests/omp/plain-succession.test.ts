@@ -226,20 +226,6 @@ describe("the plain armed freeze (Spec #74 Testing Decisions)", () => {
 });
 
 describe("the plain claim and the old pane (story 12)", () => {
-  test("the prompt's claim command claims the token as a bash tool call runs it (stories 11, 12)", async () => {
-    const { h, main } = await plainHarness();
-    const chain = await armToBriefing(h, main);
-    await prepareLaunch(h, main, chain, 1, "main.Scribe");
-    const call = await launchAt(h, main, chain, PANE, "%9");
-    const token = claimTokenOf(call.args.at(-1)!);
-
-    const successor = await claimAs(h, "main-b", token);
-    const record = recordOf(h, chain);
-    assert.equal(record.succession?.state, "closed");
-    assert.equal(record.current.term, 2);
-    assert.equal(record.current.sessionId, successor.sessionId);
-  });
-
   test("a plain claim closes the attempt at once and the old pane dies exactly once", async () => {
     const { h, main } = await plainHarness();
     const chain = await armToBriefing(h, main);

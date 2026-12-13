@@ -130,10 +130,10 @@ In a mid-Stage brief, the single next action inside the current Stage.
 - In a plain attempt, write only the eleven headings above. A managed heading
   such as `Role`, `Implementations` or `Next step` is a defect: the brief check
   refuses the attempt.
-- Every line under a heading above is an instruction to you, not text for the
-  brief. Write the session's facts in your own words; never copy instruction
-  wording or labels such as "Both clocks", "Proof line" or "marked by hand,
-  never computed".
+- In a plain attempt, every line under a heading above is an instruction to
+  you, not text for the brief. Write the session's facts in your own words;
+  never copy instruction wording or labels such as "Both clocks", "Proof line"
+  or "marked by hand, never computed".
 - In a plain attempt, describe only the outgoing session's own work as its
   transcript shows it. Do not read another run's coordination files or
   registries.
