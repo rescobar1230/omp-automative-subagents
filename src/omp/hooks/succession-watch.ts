@@ -10,8 +10,11 @@
  * at term 1) and only then records an `armed` attempt. An attach refusal aborts
  * the arming with no attempt written. Arming then steers the model once with
  * `triggerTurn: false`: dispatch nothing new, let running work finish, end the
- * turn. A durable `armed-steer` step marker precedes the send, so a reload
- * never resends it, and a refused arming sends nothing. This module also owns
+ * the turn. A durable `armed-steer` step marker precedes the send, so a reload
+ * never resends it, and a refused arming sends nothing. With
+ * `OMP_SUCCESSION_PLAIN=1` a main session that supervises no registry arms the
+ * same way: it gets its own chain and a `plain` attempt, and the steer, the
+ * waiting notices and the drain abort apply unchanged. This module also owns
  * the supervisor's turn state and the armed waiting notices;
  * `succession-run.ts` evaluates the quiet point and drives the steps, calling
  * `notifySuccessionWaiting` with the already-computed reasons from the same
