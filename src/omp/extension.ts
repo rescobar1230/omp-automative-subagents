@@ -76,7 +76,7 @@ export { DEFAULT_SUCCESSION_THRESHOLD_TOKENS };
  * Parse the supervisor-succession threshold from the environment:
  * `OMP_SUCCESSION_THRESHOLD_TOKENS`. Unset, or anything but a positive decimal
  * integer of current context tokens (`0`, `-3`, `1e5`, `abc` included), keeps
- * `DEFAULT_SUCCESSION_THRESHOLD_TOKENS` (127,000). Set but empty or whitespace
+ * `DEFAULT_SUCCESSION_THRESHOLD_TOKENS` (168,000). Set but empty or whitespace
  * only turns succession off (`null`), so a user can opt out without a code edit.
  */
 export function successionThresholdTokensFromEnv(

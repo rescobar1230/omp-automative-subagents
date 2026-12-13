@@ -28,6 +28,7 @@ import {
   successionTermDir,
   type SuccessionRecord,
 } from "../../src/core/succession.ts";
+import { DEFAULT_SUCCESSION_THRESHOLD_TOKENS } from "../../src/omp/extension.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
 import {
   BRIEF_SECTIONS,
@@ -42,7 +43,7 @@ import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
 const SCRIBE_AGENT = "succession-scribe";
 const MAIN = "main";
-const THRESHOLD = 127_000;
+const THRESHOLD = DEFAULT_SUCCESSION_THRESHOLD_TOKENS;
 
 interface OwnerSpec {
   implementation: string;

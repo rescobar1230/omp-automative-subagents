@@ -245,6 +245,7 @@ export function tryArmSuccession(
       chain,
       supervisor,
       reason,
+      form: "managed",
       owedOutcome: (entry) => successionOwedOutcome(coordinationDir, entry),
     });
   } catch (error) {

@@ -39,6 +39,7 @@ import {
   successionAttemptIdentity,
   successionChainDir,
   successionTermDir,
+  type SuccessionForm,
   type SuccessionRecord,
   type SupervisorIdentity,
 } from "../../src/core/succession.ts";
@@ -432,6 +433,136 @@ describe("succession record", () => {
     });
   });
 
+  it("records the brief form at arming and carries it through issue and claim (stories 2, 3)", async () => {
+    await withTempDir("core-succession-form", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      for (const form of ["managed", "plain"] as const) {
+        const supervisor: SupervisorIdentity = {
+          sessionId: `session-${form}`,
+          sessionFile: join(root, `${form}.jsonl`),
+        };
+        const fresh: SupervisorIdentity = { sessionId: `session-fresh-${form}`, sessionFile: null };
+        const created = createChain({ coordinationDir, supervisor, io });
+
+        const armed = armSuccession({
+          coordinationDir,
+          chain: created.chain,
+          supervisor,
+          reason: "command",
+          form,
+          io,
+        });
+        assert.equal(armed.succession?.form, form, `arming records form ${form}`);
+        assert.equal(
+          readSuccessionRecord(coordinationDir, created.chain, io)?.succession?.form,
+          form,
+          `reading back keeps form ${form}`,
+        );
+
+        const { token } = issueSuccessionToken({ coordinationDir, chain: created.chain, supervisor, io });
+        assert.equal(
+          readSuccessionRecord(coordinationDir, created.chain, io)?.succession?.form,
+          form,
+          `the launching attempt keeps form ${form}`,
+        );
+
+        const claimed = claimSuccession({ coordinationDir, token, claimant: fresh, io });
+        assert.equal(claimed.succession?.form, form, `the claimed attempt keeps form ${form}`);
+        assert.equal(claimed.version, 1, "the record version stays 1");
+      }
+    });
+  });
+
+  it("reads a stored attempt with no form field as managed (Decision 2)", async () => {
+    await withTempDir("core-succession-form-legacy", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
+      const created = createChain({ coordinationDir, supervisor: alice, io });
+      armSuccession({
+        coordinationDir,
+        chain: created.chain,
+        supervisor: alice,
+        reason: "command",
+        form: "plain",
+        io,
+      });
+      const path = join(successionChainDir(coordinationDir, created.chain), "record.json");
+      const stored = JSON.parse(readFileSync(path, "utf8")) as { succession: Record<string, unknown> };
+      delete stored.succession.form;
+      writeFileSync(path, `${JSON.stringify(stored, null, 2)}\n`, "utf8");
+
+      assert.equal(
+        readSuccessionRecord(coordinationDir, created.chain, io)?.succession?.form,
+        "managed",
+        "a record written before the field reads as managed",
+      );
+    });
+  });
+
+  it("rejects a stored attempt whose form is unknown, naming the value (Decision 2)", async () => {
+    await withTempDir("core-succession-form-corrupt", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
+      const created = createChain({ coordinationDir, supervisor: alice, io });
+      armSuccession({
+        coordinationDir,
+        chain: created.chain,
+        supervisor: alice,
+        reason: "command",
+        form: "managed",
+        io,
+      });
+      const path = join(successionChainDir(coordinationDir, created.chain), "record.json");
+      const base = JSON.parse(readFileSync(path, "utf8")) as { succession: Record<string, unknown> };
+
+      for (const value of ["checkpoint", 1, null]) {
+        writeFileSync(
+          path,
+          `${JSON.stringify({ ...base, succession: { ...base.succession, form: value } }, null, 2)}\n`,
+          "utf8",
+        );
+        const error = expectError(() => readSuccessionRecord(coordinationDir, created.chain, io), "corrupt");
+        assert.ok(
+          error.message.includes(`unknown succession form ${JSON.stringify(value)}`),
+          `the refusal names ${JSON.stringify(value)}: ${error.message}`,
+        );
+      }
+    });
+  });
+
+  it("refuses an unknown arm form and writes nothing (Decision 2)", async () => {
+    await withTempDir("core-succession-form-refusal", async (root) => {
+      const clock = createFakeClock();
+      const io = clockedCoordinationIo(clock);
+      const coordinationDir = join(root, "coord");
+      const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
+      const created = createChain({ coordinationDir, supervisor: alice, io });
+      const path = join(successionChainDir(coordinationDir, created.chain), "record.json");
+      const before = readFileSync(path, "utf8");
+
+      const error = expectError(
+        () =>
+          armSuccession({
+            coordinationDir,
+            chain: created.chain,
+            supervisor: alice,
+            reason: "command",
+            form: "checkpoint" as SuccessionForm,
+            io,
+          }),
+        "invalid",
+      );
+      assert.match(error.message, /form/i);
+      assert.equal(readFileSync(path, "utf8"), before, "the refused arm writes nothing");
+    });
+  });
+
   it("round-trips every attempt field and fails an attempt with its reason (stories 34, 35, 36)", async () => {
     await withTempDir("core-succession-attempt", async (root) => {
       const clock = createFakeClock();
@@ -439,7 +570,7 @@ describe("succession record", () => {
       const coordinationDir = join(root, "coord");
       const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: join(root, "alice.jsonl") };
       const created = createChain({ coordinationDir, supervisor: alice, io });
-      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", io });
+      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", form: "managed", io });
 
       const preparedAt = io.now() - 1_000;
       const handovers = [
@@ -523,7 +654,7 @@ describe("succession record", () => {
       const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
       const fresh: SupervisorIdentity = { sessionId: "session-fresh", sessionFile: null };
       const created = createChain({ coordinationDir, supervisor: alice, io });
-      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", io });
+      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", form: "managed", io });
       mutateSuccessionRecord<void>(
         coordinationDir,
         created.chain,
@@ -620,7 +751,7 @@ describe("succession record", () => {
       const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
       const fresh: SupervisorIdentity = { sessionId: "session-fresh", sessionFile: null };
       const created = createChain({ coordinationDir, supervisor: alice, io });
-      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", io });
+      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", form: "managed", io });
       mutateSuccessionRecord<void>(
         coordinationDir,
         created.chain,
@@ -663,6 +794,7 @@ describe("succession record", () => {
             chain: created.chain,
             supervisor: { sessionId: fresh.sessionId, sessionFile: fresh.sessionFile },
             reason: "command",
+            form: "managed",
             io,
           }),
         "conflict",
@@ -686,7 +818,7 @@ describe("succession record", () => {
       const alice: SupervisorIdentity = { sessionId: "session-alice", sessionFile: null };
       const fresh: SupervisorIdentity = { sessionId: "session-fresh", sessionFile: null };
       const created = createChain({ coordinationDir, supervisor: alice, io });
-      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", io });
+      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", form: "managed", io });
       mutateSuccessionRecord<void>(
         coordinationDir,
         created.chain,
@@ -754,7 +886,7 @@ describe("succession record", () => {
         [early.chain, alice],
         [late.chain, bob],
       ] as const) {
-        armSuccession({ coordinationDir, chain, supervisor, reason: "command", io });
+        armSuccession({ coordinationDir, chain, supervisor, reason: "command", form: "managed", io });
         mutateSuccessionRecord<void>(
           coordinationDir,
           chain,
@@ -843,7 +975,7 @@ describe("succession record", () => {
       );
       assert.deepEqual(readSuccessionRecord(coordinationDir, created.chain, io), empty, "a missing attempt writes nothing");
 
-      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", io });
+      armSuccession({ coordinationDir, chain: created.chain, supervisor: alice, reason: "command", form: "managed", io });
       for (const state of ["claimed", "closed", "failed"] as const) {
         mutateSuccessionRecord(
           coordinationDir,

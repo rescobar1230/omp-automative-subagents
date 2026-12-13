@@ -34,7 +34,7 @@ export type SuccessionState = "armed" | "preparing" | "briefing" | "launching" |
  * Unset or invalid `OMP_SUCCESSION_THRESHOLD_TOKENS` keeps it; `extension.ts`
  * exports it under the ticket's public name.
  */
-export const DEFAULT_SUCCESSION_THRESHOLD_TOKENS = 127_000;
+export const DEFAULT_SUCCESSION_THRESHOLD_TOKENS = 168_000;
 
 export interface SupervisorTerm {
   term: number; // 1-based, advanced only by a claim
@@ -51,12 +51,17 @@ export interface SuccessionPreparedHandover {
   owner: string;
 }
 
+/** Brief form of an attempt, fixed at arming. */
+export type SuccessionForm = "managed" | "plain";
+
 export interface SuccessionAttempt {
   state: SuccessionState;
   fromTerm: number; // the term being succeeded
   tokenDigest: string | null; // sha256 hex of the whole token; the token itself is never stored
   updatedAt: number;
   reason: "threshold" | "command";
+  /** Brief form fixed at arming; a record written before this field reads as `managed`. */
+  form: SuccessionForm;
   /** When the attempt entered `preparing`; the ready timeout runs from it. */
   preparedAt: number | null;
   /**
@@ -283,6 +288,10 @@ function validateAttempt(value: unknown): SuccessionAttempt | null {
   if (reason !== "threshold" && reason !== "command") {
     throw corrupt(`unknown succession reason ${JSON.stringify(attempt.reason)}`);
   }
+  const form = attempt.form === undefined ? "managed" : (attempt.form as SuccessionForm);
+  if (form !== "managed" && form !== "plain") {
+    throw corrupt(`unknown succession form ${JSON.stringify(attempt.form)}`);
+  }
   const preparedAt = attempt.preparedAt ?? null;
   if (preparedAt !== null && (typeof preparedAt !== "number" || !Number.isFinite(preparedAt))) {
     throw corrupt("succession preparedAt is invalid");
@@ -352,6 +361,7 @@ function validateAttempt(value: unknown): SuccessionAttempt | null {
     tokenDigest: attempt.tokenDigest as string | null,
     updatedAt: attempt.updatedAt as number,
     reason,
+    form,
     preparedAt,
     briefingAt,
     launchedAt,
@@ -805,6 +815,7 @@ export function issueSuccessionToken(params: {
           tokenDigest,
           updatedAt: io.now(),
           reason: previous?.reason ?? "command",
+          form: previous?.form ?? "managed",
           preparedAt: previous?.preparedAt ?? null,
           briefingAt: previous?.briefingAt ?? null,
           launchedAt: params.launchedAt ?? null,
@@ -1084,6 +1095,8 @@ export function armSuccession(params: {
   chain: string;
   supervisor: SupervisorIdentity;
   reason: "threshold" | "command";
+  /** Brief form fixed for this attempt. */
+  form: SuccessionForm;
   /** Direct registry outcomes: an owed handover settled elsewhere does not block (D26, D32). */
   owedOutcome?: SuccessionOwedLookup;
   io?: CoordinationIo;
@@ -1093,6 +1106,9 @@ export function armSuccession(params: {
   const chain = assertImplementationId(params.chain);
   if (params.reason !== "threshold" && params.reason !== "command") {
     throw invalid(`Unknown succession arm reason ${JSON.stringify(params.reason)}.`);
+  }
+  if (params.form !== "managed" && params.form !== "plain") {
+    throw invalid(`Unknown succession form ${JSON.stringify(params.form)}.`);
   }
   return mutateSuccessionRecord(
     params.coordinationDir,
@@ -1122,6 +1138,7 @@ export function armSuccession(params: {
           tokenDigest: null,
           updatedAt: io.now(),
           reason: params.reason,
+          form: params.form,
           preparedAt: null,
           briefingAt: null,
           launchedAt: null,

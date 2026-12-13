@@ -47,7 +47,7 @@ import { createHarness, type FakeSession, type Harness, type HarnessOptions } fr
 
 const IMPL = "impl-1";
 const OWNER_AGENT = "mp-orchestrator";
-const THRESHOLD = 127_000;
+const THRESHOLD = DEFAULT_SUCCESSION_THRESHOLD_TOKENS;
 
 const harnesses: Harness[] = [];
 
@@ -232,13 +232,13 @@ describe("supervisor succession threshold parsing (stories 3–5)", () => {
       successionThresholdTokensFromEnv(
         value === undefined ? {} : { OMP_SUCCESSION_THRESHOLD_TOKENS: value },
       );
-    assert.equal(DEFAULT_SUCCESSION_THRESHOLD_TOKENS, 127_000);
-    assert.equal(parse(undefined), 127_000, "unset keeps the default");
+    assert.equal(DEFAULT_SUCCESSION_THRESHOLD_TOKENS, 168_000, "the succession default is 168,000");
+    assert.equal(parse(undefined), 168_000, "unset keeps the default");
     assert.equal(parse(""), null, "empty turns succession off");
     assert.equal(parse("   "), null, "whitespace only turns succession off");
     assert.equal(parse("5000"), 5_000, "a positive decimal integer is the threshold");
     for (const invalid of ["0", "-3", "1e5", "abc"]) {
-      assert.equal(parse(invalid), 127_000, `${JSON.stringify(invalid)} keeps the default`);
+      assert.equal(parse(invalid), 168_000, `${JSON.stringify(invalid)} keeps the default`);
     }
   });
 });
@@ -817,7 +817,7 @@ describe("succession core rules (D3)", () => {
     const before = readSuccessionRecord(h.coordinationDir, chain);
     assert.ok(before);
     assert.throws(
-      () => armSuccession({ coordinationDir: h.coordinationDir, chain, supervisor: supervisorB, reason: "threshold" }),
+      () => armSuccession({ coordinationDir: h.coordinationDir, chain, supervisor: supervisorB, reason: "threshold", form: "managed" }),
       isCoordinationError("forbidden"),
     );
     const after = readSuccessionRecord(h.coordinationDir, chain);
@@ -836,6 +836,7 @@ describe("succession core rules (D3)", () => {
           tokenDigest: null,
           updatedAt: Date.now(),
           reason: "threshold",
+          form: "managed",
           preparedAt: null,
           briefingAt: null,
           launchedAt: null,
@@ -851,7 +852,7 @@ describe("succession core rules (D3)", () => {
       const before = readSuccessionRecord(h.coordinationDir, chain);
       assert.ok(before);
       assert.throws(
-        () => armSuccession({ coordinationDir: h.coordinationDir, chain, supervisor: supervisorA, reason: "command" }),
+        () => armSuccession({ coordinationDir: h.coordinationDir, chain, supervisor: supervisorA, reason: "command", form: "managed" }),
         isCoordinationError("conflict"),
         state,
       );
@@ -872,6 +873,7 @@ describe("succession core rules (D3)", () => {
           tokenDigest: null,
           updatedAt: Date.now(),
           reason: "threshold",
+          form: "managed",
           preparedAt: null,
           briefingAt: null,
           launchedAt: null,
@@ -889,6 +891,7 @@ describe("succession core rules (D3)", () => {
         chain,
         supervisor: supervisorA,
         reason: "command",
+        form: "managed",
       });
       assert.equal(armed.succession?.state, "armed", `${state} is replaced`);
       const after = readSuccessionRecord(h.coordinationDir, chain);
