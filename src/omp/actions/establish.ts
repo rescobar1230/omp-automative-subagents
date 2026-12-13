@@ -190,6 +190,25 @@ export function openUnspawnedReservationIds(
   return ids;
 }
 
+/**
+ * Whether this supervisor has an open (ownerless) establishment reservation for
+ * `agent` whose spawn has not been observed yet. The armed succession freeze
+ * lets exactly that spawn through: it clears the reservation's quiet-point
+ * blocker, while any other new work would hold the quiet point.
+ */
+export function hasOpenUnspawnedReservation(
+  ctx: ExtensionContext,
+  coordinationDir: string,
+  agent: string,
+): boolean {
+  for (const { state, reservation } of openReservations(coordinationDir)) {
+    if (reservation.agent !== agent || reservation.spawnObservedAt !== null) continue;
+    if (classifyCaller(ctx, state) !== "supervisor") continue;
+    return true;
+  }
+  return false;
+}
+
 function requiredText(params: Record<string, unknown>, key: string): string {
   const value = params[key];
   if (typeof value !== "string" || !value.trim()) {

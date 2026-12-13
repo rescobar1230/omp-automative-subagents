@@ -189,6 +189,10 @@ function toolCall(session: FakeSession, action: string, extra: Record<string, un
   });
 }
 
+function taskCall(session: FakeSession, input: Record<string, unknown>) {
+  return session.fire("tool_call", { toolName: "task", toolCallId: "tc-task", input });
+}
+
 function backdatePreparedAt(h: Harness, chain: string, preparedForMs: number): void {
   mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => {
     assert.ok(record.succession, "the attempt exists");
@@ -234,9 +238,8 @@ describe("quiet point waiting", () => {
     assert.equal(recordOf(h, main).succession?.state, "preparing");
   });
 
-  test("an open establishment reservation waits and the notice names it (story 9)", async () => {
+  test("an open establishment reservation opened before arming waits, an armed establish is refused, and the notice names it (story 9)", async () => {
     const { h, main } = await setup();
-    await arm(h, main);
     const reserved = await main.callTool("subagent_handover", {
       action: "establish",
       implementation: "impl-2",
@@ -244,6 +247,17 @@ describe("quiet point waiting", () => {
       task: "await the spawn",
     });
     assert.equal(details(reserved).status, "reserved", text(reserved));
+    await arm(h, main);
+    const chain = chainOf(h, main);
+
+    const late = await main.fire("tool_call", {
+      toolName: "subagent_handover",
+      toolCallId: "tc-armed-establish",
+      input: { action: "establish", implementation: "impl-3", agent: "mp-orchestrator", task: "too late" },
+    });
+    assert.equal(late?.block, true, "establish is frozen while armed");
+    assert.ok(late!.reason.includes(chain), late!.reason);
+    assert.match(late!.reason, /armed/);
 
     await main.fire("agent_end", {});
     main.tick();
@@ -256,9 +270,8 @@ describe("quiet point waiting", () => {
     );
   });
 
-  test("a reservation whose task call was issued no longer holds the quiet point (story 9)", async () => {
+  test("a reservation's spawn passes the armed task freeze and then no longer holds the quiet point (story 9)", async () => {
     const { h, main } = await setup();
-    await arm(h, main);
     const reserved = await main.callTool("subagent_handover", {
       action: "establish",
       implementation: "impl-2",
@@ -266,6 +279,15 @@ describe("quiet point waiting", () => {
       task: "await the spawn",
     });
     assert.equal(details(reserved).status, "reserved", text(reserved));
+    await arm(h, main);
+
+    const other = await taskCall(main, { agent: "mp-orchestrator", task: "new work must not start" });
+    assert.equal(other?.block, true, "new work is refused while armed");
+    assert.equal(
+      await taskCall(main, { agent: "mp-worker", task: "await the spawn" }),
+      undefined,
+      "the reserved owner's spawn passes the armed freeze",
+    );
 
     await main.fire("before_subagent_spawn", { agent: "mp-worker" });
     await main.fire("agent_end", {});
@@ -748,6 +770,207 @@ describe("freeze", () => {
     assert.equal(blocked?.block, true);
     assert.ok(blocked!.reason.includes(chain), blocked!.reason);
     assert.match(blocked!.reason, /preparing/);
+  });
+});
+
+describe("armed freeze (story 16)", () => {
+  test("while armed, establish (also a brand-new id), mandate and restart are refused naming the chain and armed (story 16)", async () => {
+    const { h, main } = await setup();
+    await arm(h, main);
+    const chain = chainOf(h, main);
+
+    for (const action of ["establish", "mandate", "restart"] as const) {
+      const blocked = await toolCall(main, action);
+      assert.equal(blocked?.block, true, `${action} is frozen while armed`);
+      assert.ok(blocked!.reason.includes(chain), `${action} names the chain: ${blocked!.reason}`);
+      assert.match(blocked!.reason, /armed/);
+    }
+
+    const fresh = await main.fire("tool_call", {
+      toolName: "subagent_handover",
+      toolCallId: "tc-armed-brand-new",
+      input: { action: "establish", implementation: "brand-new", agent: "mp-orchestrator", task: "x" },
+    });
+    assert.equal(fresh?.block, true, "a brand-new id with no registry is covered");
+    assert.ok(fresh!.reason.includes(chain), fresh!.reason);
+    assert.match(fresh!.reason, /armed/);
+  });
+
+  test("while armed, a task call that starts new work is refused naming the chain and armed (story 16)", async () => {
+    const { h, main } = await setup();
+    await arm(h, main);
+    const chain = chainOf(h, main);
+
+    for (const input of [
+      { agent: "mp-worker", task: "slice" },
+      { task: "no agent names the default agent" },
+      {},
+      { agent: "mp-worker", tasks: [{ agent: "mp-worker", task: "a" }, { agent: "mp-orchestrator", task: "b" }] },
+    ]) {
+      const blocked = await taskCall(main, input);
+      assert.equal(blocked?.block, true, `refused: ${JSON.stringify(input)}`);
+      assert.ok(blocked!.reason.includes(chain), `names the chain: ${blocked!.reason}`);
+      assert.match(blocked!.reason, /armed/);
+    }
+  });
+
+  test("while armed, a task call whose every agent matches a committed owner launch passes (story 16)", async () => {
+    const { h, main } = await setup();
+    const prepared = beginHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: ORCH.implementation,
+      supervisorSessionId: main.sessionId,
+      isSubagentProcess: false,
+    });
+    const handover = prepared.handover!;
+    recordReadyAck({
+      coordinationDir: h.coordinationDir,
+      implementationId: ORCH.implementation,
+      generation: handover.fromGeneration,
+      handoverId: handover.id,
+      checkpoint: "# checkpoint",
+    });
+    commitHandover({
+      coordinationDir: h.coordinationDir,
+      implementationId: ORCH.implementation,
+      supervisorSessionId: main.sessionId,
+      isSubagentProcess: false,
+      handoverId: handover.id,
+      expectedFromGeneration: handover.fromGeneration,
+      toOwner: { ...handover.fromOwner, generation: handover.toGeneration },
+    });
+    await arm(h, main);
+
+    const other = await taskCall(main, { agent: "mp-worker", task: "new work must not start" });
+    assert.equal(other?.block, true, "an agent with no committed launch stays refused");
+    assert.equal(
+      await taskCall(main, { agent: "mp-orchestrator", task: "launch the committed owner" }),
+      undefined,
+      "the committed owner launch passes",
+    );
+  });
+
+  test("while armed, a task call whose every agent matches an open unspawned reservation passes and the reservation still waits (story 16)", async () => {
+    const { h, main } = await setup();
+    const reserved = await main.callTool("subagent_handover", {
+      action: "establish",
+      implementation: "impl-2",
+      agent: "mp-worker",
+      task: "await the spawn",
+    });
+    assert.equal(details(reserved).status, "reserved", text(reserved));
+    await arm(h, main);
+
+    const other = await taskCall(main, { agent: "mp-orchestrator", task: "new work must not start" });
+    assert.equal(other?.block, true, "an agent with no reservation stays refused");
+    assert.equal(
+      await taskCall(main, { agent: "mp-worker", task: "await the spawn" }),
+      undefined,
+      "the reserved owner's spawn passes",
+    );
+
+    await main.fire("agent_end", {});
+    main.tick();
+    assert.equal(recordOf(h, main).succession?.state, "armed", "the reservation holds until its spawn is observed");
+  });
+
+  test("while armed, stop, prepare, cancel, status, reconcile, record, commit, recover and write agent stay open (story 16)", async () => {
+    const { h, main } = await setup();
+    await arm(h, main);
+
+    const frozen = await toolCall(main, "mandate");
+    assert.equal(frozen?.block, true, "the armed freeze is active");
+
+    for (const action of ["stop", "prepare", "cancel", "status", "reconcile", "record", "commit", "recover"] as const) {
+      assert.equal(await toolCall(main, action), undefined, `${action} stays open while armed`);
+    }
+    for (const path of ["agent://WorkerOwner", "agent://Orch"]) {
+      assert.equal(
+        await main.fire("tool_call", {
+          toolName: "write",
+          toolCallId: "tc-armed-write",
+          input: { path, content: "steer the running owner" },
+        }),
+        undefined,
+        `write ${path} stays open while armed`,
+      );
+    }
+  });
+
+  test("the armed task freeze never touches a subagent's task (story 16)", async () => {
+    const { h, main, owners } = await setup();
+    const owner = owners.get(ORCH.implementation)!;
+    await arm(h, main);
+
+    assert.equal((await taskCall(main, { agent: "mp-worker", task: "slice" }))?.block, true, "the main session is frozen");
+    assert.equal(
+      await owner.fire("tool_call", {
+        toolName: "task",
+        toolCallId: "tc-owner-task",
+        input: { agent: "mp-worker", task: "slice" },
+      }),
+      undefined,
+      "the owner dispatches its own workers",
+    );
+  });
+
+  test("a main session without a chain and a preparing attempt both keep dispatch (story 16)", async () => {
+    const bare = await createHarness();
+    harnesses.push(bare);
+    const bareMain = await bare.addSession({ id: MAIN, kind: "main" });
+    assert.equal(await taskCall(bareMain, { agent: "mp-worker", task: "unmanaged" }), undefined, "no chain: unaffected");
+
+    const { h, main } = await setup();
+    await arm(h, main);
+    assert.match((await taskCall(main, { agent: "mp-worker", task: "armed" }))?.reason ?? "", /armed/);
+    await main.fire("agent_end", {});
+    main.tick();
+    assert.equal(recordOf(h, main).succession?.state, "preparing");
+    assert.equal(await taskCall(main, { agent: "mp-worker", task: "slice" }), undefined, "preparing freezes no task");
+  });
+
+  test("a tasks[] batch mixing an exempt entry with new work is refused while armed (story 16)", async () => {
+    const { h, main } = await setup();
+    await main.callTool("subagent_handover", {
+      action: "establish",
+      implementation: "impl-2",
+      agent: "mp-worker",
+      task: "await the spawn",
+    });
+    await arm(h, main);
+    const chain = chainOf(h, main);
+
+    const blocked = await taskCall(main, {
+      tasks: [
+        { agent: "mp-worker", task: "exempt" },
+        { agent: "mp-orchestrator", task: "new work" },
+      ],
+    });
+    assert.equal(blocked?.block, true);
+    assert.ok(blocked!.reason.includes(chain), blocked!.reason);
+    assert.match(blocked!.reason, /armed/);
+  });
+
+  test("a tasks[] entry without an agent inherits the call's agent (story 16)", async () => {
+    const { h, main } = await setup();
+    await main.callTool("subagent_handover", {
+      action: "establish",
+      implementation: "impl-2",
+      agent: "mp-worker",
+      task: "await the spawn",
+    });
+    await arm(h, main);
+
+    assert.equal(
+      await taskCall(main, { agent: "mp-worker", tasks: [{ task: "inherit the exempt agent" }] }),
+      undefined,
+      "the batch entry inherits the exempt agent",
+    );
+    const blocked = await taskCall(main, {
+      agent: "mp-orchestrator",
+      tasks: [{ agent: "mp-worker", task: "exempt" }, { task: "inherits mp-orchestrator" }],
+    });
+    assert.equal(blocked?.block, true, "the entry without an agent inherits the non-exempt agent");
   });
 });
 
