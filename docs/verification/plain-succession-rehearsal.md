@@ -1,4 +1,6 @@
-## Manual check 5b: forced drain, managed (Spec #74, Slice 1)
+# Forced drain rehearsal (issue #74)
+
+Manual check 5b: forced drain, managed (Spec #74, Slice 1).
 
 Date: 2026-12-13. omp 19.4.0, Linux (WSL2), tmux. The supervisors ran interactively in a new tmux session, `drain-5b`, created for this check. The user's `pi-agents` session was not touched. The supervisors, owners and workers ran on `deepseek/deepseek-v4-pro`. omp chose that fallback after warning that the configured default `claude-code/claude-opus-5-5:high` was not found.
 
@@ -15,7 +17,7 @@ Raw evidence is kept outside the repository under `~/.omp/agent/coordination/blu
 
 Two runs were made. In run 1 the supervisor killed the worker and parked the `sleep` in the background, so it did not test the drain. Run 2 fixed both and is the evidence for 5b. Run 1 also shows that the deadline does not fire during an idle wait for a background job; see Findings.
 
-### Result (run 2)
+## Result (run 2)
 
 | 5b clause | Verdict | Observed | Evidence |
 | --- | --- | --- | --- |
@@ -32,7 +34,7 @@ Two runs were made. In run 1 the supervisor killed the worker and parked the `sl
 | Worker finished | 17:25:57.753 Z |
 | `preparing` (`preparedAt`) | 17:25:58.900 Z |
 
-### Run 2 procedure
+## Run 2 procedure
 
 1. A new window started the supervisor with the worktree extension. `OMP_SUCCESSION_THRESHOLD_TOKENS=900000` kept the threshold from arming early.
 2. The supervisor ran `establish` for `drain-5b-2` with `mp-orchestrator`, recorded mandate revision 1, and issued the returned task call once. Owner `ColouredFox` reconciled, dispatched `SleepWorker2`, and waited on it. Its brief forbade stopping the worker.
@@ -40,7 +42,7 @@ Two runs were made. In run 1 the supervisor killed the worker and parked the `sl
 4. An async monitor wrote a record, registry and pane snapshot on every change (`run2/monitor/`).
 5. After `preparing`, succession ran on to `briefing` without help. Observation stopped there, and the tmux session was killed.
 
-### Run 1 (superseded)
+## Run 1 (superseded)
 
 Run 1 used the same setup with `drain-5b-1`, owner `DrainOwner` and worker `SleepWorker`. Arming at 16:43:37.581 Z, the steer and the `task` refusal matched run 2 (`run1/03-armed-steer.txt`, `run1/04-task-refused-sleep-open.txt`, `run1/record-armed.json`). Two things made it unfit for 5b:
 
@@ -49,11 +51,11 @@ Run 1 used the same setup with `drain-5b-1`, owner `DrainOwner` and worker `Slee
 
 The supervisor's last message came at 16:49:59.937 Z, and the session then sat on "Waiting for background job bg_2". From then until 17:24:57 Z, the quiet point kept reporting "the supervisor's turn has not ended", including the 15-minute error notice. No abort came at 30 minutes. When `bg_2` completed at 17:24:57.999 Z, a new turn started. At 17:25:00.736 Z the record gained `drain-abort`, with the notice "has been armed for 41 minutes. Aborting the supervisor's turn; still blocking: waiting for the quiet point: the supervisor's turn has not ended." The attempt reached `preparing` at 17:25:02.663 Z, launched successor pane `%20`, and closed with `kill-pane` (`run1/monitor/transitions.log`, `run1/05-drain-abort-41min.txt`, `run1/record-final.json`).
 
-### Findings
+## Findings
 
-- **Run 1: the deadline did not fire while the turn stayed open during an idle wait.** The supervisor's turn stayed "not ended" for the quiet point. Meanwhile omp waited on a background job, so `ctx.isIdle()` was true, and `abortAtDrainDeadline` returned early. The deadline fired only once the session streamed again, 41 minutes after arming. [INFERENCE] This combination, turn "not ended" while `isIdle()` is true, means the drain deadline cannot release a supervisor parked on a long background wait. The Spec's managed 5b scenario (a foreground `bash sleep`) is not affected. This is reported for the Supervisor to triage, not as a 5b failure. The idle-wait finding is fixed by the D9 amendment on this branch: `successionTurnEnded` treats an idle session as ended.
+- **Run 1: the deadline did not fire while the turn stayed open during an idle wait.** The supervisor's turn stayed "not ended" for the quiet point. Meanwhile omp waited on a background job, so `ctx.isIdle()` was true, and `abortAtDrainDeadline` returned early. The deadline fired only once the session streamed again, 41 minutes after arming. [INFERENCE] This combination, turn "not ended" while `isIdle()` is true, means the drain deadline cannot release a supervisor parked on a long background wait. The Spec's managed 5b scenario (a foreground `bash sleep`) is not affected. This is reported for the Supervisor to triage, not as a 5b failure. The idle-wait finding is fixed on this branch: `successionTurnEnded` treats an idle session as ended.
 
-### Drift
+## Drift
 
 | Run, step | Drift | Disposition |
 | --- | --- | --- |
@@ -65,7 +67,7 @@ The supervisor's last message came at 16:49:59.937 Z, and the session then sat o
 | Run 2, 1 | The supervisor issued the task call with an added `context` (the tool requires one) and an auto name. The task text was unchanged. | Model invocation drift. |
 | Run 2, 4 | The abort landed 1.7 s past 30:00. | Within one 3 s poll tick. |
 
-### Evidence index
+## Evidence index
 
 Under `~/.omp/agent/coordination/blueprint-plain-succession/s1/manual-5b/`:
 
@@ -73,7 +75,7 @@ Under `~/.omp/agent/coordination/blueprint-plain-succession/s1/manual-5b/`:
 - `run2/`: `01-established-worker-running.txt`, `02-armed-steer.txt`, `03-drain-abort.txt` and `04-after-armed.txt` are pane captures. `pane-final.txt` is the full final scrollback. `record-armed.json`, `record-drain-abort.json`, `record-preparing.json` and `record-final.json` (`briefing`) are record snapshots. `implementation-before-arming.json`, `implementation-at-drain-abort.json` and `implementation-worker-finished.json` are registry snapshots. `supervisor-session.jsonl`, `owner-session.jsonl` and `worker-session.jsonl` are the transcripts. `monitor/` holds a per-change record, registry and pane snapshot plus `transitions.log`.
 - `run1/`: the same kinds of files for the superseded run. `05-drain-abort-41min.txt` shows the late abort, and `successor-pane-final.txt` shows the launched successor pane.
 
-### Not covered
+## Not covered
 
 - The threshold path for arming; both runs armed with `/succession`.
 - Run 2 after `briefing`. Observation stopped once `preparing` was reached, as the task allowed. The tmux session, and with it the running scribe, were killed in `briefing`, so run 2's launch, claim and close were not exercised. Run 1 did reach `closed`.

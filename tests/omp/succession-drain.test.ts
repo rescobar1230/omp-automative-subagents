@@ -322,9 +322,27 @@ describe("drain deadline (Spec #74 stories 17, 19)", () => {
       "a streaming resumed session with no turn evidence is still mid-turn and does not prepare",
     );
   });
+
+  test("an idle session past the drain deadline is not aborted while a running worker holds the quiet point (story 17)", async () => {
+    const { h, main, owner } = await setup();
+    const chain = await arm(h, main);
+    const worker = await h.addSession({ id: "Owner.W1", kind: "sub", parent: owner, agentName: "mp-worker" });
+    registerRunningWorker(h, worker);
+
+    main.setIdle(true);
+    backdateArmedAttempt(h, chain, DRAIN_MS);
+    main.tick();
+
+    assert.equal(main.aborts, 0, "an idle session has no streaming turn to abort");
+    assert.ok(
+      !recordOf(h, main).succession?.steps.includes("drain-abort"),
+      "no drain-abort step is recorded",
+    );
+    assert.equal(recordOf(h, main).succession?.state, "armed", "the running worker still holds the quiet point");
+  });
 });
 
-describe("idle supervisor after a continuing agent_end (Spec #74 D9 amendment)", () => {
+describe("idle supervisor after a continuing agent_end (Spec #74 stories 17, 18)", () => {
   test("an idle session counts as ended even after an agent_end that said it will continue (story 17)", async () => {
     // omp sends `willContinue: true` when it parks the turn on a background
     // job. The session is idle while it waits, so there is no turn left for
