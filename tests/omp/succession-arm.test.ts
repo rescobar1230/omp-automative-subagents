@@ -1,5 +1,6 @@
 /**
- * S2-01: arming supervisor succession (stories 2–7, 10, 12, 27).
+ * S2-01: arming supervisor succession (Spec #44 stories 2–7, 10, 12, 27;
+ * Spec #74 stories 15, 18).
  *
  * Seam (user-confirmed): the `tests/omp/harness.ts` fake host. Sessions share
  * one temp coordination directory; context sampling is driven through

@@ -235,14 +235,21 @@ describe("drain deadline (Spec #74 stories 17, 19)", () => {
     reloaded.setIdle(true);
     reloaded.tick();
     assert.equal(reloaded.aborts, 0, "a resumed idle session with an empty turn map is never aborted");
-    assert.equal(recordOf(resumed.h, resumed.main).succession?.state, "armed");
+    assert.equal(
+      recordOf(resumed.h, resumed.main).succession?.state,
+      "preparing",
+      "with no recorded turn outcome, the idle host says the turn has ended",
+    );
 
-    // Contrast: the same resumed attempt, now streaming, is aborted, so the
-    // guard is `isIdle` and not a missing drain abort.
-    reloaded.setIdle(false);
-    reloaded.tick();
-    assert.equal(reloaded.aborts, 1, "a resumed streaming session is aborted");
-    assert.equal(recordOf(resumed.h, resumed.main).succession?.state, "armed");
+    // Contrast: a resumed attempt with no turn evidence that is streaming is
+    // aborted, so the guard is `isIdle` and not a missing drain abort.
+    const streaming = await setup();
+    const streamingChain = await arm(streaming.h, streaming.main);
+    backdateArmedAttempt(streaming.h, streamingChain, DRAIN_MS);
+    const streamingReload = await streaming.h.addSession({ id: "main", kind: "main", instance: 2 });
+    streamingReload.tick();
+    assert.equal(streamingReload.aborts, 1, "a resumed streaming session is aborted");
+    assert.equal(recordOf(streaming.h, streaming.main).succession?.state, "armed");
   });
 
   test("a turn that ended before the deadline is never aborted and prepares as today (story 17)", async () => {
@@ -289,5 +296,78 @@ describe("drain deadline (Spec #74 stories 17, 19)", () => {
 
     assert.equal(main.aborts, 1, "no second abort");
     assert.equal(recordOf(h, main).succession?.state, "preparing");
+  });
+
+  test("after a reload an idle armed supervisor reaches the quiet point and prepares; a streaming resumed one stays armed (stories 17, 18)", async () => {
+    // A reload starts a fresh extension instance, so the turn map is empty and
+    // only the host's idle state says whether a turn is still running.
+    const resumedIdle = await setup();
+    await arm(resumedIdle.h, resumedIdle.main);
+    const idleReload = await resumedIdle.h.addSession({ id: "main", kind: "main", instance: 2 });
+    idleReload.setIdle(true);
+    idleReload.tick();
+    assert.equal(
+      recordOf(resumedIdle.h, resumedIdle.main).succession?.state,
+      "preparing",
+      "an idle resumed session with no turn evidence is quiet and prepares on the next tick",
+    );
+
+    const resumedStreaming = await setup();
+    await arm(resumedStreaming.h, resumedStreaming.main);
+    const streamingReload = await resumedStreaming.h.addSession({ id: "main", kind: "main", instance: 2 });
+    streamingReload.tick();
+    assert.equal(
+      recordOf(resumedStreaming.h, resumedStreaming.main).succession?.state,
+      "armed",
+      "a streaming resumed session with no turn evidence is still mid-turn and does not prepare",
+    );
+  });
+
+  test("an idle session past the drain deadline is not aborted while a running worker holds the quiet point (story 17)", async () => {
+    const { h, main, owner } = await setup();
+    const chain = await arm(h, main);
+    const worker = await h.addSession({ id: "Owner.W1", kind: "sub", parent: owner, agentName: "mp-worker" });
+    registerRunningWorker(h, worker);
+
+    main.setIdle(true);
+    backdateArmedAttempt(h, chain, DRAIN_MS);
+    main.tick();
+
+    assert.equal(main.aborts, 0, "an idle session has no streaming turn to abort");
+    assert.ok(
+      !recordOf(h, main).succession?.steps.includes("drain-abort"),
+      "no drain-abort step is recorded",
+    );
+    assert.equal(recordOf(h, main).succession?.state, "armed", "the running worker still holds the quiet point");
+  });
+});
+
+describe("idle supervisor after a continuing agent_end (Spec #74 stories 17, 18)", () => {
+  test("an idle session counts as ended even after an agent_end that said it will continue (story 17)", async () => {
+    // omp sends `willContinue: true` when it parks the turn on a background
+    // job. The session is idle while it waits, so there is no turn left for
+    // the quiet point to wait on.
+    const resumedIdle = await setup();
+    await arm(resumedIdle.h, resumedIdle.main);
+    await resumedIdle.main.fire("agent_end", { willContinue: true });
+    resumedIdle.main.setIdle(true);
+    resumedIdle.main.tick();
+    assert.equal(
+      recordOf(resumedIdle.h, resumedIdle.main).succession?.state,
+      "preparing",
+      "an idle session has no turn to wait for, whatever the last agent_end said",
+    );
+
+    // Contrast: the same continuing outcome while the session streams stays
+    // not-ended, so a recorded outcome still decides mid-turn.
+    const streaming = await setup();
+    await arm(streaming.h, streaming.main);
+    await streaming.main.fire("agent_end", { willContinue: true });
+    streaming.main.tick();
+    assert.equal(
+      recordOf(streaming.h, streaming.main).succession?.state,
+      "armed",
+      "a streaming session still needs a recorded ended outcome",
+    );
   });
 });

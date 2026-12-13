@@ -1,6 +1,7 @@
 /**
  * S2-02: quiet point, driving the prepare/checkpoint steps, the freeze and the
- * failure path (Spec #44 stories 8, 9, 11, 13, 14, 34, 35, 36, 46).
+ * failure path (Spec #44 stories 8, 9, 11, 13, 14, 34, 35, 36, 46; Spec #74
+ * story 16).
  *
  * Seam (user-confirmed): the `tests/omp/harness.ts` fake host. Registries,
  * workers, stops and handover journals are built through `src/core`; the arming
