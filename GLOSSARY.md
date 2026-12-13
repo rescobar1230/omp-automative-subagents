@@ -33,8 +33,12 @@ One main session's tenure as supervisor, numbered from 1 within its supervisor c
 _Avoid_: generation, epoch
 
 **Supervisor chain**:
-The line of terms that hold supervisor authority over a set of implementations, recorded in one succession record.
+The line of terms that hold supervisor authority over a set of implementations, possibly empty (a plain session), recorded in one succession record.
 _Avoid_: lineage, epoch
+
+**Plain session**:
+A main session that supervises no implementation and arms succession only when started with `OMP_SUCCESSION_PLAIN=1`; its attempts carry the plain brief form.
+_Avoid_: solo session, standalone supervisor
 
 **Succession brief**:
 The document a fresh supervisor reads to take up the work of the supervisor it replaces.

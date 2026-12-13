@@ -19,12 +19,14 @@
  * `briefing`. A `preparing` attempt whose owners do not acknowledge within
  * `SUCCESSION_READY_TIMEOUT_MS` of `preparedAt` takes the failure path.
  *
- * In `briefing` the driver writes one implementation snapshot per supervised
- * registry and sends the old supervisor the single `task` call that launches
- * the succession scribe. Once the scribe's task call was observed, a brief
- * carrying the five required sections moves the attempt to `launching`; a
- * missing section, a missing brief after `SUCCESSION_SCRIBE_TIMEOUT_MS`, or a
- * scribe that ends early takes the same failure path as `preparing`.
+ * In `briefing` the driver writes the attempt form's inputs — one
+ * implementation snapshot per supervised registry for a managed attempt, none
+ * for a plain one — and sends the old supervisor the single `task` call that
+ * launches the succession scribe. Once the scribe's task call was observed, a
+ * brief carrying that form's required sections (the managed sections, or the
+ * plain Checkpoint headings) moves the attempt to `launching`; a missing
+ * section, a missing brief after `SUCCESSION_SCRIBE_TIMEOUT_MS`, or a scribe
+ * that ends early takes the same failure path as `preparing`.
  *
  * In `launching` the driver issues the token and opens the fresh supervisor's
  * tmux pane (no tmux or no model fails first, before any token exists). The new
@@ -56,6 +58,7 @@ import {
   successionAttemptIdentity,
   type SuccessionAttempt,
   type SuccessionAttemptIdentity,
+  type SuccessionForm,
   type SuccessionRecord,
   type SuccessionState,
 } from "../core/succession.ts";
@@ -196,7 +199,21 @@ function scribeTaskCall(
   term: number,
   record: SuccessionRecord,
   states: ImplementationState[],
+  form: SuccessionForm,
+  cwd: string,
 ): { agent: string; task: string } {
+  if (form === "plain") {
+    return {
+      agent: "succession-scribe",
+      task: [
+        `Write the succession brief for chain "${chain}", term ${term}.`,
+        "Brief form: checkpoint",
+        `Brief path: ${briefPath(coordinationDir, chain, term)}`,
+        `Supervisor session file: ${record.current.sessionFile ?? "none"}`,
+        `Working directory: ${cwd}`,
+      ].join("\n"),
+    };
+  }
   const checkpoints = states.flatMap((state) => {
     const path = implementationCheckpointPath(state);
     return path ? [`- ${state.implementationId}: ${path}`] : [];
@@ -247,7 +264,15 @@ function enterBriefing(
     return;
   }
   if (!markStep(runtime.coordinationDir, chain, "scribe", "briefing")) return;
-  const taskCall = scribeTaskCall(runtime.coordinationDir, chain, attempt.fromTerm, record, states);
+  const taskCall = scribeTaskCall(
+    runtime.coordinationDir,
+    chain,
+    attempt.fromTerm,
+    record,
+    states,
+    attempt.form,
+    ctx.cwd,
+  );
   try {
     sendFollowUp(
       runtime,
@@ -340,6 +365,7 @@ function launchSuccessor(
     firstPrompt: firstPrompt({
       briefPath: briefPath(runtime.coordinationDir, chain, attempt.fromTerm),
       token: issued.token,
+      form: attempt.form,
     }),
   });
   void runtime
@@ -384,10 +410,11 @@ function launchSuccessor(
 
 /**
  * Briefing: after the scribe's task call was observed, a present brief must
- * carry exactly the five sections (→ launching) or the attempt fails naming the
- * problem. A missing brief past the 600 s deadline takes the failure path, and
- * so does an attempt that never observed a scribe task call within 600 s of
- * entering briefing (D28).
+ * carry exactly the required sections of the attempt's form — the five managed
+ * sections or the eleven Checkpoint sections (→ launching) — or the attempt
+ * fails naming the problem. A missing brief past the 600 s deadline takes the
+ * failure path, and so does an attempt that never observed a scribe task call
+ * within 600 s of entering briefing (D28).
  */
 function advanceBriefing(
   ctx: ExtensionContext,
@@ -422,7 +449,7 @@ function advanceBriefing(
 
   const path = briefPath(runtime.coordinationDir, chain, attempt.fromTerm);
   if (existsSync(path)) {
-    const check = checkBrief(readFileSync(path, "utf8"));
+    const check = checkBrief(readFileSync(path, "utf8"), attempt.form);
     if (check.ok) {
       launchSuccessor(ctx, runtime, chain, attempt, states);
       return;

@@ -125,6 +125,29 @@ export interface FakeSession {
   readonly aborts: number;
 }
 
+/**
+ * The `task {...}` calls a session's model-facing follow-ups carried, parsed as
+ * `{ agent, task }`. Succession tests use it to assert the scribe call.
+ */
+export function scribeTaskCalls(session: FakeSession): { agent: string; task: string }[] {
+  const calls: { agent: string; task: string }[] = [];
+  for (const sent of session.sent) {
+    if (sent.options?.deliverAs !== "followUp" || sent.options?.triggerTurn !== true) continue;
+    for (const match of sent.message.content.matchAll(/^task (\{.*\})$/gm)) {
+      const parsed = JSON.parse(match[1]!) as { agent?: unknown; task?: unknown };
+      if (parsed.agent === "succession-scribe" && typeof parsed.task === "string") {
+        calls.push({ agent: "succession-scribe", task: parsed.task });
+      }
+    }
+  }
+  return calls;
+}
+
+/** A brief body: one `## <section>` block per required section, in order. */
+export function sectionMarkdown(sections: readonly string[]): string {
+  return sections.map((section) => `## ${section}\n\n${section} content.`).join("\n\n");
+}
+
 export interface HarnessOptions {
   /** Overrides the automatic-handover allowlist (createExtension defaults to its constant). */
   automaticHandoverAgents?: readonly string[];
@@ -132,8 +155,16 @@ export interface HarnessOptions {
   handoverThresholdTokens?: number;
   /** Overrides the supervisor-succession threshold; null turns succession off. */
   successionThresholdTokens?: number | null;
+  /** Overrides the plain-session opt-in (defaults to false). */
+  successionPlain?: boolean;
   /** Agents directory the succession watch reads (defaults to a temp dir under the harness root). */
   agentsDir?: string;
+  /**
+   * Factory for the main-thread module; defaults to `createExtension` with the
+   * options above. The production default export reads `process.env` and
+   * ignores those options, so only a test of that entry passes it.
+   */
+  factory?: ExtensionFactory;
 }
 
 export interface Harness {
@@ -159,11 +190,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     automaticHandoverAgents: options.automaticHandoverAgents,
     handoverThresholdTokens: options.handoverThresholdTokens,
     successionThresholdTokens: options.successionThresholdTokens,
+    successionPlain: options.successionPlain,
     agentsDir,
   };
   const workerThreadFactory = await loadWorkerThreadFactory(2);
+  const primaryFactory = options.factory ?? createExtension(extensionOptions);
   const modules: Record<1 | 2, ExtensionFactory> = {
-    1: createExtension(extensionOptions),
+    1: primaryFactory,
     2: workerThreadFactory(extensionOptions),
   };
   // A third separately evaluated module gives a second reload a genuinely

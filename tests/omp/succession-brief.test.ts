@@ -9,7 +9,7 @@
  * through `mutateSuccessionRecord`, as the ready-timeout tests do.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative, dirname } from "node:path";
 import { afterEach, describe, test } from "node:test";
 
@@ -22,15 +22,19 @@ import {
   type ImplementationState,
 } from "../../src/core/coordination.ts";
 import {
+  armSuccession,
+  createChain,
   findChainForSession,
   mutateSuccessionRecord,
   readSuccessionRecord,
   successionTermDir,
   type SuccessionRecord,
 } from "../../src/core/succession.ts";
+import { DEFAULT_SUCCESSION_THRESHOLD_TOKENS } from "../../src/omp/extension.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
 import {
   BRIEF_SECTIONS,
+  CHECKPOINT_BRIEF_SECTIONS,
   briefPath,
   checkBrief,
   snapshotDir,
@@ -38,11 +42,11 @@ import {
 } from "../../src/omp/succession-brief.ts";
 import { successionScribePath } from "../../src/omp/hooks/succession-watch.ts";
 import { scribeTimedOut } from "../../src/omp/succession-run.ts";
-import { createHarness, type FakeSession, type Harness } from "./harness.ts";
+import { createHarness, scribeTaskCalls, sectionMarkdown, type FakeSession, type Harness } from "./harness.ts";
 
 const SCRIBE_AGENT = "succession-scribe";
 const MAIN = "main";
-const THRESHOLD = 127_000;
+const THRESHOLD = DEFAULT_SUCCESSION_THRESHOLD_TOKENS;
 
 interface OwnerSpec {
   implementation: string;
@@ -126,35 +130,12 @@ function registry(h: Harness, implementation: string): ImplementationState {
   return state;
 }
 
-function followUps(session: FakeSession) {
-  return session.sent.filter(
-    (sent) => sent.options?.deliverAs === "followUp" && sent.options?.triggerTurn === true,
-  );
-}
-
 function text(result: ToolResult): string {
   return result.content.map((entry) => entry.text).join("\n");
 }
 
 function details(result: ToolResult): Record<string, any> {
   return (result.details ?? {}) as Record<string, any>;
-}
-
-function briefMarkdown(sections: readonly string[] = BRIEF_SECTIONS): string {
-  return sections.map((section) => `## ${section}\n\n${section} content.`).join("\n\n");
-}
-
-function scribeTaskCalls(session: FakeSession): { agent: string; task: string }[] {
-  const calls: { agent: string; task: string }[] = [];
-  for (const sent of followUps(session)) {
-    for (const match of sent.message.content.matchAll(/^task (\{.*\})$/gm)) {
-      const parsed = JSON.parse(match[1]!) as { agent?: unknown; task?: unknown };
-      if (parsed.agent === SCRIBE_AGENT && typeof parsed.task === "string") {
-        calls.push({ agent: SCRIBE_AGENT, task: parsed.task });
-      }
-    }
-  }
-  return calls;
 }
 
 function backdateScribe(h: Harness, chain: string, elapsedMs: number): void {
@@ -240,32 +221,64 @@ async function spawnScribe(h: Harness, main: FakeSession, id = "Scribe"): Promis
   return h.addSession({ id: `${MAIN}.${id}`, kind: "sub", parent: main, agentName: SCRIBE_AGENT });
 }
 
+/**
+ * Seed a plain attempt through core for a main session with no registry
+ * (ticket #82): `createChain` then `armSuccession` with the plain form. Ticket
+ * #81 owns the user-facing way to pick the form, so this bypass is the test
+ * seam.
+ */
+function seedPlainAttempt(h: Harness, main: FakeSession): string {
+  const supervisor = { sessionId: main.sessionId, sessionFile: main.sessionFile };
+  const chain = createChain({ coordinationDir: h.coordinationDir, supervisor }).chain;
+  armSuccession({
+    coordinationDir: h.coordinationDir,
+    chain,
+    supervisor,
+    reason: "command",
+    form: "plain",
+  });
+  return chain;
+}
+
+/**
+ * Drive a registry-less plain attempt from armed to briefing. With zero
+ * targets the first tick moves straight from armed to briefing, so no
+ * intermediate `preparing` state is asserted.
+ */
+async function drivePlainToBriefing(h: Harness, main: FakeSession): Promise<string> {
+  const chain = seedPlainAttempt(h, main);
+  await main.fire("agent_end", {});
+  main.tick();
+  assert.equal(recordOf(h, main).succession?.state, "briefing");
+  return chain;
+}
+
 function toolCall(session: FakeSession, toolName: string, input: Record<string, unknown>) {
   return session.fire("tool_call", { toolName, toolCallId: `tc-${toolName}`, input });
 }
 
 describe("brief section check (story 24)", () => {
   test("checkBrief accepts the five sections in order and names each one that is missing", () => {
-    assert.deepEqual(checkBrief(briefMarkdown()), { ok: true });
+    assert.deepEqual(checkBrief(sectionMarkdown(BRIEF_SECTIONS), "managed"), { ok: true });
     for (const missing of BRIEF_SECTIONS) {
       const without = BRIEF_SECTIONS.filter((section) => section !== missing);
-      assert.deepEqual(checkBrief(briefMarkdown(without)), { ok: false, missing: [missing] }, missing);
+      assert.deepEqual(checkBrief(sectionMarkdown(without), "managed"), { ok: false, missing: [missing] }, missing);
     }
     const reordered = [...BRIEF_SECTIONS];
     [reordered[0], reordered[1]] = [reordered[1]!, reordered[0]!];
-    assert.deepEqual(checkBrief(briefMarkdown(reordered)), { ok: false, missing: [BRIEF_SECTIONS[1]] });
+    assert.deepEqual(checkBrief(sectionMarkdown(reordered), "managed"), { ok: false, missing: [BRIEF_SECTIONS[1]] });
     assert.deepEqual(
-      checkBrief(`# Title\n\n${briefMarkdown()}\n\n## Extra\n\nignored`),
+      checkBrief(`# Title\n\n${sectionMarkdown(BRIEF_SECTIONS)}\n\n## Extra\n\nignored`, "managed"),
       { ok: false, missing: [], unexpected: ["extra"] },
       "no other ## heading is accepted",
     );
     assert.deepEqual(
-      checkBrief(`${briefMarkdown()}\n\n### Note\n\nignored`),
+      checkBrief(`${sectionMarkdown(BRIEF_SECTIONS)}\n\n### Note\n\nignored`, "managed"),
       { ok: true },
       "a deeper heading is not a brief section",
     );
     const caseFolded = BRIEF_SECTIONS.map((section) => `##   ${section.toLowerCase()}   `).join("\n");
-    assert.deepEqual(checkBrief(caseFolded), { ok: true });
+    assert.deepEqual(checkBrief(caseFolded, "managed"), { ok: true });
   });
 
   test("writeImplementationSnapshots overwrites and removes only stale snapshots in the term directory (story 20)", async () => {
@@ -299,6 +312,239 @@ describe("brief section check (story 24)", () => {
     assert.equal(existsSync(join(implDir, "impl-2.md")), false, "the stale snapshot is removed");
     assert.match(readFileSync(join(implDir, "impl-1.md"), "utf8"), /fresh status/);
     assert.equal(readFileSync(unrelated, "utf8"), "keep me", "nothing outside the implementations directory is deleted");
+  });
+});
+
+describe("checkpoint-form brief check (stories 7, 9)", () => {
+  test("a plain brief accepts exactly the Checkpoint headings, case- and whitespace-insensitively", () => {
+    assert.deepEqual(CHECKPOINT_BRIEF_SECTIONS, [
+      "What exists now",
+      "What changed",
+      "What we learned",
+      "Corrections",
+      "Spend",
+      "Time",
+      "ETA was / now",
+      "Acceptance check",
+      "Decisions made",
+      "Questions for you",
+      "Next Stage",
+    ]);
+    assert.deepEqual(checkBrief(sectionMarkdown(CHECKPOINT_BRIEF_SECTIONS), "plain"), { ok: true });
+    const folded = CHECKPOINT_BRIEF_SECTIONS.map((section) => `##   ${section.toLowerCase()}   `).join("\n");
+    assert.deepEqual(checkBrief(folded, "plain"), { ok: true }, "case and outer whitespace are ignored");
+    const spaced = CHECKPOINT_BRIEF_SECTIONS.map((section) => `##  ${section.replace(/ /g, "   ")}  `).join("\n");
+    assert.deepEqual(checkBrief(spaced, "plain"), { ok: true }, "inner whitespace is collapsed");
+    assert.deepEqual(
+      checkBrief(`# Title\n\n${sectionMarkdown(CHECKPOINT_BRIEF_SECTIONS)}\n\n### Note`, "plain"),
+      { ok: true },
+      "deeper and shallower headings are not sections",
+    );
+  });
+
+  test("a plain brief rejects the GRILL spelling `ETA was-now`", () => {
+    const wrong = sectionMarkdown(CHECKPOINT_BRIEF_SECTIONS).replace("## ETA was / now", "## ETA was-now");
+    assert.deepEqual(checkBrief(wrong, "plain"), {
+      ok: false,
+      missing: ["ETA was / now"],
+      unexpected: ["eta was-now"],
+    });
+  });
+
+  test("a plain brief names each single missing heading and the section a reorder displaces", () => {
+    for (const missing of CHECKPOINT_BRIEF_SECTIONS) {
+      const without = CHECKPOINT_BRIEF_SECTIONS.filter((section) => section !== missing);
+      assert.deepEqual(
+        checkBrief(sectionMarkdown(without), "plain"),
+        { ok: false, missing: [missing] },
+        missing,
+      );
+    }
+    const reordered = [...CHECKPOINT_BRIEF_SECTIONS];
+    [reordered[0], reordered[1]] = [reordered[1]!, reordered[0]!];
+    assert.deepEqual(checkBrief(sectionMarkdown(reordered), "plain"), {
+      ok: false,
+      missing: [CHECKPOINT_BRIEF_SECTIONS[1]],
+    });
+  });
+
+  test("a plain brief reports an extra or repeated ## heading as unexpected", () => {
+    assert.deepEqual(checkBrief(`${sectionMarkdown(CHECKPOINT_BRIEF_SECTIONS)}\n\n## Extra`, "plain"), {
+      ok: false,
+      missing: [],
+      unexpected: ["extra"],
+    });
+    assert.deepEqual(checkBrief(`${sectionMarkdown(CHECKPOINT_BRIEF_SECTIONS)}\n\n## Spend`, "plain"), {
+      ok: false,
+      missing: [],
+      unexpected: ["spend", "spend"],
+    });
+  });
+
+  test("the managed and Checkpoint forms reject each other's headings", () => {
+    assert.deepEqual(checkBrief(sectionMarkdown(BRIEF_SECTIONS), "plain"), {
+      ok: false,
+      missing: CHECKPOINT_BRIEF_SECTIONS,
+      unexpected: BRIEF_SECTIONS.map((section) => section.toLowerCase()),
+    });
+    assert.deepEqual(checkBrief(sectionMarkdown(CHECKPOINT_BRIEF_SECTIONS), "managed"), {
+      ok: false,
+      missing: BRIEF_SECTIONS,
+      unexpected: CHECKPOINT_BRIEF_SECTIONS.map((section) => section.toLowerCase()),
+    });
+  });
+});
+
+describe("plain attempt briefing (stories 8, 9)", () => {
+  test("a plain attempt sends the five-line Checkpoint scribe task with no snapshot or checkpoint line", async () => {
+    const h = await createHarness();
+    harnesses.push(h);
+    installScribe(h);
+    const main = await h.addSession({ id: MAIN, kind: "main" });
+    const chain = await drivePlainToBriefing(h, main);
+    const stale = briefPath(h.coordinationDir, chain, 1);
+    mkdirSync(dirname(stale), { recursive: true });
+    writeFileSync(stale, "stale managed brief");
+
+    main.tick();
+
+    const attempt = recordOf(h, main).succession;
+    assert.equal(attempt?.form, "plain");
+    assert.equal(attempt?.steps.includes("scribe"), true, "the scribe step marker precedes the call");
+    const calls = scribeTaskCalls(main);
+    assert.equal(calls.length, 1, "one scribe task call");
+    assert.equal(
+      calls[0]!.task,
+      [
+        `Write the succession brief for chain "${chain}", term 1.`,
+        "Brief form: checkpoint",
+        `Brief path: ${briefPath(h.coordinationDir, chain, 1)}`,
+        `Supervisor session file: ${main.sessionFile}`,
+        `Working directory: ${h.root}`,
+      ].join("\n"),
+    );
+    assert.ok(!calls[0]!.task.includes("Snapshot directory:"), "no snapshot line");
+    assert.ok(!calls[0]!.task.includes("Owner checkpoints:"), "no owner checkpoint line");
+    assert.equal(existsSync(stale), false, "the stale brief is removed before the task");
+    const snapshots = snapshotDir(h.coordinationDir, chain, 1);
+    assert.ok(existsSync(snapshots), "the snapshot directory is written for both forms");
+    assert.deepEqual(readdirSync(snapshots), [], "a plain attempt has no implementation snapshots");
+
+    main.tick();
+    assert.equal(scribeTaskCalls(main).length, 1, "the task is sent once per attempt");
+  });
+
+  test("a plain brief missing a Checkpoint heading fails at the launch tick naming it", async () => {
+    const h = await createHarness();
+    harnesses.push(h);
+    installScribe(h);
+    const main = await h.addSession({ id: MAIN, kind: "main" });
+    const chain = await drivePlainToBriefing(h, main);
+    main.tick();
+    await spawnScribe(h, main);
+    const withoutTime = CHECKPOINT_BRIEF_SECTIONS.filter((section) => section !== "Time");
+    writeFileSync(briefPath(h.coordinationDir, chain, 1), sectionMarkdown(withoutTime));
+
+    main.tick();
+
+    const failed = recordOf(h, main).succession;
+    assert.equal(failed?.state, "failed");
+    assert.match(failed?.failure ?? "", /missing required section\(s\): Time/);
+    const errors = main.notifies.filter((notice) => notice.type === "error");
+    assert.equal(errors.length, 1);
+    assert.match(errors[0]!.message, /Time/);
+    assert.equal(failed?.tokenDigest, null, "no token is issued");
+    assert.equal(failed?.pane, null, "no pane is recorded");
+    assert.deepEqual(
+      main.execCalls.filter((call) => call.command === "tmux"),
+      [],
+      "no tmux command runs",
+    );
+  });
+
+  test("a plain brief with an extra ## heading fails naming it as unexpected", async () => {
+    const h = await createHarness();
+    harnesses.push(h);
+    installScribe(h);
+    const main = await h.addSession({ id: MAIN, kind: "main" });
+    const chain = await drivePlainToBriefing(h, main);
+    main.tick();
+    await spawnScribe(h, main);
+    writeFileSync(briefPath(h.coordinationDir, chain, 1), `${sectionMarkdown(CHECKPOINT_BRIEF_SECTIONS)}\n\n## Extras`);
+
+    main.tick();
+
+    const failed = recordOf(h, main).succession;
+    assert.equal(failed?.state, "failed");
+    assert.match(failed?.failure ?? "", /unexpected heading\(s\): extras/);
+    assert.equal(failed?.tokenDigest, null);
+    assert.deepEqual(
+      main.execCalls.filter((call) => call.command === "tmux"),
+      [],
+    );
+  });
+
+  test("a correct plain brief moves the attempt to launching", async () => {
+    const savedTmux = process.env.TMUX;
+    const savedPane = process.env.TMUX_PANE;
+    process.env.TMUX = "/tmp/tmux-test/default,1,0";
+    process.env.TMUX_PANE = "%1";
+    try {
+      const h = await createHarness();
+      harnesses.push(h);
+      installScribe(h);
+      const main = await h.addSession({ id: MAIN, kind: "main" });
+      const chain = await drivePlainToBriefing(h, main);
+      main.tick();
+      await spawnScribe(h, main);
+      writeFileSync(briefPath(h.coordinationDir, chain, 1), sectionMarkdown(CHECKPOINT_BRIEF_SECTIONS));
+
+      main.setCurrentModel({ provider: "deepseek", id: "flash" });
+      main.queueExecResult({ stdout: "%9\n", stderr: "", code: 0, killed: false });
+      main.tick();
+      assert.equal(recordOf(h, main).succession?.state, "launching");
+    } finally {
+      if (savedTmux === undefined) delete process.env.TMUX;
+      else process.env.TMUX = savedTmux;
+      if (savedPane === undefined) delete process.env.TMUX_PANE;
+      else process.env.TMUX_PANE = savedPane;
+    }
+  });
+
+  test("a completed scribe with a valid plain brief keeps the attempt in briefing", async () => {
+    const h = await createHarness();
+    harnesses.push(h);
+    installScribe(h);
+    const main = await h.addSession({ id: MAIN, kind: "main" });
+    const chain = await drivePlainToBriefing(h, main);
+    main.tick();
+    const scribe = await spawnScribe(h, main);
+    writeFileSync(briefPath(h.coordinationDir, chain, 1), sectionMarkdown(CHECKPOINT_BRIEF_SECTIONS));
+
+    h.emitLifecycle(scribe, "completed");
+    await Promise.resolve();
+
+    const attempt = recordOf(h, main).succession;
+    assert.equal(attempt?.state, "briefing");
+    assert.equal(attempt?.failure, null, "a valid Checkpoint brief writes no failure");
+  });
+
+  test("a completed scribe without a valid Checkpoint brief takes the failure path", async () => {
+    const h = await createHarness();
+    harnesses.push(h);
+    installScribe(h);
+    const main = await h.addSession({ id: MAIN, kind: "main" });
+    const chain = await drivePlainToBriefing(h, main);
+    main.tick();
+    const scribe = await spawnScribe(h, main);
+    writeFileSync(briefPath(h.coordinationDir, chain, 1), sectionMarkdown(BRIEF_SECTIONS));
+
+    h.emitLifecycle(scribe, "completed");
+    await Promise.resolve();
+
+    const failed = recordOf(h, main).succession;
+    assert.equal(failed?.state, "failed");
+    assert.match(failed?.failure ?? "", /completed/);
   });
 });
 
@@ -411,9 +657,9 @@ describe("the bound scribe's write fence (story 18)", () => {
     for (const toolName of ["read", "grep", "glob", "wait"]) {
       assert.equal(await toolCall(scribe, toolName, { path: brief }), undefined, `${toolName} is allowed`);
     }
-    assert.equal(await toolCall(scribe, "write", { path: brief, content: briefMarkdown() }), undefined);
+    assert.equal(await toolCall(scribe, "write", { path: brief, content: sectionMarkdown(BRIEF_SECTIONS) }), undefined);
     assert.equal(
-      await toolCall(scribe, "write", { path: relative(h.root, brief), content: briefMarkdown() }),
+      await toolCall(scribe, "write", { path: relative(h.root, brief), content: sectionMarkdown(BRIEF_SECTIONS) }),
       undefined,
       "a relative path that resolves to the brief is allowed",
     );
@@ -504,7 +750,7 @@ describe("the brief check drives the attempt (stories 19–24)", () => {
       const { h, main, owners } = await setup();
       const { chain } = await reachBriefing(h, main, owners);
       await spawnScribe(h, main);
-      writeFileSync(briefPath(h.coordinationDir, chain, 1), briefMarkdown());
+      writeFileSync(briefPath(h.coordinationDir, chain, 1), sectionMarkdown(BRIEF_SECTIONS));
 
       main.setCurrentModel({ provider: "deepseek", id: "flash" });
       main.queueExecResult({ stdout: "%9\n", stderr: "", code: 0, killed: false });
@@ -525,7 +771,7 @@ describe("the brief check drives the attempt (stories 19–24)", () => {
     await spawnScribe(h, main);
     const brief = briefPath(h.coordinationDir, chain, 1);
     const withoutNextStep = BRIEF_SECTIONS.filter((section) => section !== "Next step");
-    writeFileSync(brief, briefMarkdown(withoutNextStep));
+    writeFileSync(brief, sectionMarkdown(withoutNextStep));
 
     main.tick();
     assert.equal(recordOf(h, main).succession?.state, "failed");
@@ -552,7 +798,7 @@ describe("the brief check drives the attempt (stories 19–24)", () => {
     const { chain } = await reachBriefing(h, main, owners);
     await spawnScribe(h, main);
     const withoutNextStep = BRIEF_SECTIONS.filter((section) => section !== "Next step");
-    writeFileSync(briefPath(h.coordinationDir, chain, 1), briefMarkdown(withoutNextStep));
+    writeFileSync(briefPath(h.coordinationDir, chain, 1), sectionMarkdown(withoutNextStep));
 
     main.tick();
     const failed = recordOf(h, main).succession;
@@ -672,7 +918,7 @@ describe("scribe timeout and lifecycle (story 34)", () => {
     const { h, main, owners } = await setup();
     const { chain } = await reachBriefing(h, main, owners);
     const scribe = await spawnScribe(h, main);
-    writeFileSync(briefPath(h.coordinationDir, chain, 1), briefMarkdown(BRIEF_SECTIONS.slice(0, 3)));
+    writeFileSync(briefPath(h.coordinationDir, chain, 1), sectionMarkdown(BRIEF_SECTIONS.slice(0, 3)));
 
     h.emitLifecycle(scribe, "completed");
     await Promise.resolve();
