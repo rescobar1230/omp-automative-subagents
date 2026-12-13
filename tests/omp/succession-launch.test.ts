@@ -120,9 +120,9 @@ function launchedPrompt(session: FakeSession): string {
 
 function launchedToken(session: FakeSession): string {
   const prompt = launchedPrompt(session);
-  const command = /subagent_claim_succession (?:\{"token":"([^"]+)"\}|--token ([^`]+))/.exec(prompt);
+  const command = /subagent_claim_succession --token ([^`]+)/.exec(prompt);
   assert.ok(command, "the first prompt tells the new session how to claim its token");
-  return (command[1] ?? command[2])!;
+  return command[1]!;
 }
 
 function markOwnerSettled(owner: FakeSession): void {
@@ -421,7 +421,7 @@ describe("launch failure paths (stories 32, 33, 34)", () => {
     main.tick();
     await flush();
 
-    const token = /subagent_claim_succession \{"token":"([^"]+)"\}/.exec(argv.at(-1) ?? "")?.[1];
+    const token = /subagent_claim_succession --token ([^`]+)/.exec(argv.at(-1) ?? "")?.[1];
     assert.ok(token, "the rejected argv carried the token");
     const failed = recordOf(h, chain).succession;
     assert.equal(failed?.state, "failed");
@@ -657,7 +657,7 @@ describe("launch failure paths (stories 32, 33, 34)", () => {
       });
     };
     main.tick();
-    const token = /subagent_claim_succession \{"token":"([^"]+)"\}/.exec(argv.at(-1) ?? "")?.[1];
+    const token = /subagent_claim_succession --token ([^`]+)/.exec(argv.at(-1) ?? "")?.[1];
     assert.ok(token, "the pending split-window carried the token");
     const claimant = await h.addSession({ id: "main-b", kind: "main" });
     const claimed = await claimant.callTool("subagent_claim_succession", { token });
@@ -994,10 +994,10 @@ describe("the first prompt of the fresh session (stories 11, 14)", () => {
     assert.equal(/implementation/i.test(prompt), false, prompt);
   });
 
-  test("managed: returns today's text byte for byte (story 11)", () => {
+  test("managed: claims with --token as supervisor and reconciles the brief (story 11)", () => {
     const expected =
       "You are the next supervisor of this omp run, launched in a fresh tmux pane. " +
-      `First call ${CLAIM} to take over supervisor authority. ` +
+      `First call \`subagent_claim_succession --token ${TOKEN}\` to take over supervisor authority. ` +
       `Then read the succession brief at ${BRIEF} and reconcile it before dispatching further work. ` +
       "Do not act as supervisor before the claim succeeds. " +
       "Do not ask the user anything while an implementation still runs: decide open choices yourself, and hold owed approvals until work is stopped, just before merge.";
