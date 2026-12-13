@@ -274,6 +274,14 @@ describe("the plain chain across two terms (stories 1, 7, 8, 11, 12, 13, 14)", (
     assert.equal(claimed.current.term, 2);
     assert.equal(claimed.current.sessionId, successor.sessionId);
 
+    // The superseded session must stay silent for the rest of the run, so the
+    // capture starts before its first post-claim tick. `afterEach` restores it
+    // if an assertion below throws.
+    const logged: string[] = [];
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map((arg) => String(arg)).join(" "));
+    };
+
     // The term-1 pane dies while `$TMUX_PANE` still names it, once; the
     // durable marker suppresses a later tick on the same attempt.
     main.tick();
@@ -299,6 +307,25 @@ describe("the plain chain across two terms (stories 1, 7, 8, 11, 12, 13, 14)", (
     assert.equal(second?.state, "armed");
     assert.equal(second?.fromTerm, 2, "the successor succeeds the term it claimed");
     assert.equal(second?.form, "plain");
+
+    // While the successor's attempt is in progress, the superseded term-1
+    // session ticks and fires turn_end over the threshold: it writes no attempt
+    // and runs no pane kill for the successor's attempt.
+    const armedRevision = recordOf(h, chain).revision;
+    setContext(main);
+    await main.fire("turn_end", {});
+    main.tick();
+    const afterSuperseded = recordOf(h, chain);
+    assert.equal(afterSuperseded.revision, armedRevision, "the superseded session writes nothing during term 2");
+    assert.equal(afterSuperseded.succession?.state, "armed", "the successor's attempt is untouched");
+    assert.equal(afterSuperseded.succession?.fromTerm, 2);
+    assert.equal(afterSuperseded.current.sessionId, successor.sessionId);
+    assert.equal(
+      main.execCalls.filter((entry) => entry.args[0] === "kill-pane").length,
+      1,
+      "no pane kill for the successor's in-progress attempt",
+    );
+
     await successor.fire("agent_end", {});
     successor.tick();
     assert.equal(recordOf(h, chain).succession?.state, "briefing");
@@ -313,23 +340,17 @@ describe("the plain chain across two terms (stories 1, 7, 8, 11, 12, 13, 14)", (
     assert.equal(closed.current.term, 3);
     assert.equal(closed.current.sessionId, final.sessionId);
 
-    // Story 14: the superseded term-1 session keeps firing turn_end over the
-    // threshold; it arms no attempt, writes nothing and logs no stale-index
-    // error, and its `/succession` names the supersession.
+    // Story 14: after the third term is claimed, the still-superseded term-1
+    // session fires turn_end and `/succession`: it arms no attempt, writes
+    // nothing and logs no stale-index error, and the command names the
+    // supersession.
     const settled = closed.revision;
-    const logged: string[] = [];
-    console.error = (...args: unknown[]) => {
-      logged.push(args.map((arg) => String(arg)).join(" "));
-    };
-    try {
-      setContext(main);
-      await main.fire("turn_end", {});
-      await main.runCommand("succession");
-    } finally {
-      console.error = savedConsoleError;
-    }
+    setContext(main);
+    await main.fire("turn_end", {});
+    await main.runCommand("succession");
 
-    assert.deepEqual(logged, [], "the superseded session logs no console.error");
+    console.error = savedConsoleError;
+    assert.deepEqual(logged, [], "no console.error across the rest of the run");
     assert.equal(recordOf(h, chain).revision, settled, "the superseded session writes nothing");
     const finalRecord = recordOf(h, chain);
     assert.equal(finalRecord.succession?.state, "closed", "no attempt is armed again");
