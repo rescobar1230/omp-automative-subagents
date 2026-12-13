@@ -323,3 +323,33 @@ describe("drain deadline (Spec #74 stories 17, 19)", () => {
     );
   });
 });
+
+describe("idle supervisor after a continuing agent_end (Spec #74 D9 amendment)", () => {
+  test("an idle session counts as ended even after an agent_end that said it will continue (story 17)", async () => {
+    // omp sends `willContinue: true` when it parks the turn on a background
+    // job. The session is idle while it waits, so there is no turn left for
+    // the quiet point to wait on.
+    const resumedIdle = await setup();
+    await arm(resumedIdle.h, resumedIdle.main);
+    await resumedIdle.main.fire("agent_end", { willContinue: true });
+    resumedIdle.main.setIdle(true);
+    resumedIdle.main.tick();
+    assert.equal(
+      recordOf(resumedIdle.h, resumedIdle.main).succession?.state,
+      "preparing",
+      "an idle session has no turn to wait for, whatever the last agent_end said",
+    );
+
+    // Contrast: the same continuing outcome while the session streams stays
+    // not-ended, so a recorded outcome still decides mid-turn.
+    const streaming = await setup();
+    await arm(streaming.h, streaming.main);
+    await streaming.main.fire("agent_end", { willContinue: true });
+    streaming.main.tick();
+    assert.equal(
+      recordOf(streaming.h, streaming.main).succession?.state,
+      "armed",
+      "a streaming session still needs a recorded ended outcome",
+    );
+  });
+});

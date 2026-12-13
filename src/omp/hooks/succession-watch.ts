@@ -325,9 +325,9 @@ export const checkSuccessionArming: SupervisorTickCheck = (poll) => {
  * Whether each main session's last `agent_end` settled its turn, keyed by
  * `sessionKey`. Module memory only: a reload starts a fresh turn, so
  * `session_start` clears the entry, and `agent_start` clears it when the main
- * session begins a new turn. With no recorded outcome the host's idle state
- * decides: a reloaded session that is not streaming has no turn left to wait
- * for, while a cleared entry that is still streaming stays not-ended.
+ * session begins a new turn. A recorded outcome decides while the session
+ * streams; an idle session always counts as ended, because the host reports no
+ * turn is running whatever the last `agent_end` said.
  */
 const turnEnded = new Map<string, boolean>();
 
@@ -351,10 +351,13 @@ export const successionWatchAgentEnd: HookHandler<"agent_end"> = (event, ctx) =>
 
 /**
  * The quiet point's turn condition for this supervisor session: a recorded
- * `agent_end` outcome decides, and with none the host's idle state does.
+ * ended outcome or the host's idle state settles it. An idle session has no
+ * turn to wait for, whatever the last `agent_end` said (omp reports
+ * `willContinue: true` when it parks the turn on a background job); while the
+ * session streams, only a recorded ended outcome counts.
  */
 export function successionTurnEnded(ctx: ExtensionContext): boolean {
-  return turnEnded.get(sessionKey(ctx)) ?? ctx.isIdle();
+  return turnEnded.get(sessionKey(ctx)) === true || ctx.isIdle();
 }
 
 /** The armed-but-waiting notices already sent, keyed per attempt, reason and severity. */
