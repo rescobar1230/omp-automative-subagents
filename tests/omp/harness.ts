@@ -117,6 +117,12 @@ export interface FakeSession {
   tick(): void;
   /** Set what `ctx.getContextUsage()` returns from now on (undefined by default). */
   setContextUsage(usage: ContextUsage | undefined): void;
+  /** Make `ctx.getContextUsage()` throw from now on, as a failing host sample would. */
+  setContextUsageError(message?: string): void;
+  /** Set `ctx.isIdle()`. Defaults to false, i.e. the session is streaming. */
+  setIdle(idle: boolean): void;
+  /** Count of `ctx.abort()` calls on this session. */
+  readonly aborts: number;
 }
 
 export interface HarnessOptions {
@@ -185,6 +191,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let thinkingLevel: string | undefined;
     let currentModel: { provider: string; id: string } | undefined;
     let contextUsage: ContextUsage | undefined;
+    let contextUsageError: string | null = null;
+    // Default streaming (`isIdle()` false): existing tests never backdate an
+    // armed attempt past 15 minutes, so no existing test reaches the 30-minute
+    // drain abort. A test that wants an idle session calls `setIdle(true)`.
+    let idle = false;
+    let abortCount = 0;
 
     const agent: AgentInfo = {
       kind: options.kind,
@@ -207,7 +219,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
           notifies.push({ message, type });
         },
       },
-      getContextUsage: () => contextUsage,
+      getContextUsage() {
+        if (contextUsageError) throw new Error(contextUsageError);
+        return contextUsage;
+      },
+      abort() {
+        abortCount += 1;
+      },
+      isIdle: () => idle,
       setInterval(fn) {
         intervals.push(fn);
         return intervals.length - 1;
@@ -310,6 +329,15 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       },
       setContextUsage(usage) {
         contextUsage = usage;
+      },
+      setContextUsageError(message = "context usage unavailable") {
+        contextUsageError = message;
+      },
+      setIdle(value) {
+        idle = value;
+      },
+      get aborts() {
+        return abortCount;
       },
     };
     await fire("session_start", {});
