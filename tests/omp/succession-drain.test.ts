@@ -235,14 +235,21 @@ describe("drain deadline (Spec #74 stories 17, 19)", () => {
     reloaded.setIdle(true);
     reloaded.tick();
     assert.equal(reloaded.aborts, 0, "a resumed idle session with an empty turn map is never aborted");
-    assert.equal(recordOf(resumed.h, resumed.main).succession?.state, "armed");
+    assert.equal(
+      recordOf(resumed.h, resumed.main).succession?.state,
+      "preparing",
+      "with no recorded turn outcome, the idle host says the turn has ended",
+    );
 
-    // Contrast: the same resumed attempt, now streaming, is aborted, so the
-    // guard is `isIdle` and not a missing drain abort.
-    reloaded.setIdle(false);
-    reloaded.tick();
-    assert.equal(reloaded.aborts, 1, "a resumed streaming session is aborted");
-    assert.equal(recordOf(resumed.h, resumed.main).succession?.state, "armed");
+    // Contrast: a resumed attempt with no turn evidence that is streaming is
+    // aborted, so the guard is `isIdle` and not a missing drain abort.
+    const streaming = await setup();
+    const streamingChain = await arm(streaming.h, streaming.main);
+    backdateArmedAttempt(streaming.h, streamingChain, DRAIN_MS);
+    const streamingReload = await streaming.h.addSession({ id: "main", kind: "main", instance: 2 });
+    streamingReload.tick();
+    assert.equal(streamingReload.aborts, 1, "a resumed streaming session is aborted");
+    assert.equal(recordOf(streaming.h, streaming.main).succession?.state, "armed");
   });
 
   test("a turn that ended before the deadline is never aborted and prepares as today (story 17)", async () => {
@@ -289,5 +296,30 @@ describe("drain deadline (Spec #74 stories 17, 19)", () => {
 
     assert.equal(main.aborts, 1, "no second abort");
     assert.equal(recordOf(h, main).succession?.state, "preparing");
+  });
+
+  test("after a reload an idle armed supervisor reaches the quiet point and prepares; a streaming resumed one stays armed (stories 17, 18)", async () => {
+    // A reload starts a fresh extension instance, so the turn map is empty and
+    // only the host's idle state says whether a turn is still running.
+    const resumedIdle = await setup();
+    await arm(resumedIdle.h, resumedIdle.main);
+    const idleReload = await resumedIdle.h.addSession({ id: "main", kind: "main", instance: 2 });
+    idleReload.setIdle(true);
+    idleReload.tick();
+    assert.equal(
+      recordOf(resumedIdle.h, resumedIdle.main).succession?.state,
+      "preparing",
+      "an idle resumed session with no turn evidence is quiet and prepares on the next tick",
+    );
+
+    const resumedStreaming = await setup();
+    await arm(resumedStreaming.h, resumedStreaming.main);
+    const streamingReload = await resumedStreaming.h.addSession({ id: "main", kind: "main", instance: 2 });
+    streamingReload.tick();
+    assert.equal(
+      recordOf(resumedStreaming.h, resumedStreaming.main).succession?.state,
+      "armed",
+      "a streaming resumed session with no turn evidence is still mid-turn and does not prepare",
+    );
   });
 });

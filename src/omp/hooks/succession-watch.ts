@@ -1,6 +1,6 @@
 /**
  * Supervisor succession watch (Spec #44 stories 2–7, 10, 12; Spec #74 stories
- * 15, 18; decisions D7, D12, D15, D16).
+ * 15, 17, 18, 19; decisions D7, D12, D15, D16).
  *
  * The extension, never a model, watches the supervisor's context: at `turn_end`
  * and on each supervisor poll tick it samples `ctx.getContextUsage()`, and only
@@ -123,8 +123,9 @@ export function markStep(
  */
 function steerAtArming(ctx: ExtensionContext, runtime: Runtime, chain: string): void {
   try {
-    // Sample before the marker: a throwing sample must not consume it without
-    // a steer, so the next tick can still steer once with an unknown count.
+    // Sample before the marker: a throwing sample counts as unknown tokens
+    // instead of consuming `armed-steer` without a steer. The steer happens
+    // once, here at arming; a later tick re-arms nothing and sends nothing.
     let tokens: number | null = null;
     let reading: number | null | undefined;
     try {
@@ -324,7 +325,9 @@ export const checkSuccessionArming: SupervisorTickCheck = (poll) => {
  * Whether each main session's last `agent_end` settled its turn, keyed by
  * `sessionKey`. Module memory only: a reload starts a fresh turn, so
  * `session_start` clears the entry, and `agent_start` clears it when the main
- * session begins a new turn; the default is "not ended".
+ * session begins a new turn. With no recorded outcome the host's idle state
+ * decides: a reloaded session that is not streaming has no turn left to wait
+ * for, while a cleared entry that is still streaming stays not-ended.
  */
 const turnEnded = new Map<string, boolean>();
 
@@ -346,9 +349,12 @@ export const successionWatchAgentEnd: HookHandler<"agent_end"> = (event, ctx) =>
   turnEnded.set(sessionKey(ctx), event.willContinue !== true);
 };
 
-/** The quiet point's turn condition for this supervisor session. */
+/**
+ * The quiet point's turn condition for this supervisor session: a recorded
+ * `agent_end` outcome decides, and with none the host's idle state does.
+ */
 export function successionTurnEnded(ctx: ExtensionContext): boolean {
-  return turnEnded.get(sessionKey(ctx)) === true;
+  return turnEnded.get(sessionKey(ctx)) ?? ctx.isIdle();
 }
 
 /** The armed-but-waiting notices already sent, keyed per attempt, reason and severity. */
