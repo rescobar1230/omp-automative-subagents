@@ -91,6 +91,17 @@ export function successionThresholdTokensFromEnv(
   return Number.isSafeInteger(value) && value > 0 ? value : DEFAULT_SUCCESSION_THRESHOLD_TOKENS;
 }
 
+/**
+ * Parse the plain-session opt-in from the environment: `OMP_SUCCESSION_PLAIN`.
+ * True only for the exact string `1`; any other value, or unset, keeps today's
+ * refusal for a session that supervises no implementation.
+ */
+export function successionPlainFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return env.OMP_SUCCESSION_PLAIN === "1";
+}
+
 /** This session's identity; `sessionFile` is null for unpersisted sessions. */
 export type RuntimeIdentity = Omit<OwnerIdentity, "sessionFile"> & { sessionFile: string | null };
 
@@ -107,6 +118,8 @@ export interface Runtime {
    * turns succession off.
    */
   successionThresholdTokens: number | null;
+  /** OMP_SUCCESSION_PLAIN=1: a session that supervises no registry may arm (plain form). */
+  successionPlain: boolean;
   /** Agents directory the succession watch reads the scribe definition from. */
   agentsDir: string;
   now: () => number;
@@ -150,6 +163,8 @@ export interface ExtensionOptions {
   handoverThresholdTokens?: number;
   /** Overrides the supervisor-succession threshold; `null` turns succession off. */
   successionThresholdTokens?: number | null;
+  /** Overrides the plain-session opt-in (defaults to false). */
+  successionPlain?: boolean;
   /** Agents directory to find the succession scribe in (defaults to `~/.omp/agent/agents`). */
   agentsDir?: string;
 }
@@ -161,6 +176,7 @@ export default function extension(pi: ExtensionAPI): void {
     automaticHandoverAgents: automaticHandoverAgentsFromEnv(),
     handoverThresholdTokens: handoverThresholdTokensFromEnv(),
     successionThresholdTokens: successionThresholdTokensFromEnv(),
+    successionPlain: successionPlainFromEnv(),
   })(pi);
 }
 
@@ -174,6 +190,7 @@ export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionA
     options.successionThresholdTokens === undefined
       ? DEFAULT_SUCCESSION_THRESHOLD_TOKENS
       : options.successionThresholdTokens;
+  const successionPlain = options.successionPlain ?? false;
   const agentsDir = options.agentsDir ?? join(homedir(), ".omp", "agent", "agents");
   return (pi) =>
     register(
@@ -182,6 +199,7 @@ export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionA
       automaticHandoverAgents,
       handoverThresholdTokens,
       successionThresholdTokens,
+      successionPlain,
       agentsDir,
     );
 }
@@ -192,6 +210,7 @@ function register(
   automaticHandoverAgents: readonly string[],
   handoverThresholdTokens: number,
   successionThresholdTokens: number | null,
+  successionPlain: boolean,
   agentsDir: string,
 ): void {
   let runtime: Runtime | null = null;
@@ -220,6 +239,7 @@ function register(
       automaticHandoverAgents,
       handoverThresholdTokens,
       successionThresholdTokens,
+      successionPlain,
       agentsDir,
       now: Date.now,
       sendMessage: (message, options) => pi.sendMessage(message, options),
