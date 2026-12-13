@@ -8,6 +8,11 @@
  * calls return. Each step's message is sent once per attempt, and the durable
  * `steps` markers survive a reload.
  *
+ * While the attempt stays armed without a quiet point, the model gets one
+ * follow-up per unmet reason and severity at warning and error, except the
+ * supervisor's unended turn: the arming steer already covers it, and reopening
+ * the turn would delay the succession it waits for (story 18).
+ *
  * The poll advances the record from the registries' evidence: every target
  * owner showing a prepared handover records the attempt's `handovers`, and
  * every recorded handover carrying its `readyAck` moves the attempt to
@@ -58,7 +63,7 @@ import type { Runtime } from "./extension.ts";
 import type { ExtensionContext } from "./host.ts";
 import { supervisedImplementations, successionOwedOutcome } from "./registry.ts";
 import { errorMessage } from "./results.ts";
-import { evaluateQuietPoint } from "./succession-quiet.ts";
+import { evaluateQuietPoint, QUIET_REASON_TURN_NOT_ENDED } from "./succession-quiet.ts";
 import { cliExtensionPaths, firstPrompt, splitWindowArgs } from "./succession-launch.ts";
 import {
   briefPath,
@@ -67,7 +72,13 @@ import {
   snapshotDir,
   writeImplementationSnapshots,
 } from "./succession-brief.ts";
-import { notifySuccessionWaiting, successionTurnEnded, successionWaitingSeverity } from "./hooks/succession-watch.ts";
+import {
+  markStep,
+  notifySuccessionWaiting,
+  SUCCESSION_STEP_CUSTOM_TYPE,
+  successionTurnEnded,
+  successionWaitingSeverity,
+} from "./hooks/succession-watch.ts";
 import type { SupervisorScanCheck } from "./hooks/supervisor-poll.ts";
 
 /** Every prepared owner acknowledges `subagent_ready` within this time. */
@@ -80,9 +91,6 @@ export const SUCCESSION_SCRIBE_TIMEOUT_MS = 600_000;
 export function scribeTimedOut(now: number, taskIssuedAt: number): boolean {
   return now - taskIssuedAt >= SUCCESSION_SCRIBE_TIMEOUT_MS;
 }
-
-/** Custom message type of every succession step follow-up. */
-const SUCCESSION_STEP_CUSTOM_TYPE = "omp-succession";
 
 /** A running owner is active and not under durable stop intent. */
 function hasLiveOwner(state: ImplementationState): boolean {
@@ -102,34 +110,14 @@ function sendFollowUp(runtime: Runtime, content: string): void {
 }
 
 /**
- * Mark one step sent, durably and once per attempt. Returns true only for the
- * caller that added it, so exactly one message is sent even across a reload
- * (at-most-once: the marker precedes the send).
- */
-function markStep(
-  coordinationDir: string,
-  chain: string,
-  step: string,
-  expectedState: SuccessionState,
-): boolean {
-  return mutateSuccessionRecord<boolean>(coordinationDir, chain, (record) => {
-    const attempt = record.succession;
-    if (!attempt || attempt.state !== expectedState || attempt.steps.includes(step)) {
-      return { result: false };
-    }
-    return {
-      result: true,
-      record: { ...record, succession: { ...attempt, steps: [...attempt.steps, step] } },
-    };
-  });
-}
-
-/**
  * Send the model the unmet quiet-point reasons the UI notices carry, at warning
- * and error severity; info stays UI-only. Each follow-up is once per attempt,
- * reason and severity. The marker lives in the attempt's durable `steps` (the
- * reason is hashed to keep the marker bounded), so a reload does not resend.
- * The reason text names the clearing action where one exists.
+ * and error severity; info stays UI-only. The supervisor's own unended turn is
+ * dropped: the arming steer already told the model to end it, and a follow-up
+ * would start the very turn the quiet point waits for (story 18). Each
+ * remaining follow-up is once per attempt, reason and severity. The marker
+ * lives in the attempt's durable `steps` (the reason is hashed to keep the
+ * marker bounded), so a reload does not resend. The reason text names the
+ * clearing action where one exists.
  */
 function sendWaitingFollowUps(
   runtime: Runtime,
@@ -140,6 +128,7 @@ function sendWaitingFollowUps(
   const { severity } = successionWaitingSeverity(attempt.updatedAt, runtime.now());
   if (severity === "info") return;
   for (const reason of reasons) {
+    if (reason === QUIET_REASON_TURN_NOT_ENDED) continue;
     const digest = createHash("sha256").update(reason).digest("hex").slice(0, 16);
     if (!markStep(runtime.coordinationDir, chain, `waiting-follow-up:${severity}:${digest}`, "armed")) continue;
     const terminator = /[.!?]$/.test(reason) ? "" : ".";
