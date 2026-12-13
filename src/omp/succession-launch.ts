@@ -75,15 +75,18 @@ export function cliExtensionPaths(argv: string[], cwd: string): string[] {
 
 /** The first prompt of the fresh session: claim the token, then read the brief; wording by form. */
 export function firstPrompt(input: { briefPath: string; token: string; form: SuccessionForm }): string {
-  const claim = `subagent_claim_succession ${JSON.stringify({ token: input.token })}`;
   if (input.form === "plain") {
+    // The successor runs the claim as a bash tool command, so the token is the
+    // value after `--token`. The JSON form would bind the whole object to the
+    // positional `<token>`, and `parseToken` refuses its chain prefix.
     return [
       "You are the continuation of this omp run, launched in a fresh tmux pane.",
-      `First call ${claim}.`,
+      `First call \`subagent_claim_succession --token ${input.token}\`.`,
       `Then read the brief at ${input.briefPath} and continue the current Stage from its "Next Stage" section.`,
       "Do not act before the claim succeeds.",
     ].join(" ");
   }
+  const claim = `subagent_claim_succession ${JSON.stringify({ token: input.token })}`;
   return [
     "You are the next supervisor of this omp run, launched in a fresh tmux pane.",
     `First call ${claim} to take over supervisor authority.`,
