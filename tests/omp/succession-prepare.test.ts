@@ -37,11 +37,12 @@ import {
   readSuccessionRecord,
   type SuccessionRecord,
 } from "../../src/core/succession.ts";
+import { DEFAULT_SUCCESSION_THRESHOLD_TOKENS } from "../../src/omp/extension.ts";
 import { successionScribePath } from "../../src/omp/hooks/succession-watch.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness, type SentMessage } from "./harness.ts";
 
-const THRESHOLD = 127_000;
+const THRESHOLD = DEFAULT_SUCCESSION_THRESHOLD_TOKENS;
 const MAIN = "main";
 
 interface OwnerSpec {
@@ -754,7 +755,7 @@ describe("freeze", () => {
     const main = await h.addSession({ id: MAIN, kind: "main" });
     const supervisor = { sessionId: main.sessionId, sessionFile: main.sessionFile };
     const chain = createChain({ coordinationDir: h.coordinationDir, supervisor }).chain;
-    armSuccession({ coordinationDir: h.coordinationDir, chain, supervisor, reason: "command" });
+    armSuccession({ coordinationDir: h.coordinationDir, chain, supervisor, reason: "command", form: "managed" });
     mutateSuccessionRecord<void>(h.coordinationDir, chain, (record) => {
       assert.ok(record.succession);
       return {
