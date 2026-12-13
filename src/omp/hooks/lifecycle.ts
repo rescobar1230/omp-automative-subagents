@@ -28,7 +28,7 @@ export const recordScribeLifecycle: LifecycleHandler = (event, ctx, runtime) => 
     if (!scribe?.sessionFile || !scribe.agentId) return;
     if (resolve(scribe.sessionFile) !== resolve(event.sessionFile) || scribe.agentId !== event.id) return;
     const path = briefPath(runtime.coordinationDir, chain, attempt.fromTerm);
-    if (existsSync(path) && checkBrief(readFileSync(path, "utf8")).ok) return;
+    if (existsSync(path) && checkBrief(readFileSync(path, "utf8"), attempt.form).ok) return;
     failSuccessionAttempt(
       ctx,
       runtime,
