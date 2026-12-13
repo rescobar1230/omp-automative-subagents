@@ -30,6 +30,7 @@ import {
   armSuccession,
   createChain,
   findChainForSession,
+  findChainForSupersededSession,
   issueSuccessionToken,
   mutateSuccessionRecord,
   readSuccessionRecord,
@@ -38,6 +39,7 @@ import {
 } from "../../src/core/succession.ts";
 import {
   DEFAULT_SUCCESSION_THRESHOLD_TOKENS,
+  successionPlainFromEnv,
   successionThresholdTokensFromEnv,
 } from "../../src/omp/extension.ts";
 import { successionScribePath } from "../../src/omp/hooks/succession-watch.ts";
@@ -148,6 +150,38 @@ function steers(session: FakeSession) {
   return session.sent.filter((sent) => sent.options?.deliverAs === "steer");
 }
 
+const SCRIBE_AGENT = "succession-scribe";
+
+/** The `task {...}` calls the briefing follow-ups carried for the scribe. */
+function scribeTaskCalls(session: FakeSession): { agent: string; task: string }[] {
+  const calls: { agent: string; task: string }[] = [];
+  for (const sent of followUps(session)) {
+    for (const match of sent.message.content.matchAll(/^task (\{.*\})$/gm)) {
+      const parsed = JSON.parse(match[1]!) as { agent?: unknown; task?: unknown };
+      if (parsed.agent === SCRIBE_AGENT && typeof parsed.task === "string") {
+        calls.push({ agent: SCRIBE_AGENT, task: parsed.task });
+      }
+    }
+  }
+  return calls;
+}
+
+/** A main session that supervises no registry. */
+async function plainSetup(
+  options: HarnessOptions = {},
+  id: string = "plain-main",
+): Promise<{ h: Harness; main: FakeSession }> {
+  const h = await createHarness(options);
+  harnesses.push(h);
+  const main = await h.addSession({ id, kind: "main" });
+  return { h, main };
+}
+
+/** Make `ctx.sessionManager.getSessionFile()` report an unpersisted session. */
+function withoutSessionFile(session: FakeSession): void {
+  Object.assign(session.ctx.sessionManager, { getSessionFile: () => undefined });
+}
+
 function registerRunningWorker(h: Harness, worker: FakeSession): WorkerRecord {
   const record: WorkerRecord = {
     workerId: worker.agentId,
@@ -239,6 +273,17 @@ describe("supervisor succession threshold parsing (stories 3–5)", () => {
     assert.equal(parse("5000"), 5_000, "a positive decimal integer is the threshold");
     for (const invalid of ["0", "-3", "1e5", "abc"]) {
       assert.equal(parse(invalid), 168_000, `${JSON.stringify(invalid)} keeps the default`);
+    }
+  });
+});
+
+describe("plain-session opt-in parsing (story 1, Decision 1)", () => {
+  test("parses only the exact string 1 for OMP_SUCCESSION_PLAIN (Decision 1)", () => {
+    const parse = (value?: string) =>
+      successionPlainFromEnv(value === undefined ? {} : { OMP_SUCCESSION_PLAIN: value });
+    assert.equal(parse("1"), true, "the exact string 1 opts in");
+    for (const value of [undefined, "", "0", "true", " 1", "1 ", "yes"]) {
+      assert.equal(parse(value), false, `${JSON.stringify(value)} does not opt in`);
     }
   });
 });
@@ -539,7 +584,7 @@ describe("arming supervisor succession", () => {
     assert.match(errors[0]!.message, new RegExp(successionScribePath(h.agentsDir).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   });
 
-  test("/succession refuses with a notice when the session supervises nothing (story 12)", async () => {
+  test("/succession refuses with a notice when the session supervises nothing and keeps today's refusal without opt-in (stories 2, 4)", async () => {
     const h = await createHarness();
     harnesses.push(h);
     const main = await h.addSession({ id: "solo", kind: "main" });
@@ -549,6 +594,11 @@ describe("arming supervisor succession", () => {
     assert.equal(main.notifies.length, 1);
     assert.equal(main.notifies[0]!.type, "warning");
     assert.match(main.notifies[0]!.message, /supervises no implementation/);
+    assert.match(
+      main.notifies[0]!.message,
+      /OMP_SUCCESSION_PLAIN=1/,
+      "the refusal names the way to opt in",
+    );
   });
 
   test("/succession refuses with a notice when an attempt is in progress (story 12)", async () => {
@@ -794,6 +844,226 @@ describe("arming supervisor succession", () => {
       ),
       "the error notice still names the turn reason",
     );
+  });
+});
+
+describe("plain-session succession (Spec #74 stories 1, 3, 4, 5, 14)", () => {
+  test("an opt-in plain session arms on turn_end at the default threshold (story 1)", async () => {
+    const { h, main } = await plainSetup({ successionPlain: true });
+    installScribe(h);
+    setContext(main, THRESHOLD - 1);
+    await main.fire("turn_end", {});
+    main.tick();
+    assert.deepEqual(chainRecords(h), [], "nothing at 167,999 tokens");
+
+    setContext(main, THRESHOLD);
+    await main.fire("turn_end", {});
+
+    const record = recordOf(h, main);
+    assert.equal(record.current.term, 1, "the opt-in session heads a new chain");
+    assert.equal(record.current.sessionId, main.sessionId);
+    assert.ok(record.succession, "the attempt was armed");
+    assert.equal(record.succession.state, "armed");
+    assert.equal(record.succession.reason, "threshold");
+    assert.equal(record.succession.form, "plain");
+    assert.equal(record.succession.fromTerm, 1);
+    assert.deepEqual(chainRecords(h), [record.chain]);
+    assert.equal(steers(main).length, 1, "the arming steer is sent once for the plain attempt");
+  });
+
+  test("an opt-in plain session arms on a supervisor poll tick at the default threshold (story 1)", async () => {
+    const { h, main } = await plainSetup({ successionPlain: true });
+    installScribe(h);
+    setContext(main, THRESHOLD - 1);
+    main.tick();
+    assert.deepEqual(chainRecords(h), [], "a tick below the threshold writes nothing");
+
+    setContext(main, THRESHOLD);
+    main.tick();
+    assert.equal(recordOf(h, main).succession?.form, "plain");
+  });
+
+  test("an opt-in plain session arms at the injected explicit threshold (story 1)", async () => {
+    const { h, main } = await plainSetup({ successionPlain: true, successionThresholdTokens: 5_000 });
+    installScribe(h);
+    setContext(main, 4_999);
+    await main.fire("turn_end", {});
+    assert.deepEqual(chainRecords(h), [], "just under the explicit threshold writes nothing");
+
+    setContext(main, 5_000);
+    await main.fire("turn_end", {});
+    assert.equal(recordOf(h, main).succession?.form, "plain");
+  });
+
+  test("/succession arms an opt-in plain session with reason command and form plain (story 4)", async () => {
+    const { h, main } = await plainSetup({ successionPlain: true });
+    installScribe(h);
+    await main.runCommand("succession");
+
+    const record = recordOf(h, main);
+    assert.equal(record.succession?.state, "armed");
+    assert.equal(record.succession?.reason, "command");
+    assert.equal(record.succession?.form, "plain");
+    assert.equal(main.notifies.length, 1);
+    assert.equal(main.notifies[0]!.type, "info");
+    assert.match(main.notifies[0]!.message, /Succession armed for supervisor chain/);
+  });
+
+  test("a plain session with no persisted session file is refused on the threshold path with one warning (story 5)", async () => {
+    const { h, main } = await plainSetup({ successionPlain: true }, "plain-nofile");
+    installScribe(h);
+    withoutSessionFile(main);
+    setContext(main, THRESHOLD);
+
+    await main.fire("turn_end", {});
+    await main.fire("turn_end", {});
+    main.tick();
+
+    assert.deepEqual(chainRecords(h), [], "no chain and no attempt are written");
+    assert.equal(main.sent.length, 0, "no steer is sent");
+    assert.equal(main.notifies.length, 1, "one warning per session, not one per turn");
+    assert.equal(main.notifies[0]!.type, "warning");
+    assert.match(main.notifies[0]!.message, /no persisted session file/i);
+    assert.match(main.notifies[0]!.message, /transcript/i);
+  });
+
+  test("/succession refuses a plain session with no persisted session file on every run (story 5)", async () => {
+    const { h, main } = await plainSetup({ successionPlain: true }, "plain-command-nofile");
+    installScribe(h);
+    withoutSessionFile(main);
+
+    await main.runCommand("succession");
+    await main.runCommand("succession");
+
+    assert.deepEqual(chainRecords(h), [], "nothing is written");
+    assert.equal(main.sent.length, 0, "no steer is sent");
+    assert.equal(main.notifies.length, 2, "the command warns on every run");
+    for (const notice of main.notifies) {
+      assert.equal(notice.type, "warning");
+      assert.match(notice.message, /no persisted session file/i);
+      assert.match(notice.message, /transcript/i);
+    }
+  });
+
+  test("the plain no-session-file refusal precedes the scribe-definition check (story 5)", async () => {
+    const { h, main } = await plainSetup({ successionPlain: true }, "plain-order");
+    withoutSessionFile(main);
+    setContext(main, THRESHOLD);
+
+    await main.fire("turn_end", {});
+
+    assert.deepEqual(chainRecords(h), [], "nothing is written");
+    assert.equal(main.notifies.length, 1);
+    assert.match(main.notifies[0]!.message, /no persisted session file/i);
+    assert.doesNotMatch(main.notifies[0]!.message, /scribe definition/i);
+  });
+
+  test("an opt-in session that supervises a registry arms managed and keeps the managed scribe task (story 3)", async () => {
+    const { h, main } = await setup({ successionPlain: true });
+    installScribe(h);
+    setContext(main, THRESHOLD);
+    await main.fire("turn_end", {});
+
+    const chain = chainOf(h, main);
+    assert.equal(recordOf(h, main).succession?.form, "managed", "the opt-in does not change managed arming");
+    assert.equal(readImplementation(h.coordinationDir, IMPL)?.supervisorChain, chain, "the registry attached as today");
+
+    // Drive the attempt to briefing to observe the managed scribe task text.
+    setAttemptState(h, chain, "briefing");
+    main.tick();
+    const calls = scribeTaskCalls(main);
+    assert.equal(calls.length, 1, "exactly one scribe task call");
+    assert.match(calls[0]!.task, /Snapshot directory:/, "the managed task names the snapshot directory");
+    assert.match(calls[0]!.task, /Owner checkpoints:/, "the managed task names the owner checkpoints");
+  });
+
+  test("a superseded opt-in plain session stays silent on ticks and writes nothing (story 14)", async () => {
+    const { h, main } = await plainSetup({ successionPlain: true }, "plain-superseded-ticks");
+    installScribe(h);
+    setContext(main, THRESHOLD);
+    await main.fire("turn_end", {});
+
+    const chain = chainOf(h, main);
+    const successor = await h.addSession({ id: "successor-ticks", kind: "main" });
+    const { token } = issueSuccessionToken({
+      coordinationDir: h.coordinationDir,
+      chain,
+      supervisor: { sessionId: main.sessionId, sessionFile: main.sessionFile },
+      launchedAt: Date.now(),
+      pane: "%1",
+    });
+    const claimed = await successor.callTool("subagent_claim_succession", { token });
+    assert.ok(!claimed.isError, text(claimed));
+    assert.equal(findChainForSupersededSession(h.coordinationDir, main.sessionId), chain);
+    const before = readSuccessionRecord(h.coordinationDir, chain);
+
+    setContext(main, THRESHOLD);
+    const logged: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map((arg) => String(arg)).join(" "));
+    };
+    try {
+      await main.fire("turn_end", {});
+      main.tick();
+      await main.fire("turn_end", {});
+    } finally {
+      console.error = originalError;
+    }
+
+    assert.deepEqual(logged, [], "no error line, in particular no stale-index advice");
+    const after = readSuccessionRecord(h.coordinationDir, chain);
+    assert.equal(after?.succession?.state, "closed", "the claim closed the attempt; nothing arms it again");
+    assert.equal(after?.succession?.fromTerm, before?.succession?.fromTerm);
+    const killed = main.execCalls.filter((call) => call.command === "tmux" && call.args[0] === "kill-pane");
+    assert.equal(killed.length, 1, "the superseded session's own pane is still killed once");
+    assert.equal(main.notifies.length, 0, "the threshold path stays silent");
+    assert.deepEqual(chainRecords(h), [chain], "no second chain");
+
+    const settled = after?.revision;
+    await main.fire("turn_end", {});
+    main.tick();
+    assert.equal(readSuccessionRecord(h.coordinationDir, chain)?.revision, settled, "later ticks write nothing");
+  });
+
+  test("/succession in a superseded plain session warns and names the chain (story 14)", async () => {
+    const { h, main } = await plainSetup({ successionPlain: true }, "plain-superseded");
+    installScribe(h);
+    await main.runCommand("succession");
+    const chain = chainOf(h, main);
+    const successor = await h.addSession({ id: "successor", kind: "main" });
+    const { token } = issueSuccessionToken({
+      coordinationDir: h.coordinationDir,
+      chain,
+      supervisor: { sessionId: main.sessionId, sessionFile: main.sessionFile },
+      launchedAt: Date.now(),
+      pane: "%1",
+    });
+    const claimed = await successor.callTool("subagent_claim_succession", { token });
+    assert.ok(!claimed.isError, text(claimed));
+    const before = readSuccessionRecord(h.coordinationDir, chain);
+    main.notifies.splice(0);
+
+    await main.runCommand("succession");
+
+    assert.equal(main.notifies.length, 1);
+    assert.equal(main.notifies[0]!.type, "warning");
+    assert.match(main.notifies[0]!.message, /superseded/i);
+    assert.ok(main.notifies[0]!.message.includes(chain), `the notice names the chain: ${main.notifies[0]!.message}`);
+    const after = readSuccessionRecord(h.coordinationDir, chain);
+    assert.equal(after?.revision, before?.revision, "the refusal writes nothing");
+  });
+
+  test("a managed session with no persisted session file still arms as today (story 5)", async () => {
+    const { h, main } = await setup();
+    installScribe(h);
+    withoutSessionFile(main);
+
+    await main.runCommand("succession");
+
+    const record = recordOf(h, main);
+    assert.equal(record.succession?.state, "armed");
+    assert.equal(record.succession?.form, "managed");
   });
 });
 

@@ -34,7 +34,23 @@ export function runSuccessionCommand(ctx: ExtensionContext, runtime: Runtime): v
       return;
     case "no-implementations":
       ctx.ui.notify(
-        "Succession was not armed: this session supervises no implementation. Establish or adopt one first.",
+        "Succession was not armed: this session supervises no implementation. Establish or adopt one first, " +
+          "or set OMP_SUCCESSION_PLAIN=1 to arm succession from a plain session.",
+        "warning",
+      );
+      return;
+    case "no-session-file":
+      ctx.ui.notify(
+        "Succession was not armed: this session has no persisted session file (it was started with --no-session), " +
+          "so the succession scribe can neither read the transcript nor bind. Start omp with a persisted session, " +
+          "then run /succession again.",
+        "warning",
+      );
+      return;
+    case "superseded":
+      ctx.ui.notify(
+        `Succession was not armed: this session was superseded by a claim on chain ${outcome.chain}. ` +
+          "The fresh supervisor owns the chain now; this pane can close.",
         "warning",
       );
       return;

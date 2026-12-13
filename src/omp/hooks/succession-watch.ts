@@ -46,9 +46,11 @@ import {
   armSuccession,
   ensureChainForSession,
   findChainForSession,
+  findChainForSupersededSession,
   mutateSuccessionRecord,
   readSuccessionRecord,
   successionArmRefusal,
+  type SuccessionForm,
   type SuccessionState,
 } from "../../core/succession.ts";
 import type { Runtime } from "../extension.ts";
@@ -82,6 +84,8 @@ export type SuccessionArmOutcome =
   | { status: "off" }
   | { status: "below-threshold" }
   | { status: "no-implementations" }
+  | { status: "no-session-file" }
+  | { status: "superseded"; chain: string }
   | { status: "in-progress"; chain: string | null }
   | { status: "scribe-missing"; path: string }
   | { status: "failed"; message: string };
@@ -207,6 +211,12 @@ export function tryArmSuccession(
         }
         return { status: "in-progress", chain };
       }
+    } else {
+      // A claim moved this session's term. It must never arm again: the stale
+      // by-session index would otherwise raise `staleSessionIndexConflict` on
+      // every tick. This reads the same record, so a corrupt one is `failed`.
+      const superseded = findChainForSupersededSession(coordinationDir, supervisor.sessionId);
+      if (superseded) return { status: "superseded", chain: superseded };
     }
   } catch (error) {
     return { status: "failed", message: errorMessage(error) };
@@ -218,7 +228,13 @@ export function tryArmSuccession(
   } catch (error) {
     return { status: "failed", message: errorMessage(error) };
   }
-  if (states.length === 0) return { status: "no-implementations" };
+  if (states.length === 0) {
+    if (!runtime.successionPlain) return { status: "no-implementations" };
+    // A plain attempt's scribe can neither read a transcript nor bind without
+    // the session file, so refuse it before the scribe-definition check (D12).
+    if (supervisor.sessionFile === null) return { status: "no-session-file" };
+  }
+  const form: SuccessionForm = states.length > 0 ? "managed" : "plain";
 
   const scribePath = successionScribePath(runtime.agentsDir);
   // Arming must not write a chain or an attempt without its scribe (D16).
@@ -245,7 +261,7 @@ export function tryArmSuccession(
       chain,
       supervisor,
       reason,
-      form: "managed",
+      form,
       owedOutcome: (entry) => successionOwedOutcome(coordinationDir, entry),
     });
   } catch (error) {
@@ -291,6 +307,22 @@ function attachSupervisedRegistries(
 
 const scribeNotified = new Set<string>();
 
+/** The no-session-file warnings already sent, keyed per session. */
+const noSessionFileNotified = new Set<string>();
+
+/** Threshold path: one no-session-file warning per session, never one per turn. */
+function notifyNoSessionFileOnce(ctx: ExtensionContext): void {
+  const key = sessionKey(ctx);
+  if (noSessionFileNotified.has(key)) return;
+  noSessionFileNotified.add(key);
+  ctx.ui.notify(
+    "Succession was not armed: this session has no persisted session file (it was started with --no-session), " +
+      "so the succession scribe can neither read the transcript nor bind. Start omp with a persisted session, " +
+      "then arm again.",
+    "warning",
+  );
+}
+
 /** Threshold path: one missing-scribe error per session, never one per turn. */
 function notifyMissingScribeOnce(ctx: ExtensionContext, path: string): void {
   const key = sessionKey(ctx);
@@ -308,6 +340,7 @@ function runThresholdArm(poll: { ctx: ExtensionContext; runtime: Runtime | null 
   if (!runtime) return;
   const outcome = tryArmSuccession(ctx, runtime, "threshold");
   if (outcome.status === "scribe-missing") notifyMissingScribeOnce(ctx, outcome.path);
+  else if (outcome.status === "no-session-file") notifyNoSessionFileOnce(ctx);
   else if (outcome.status === "failed") {
     console.error(`[omp-automative-subagents] succession watch: ${outcome.message}`);
   }

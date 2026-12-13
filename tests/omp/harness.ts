@@ -132,6 +132,8 @@ export interface HarnessOptions {
   handoverThresholdTokens?: number;
   /** Overrides the supervisor-succession threshold; null turns succession off. */
   successionThresholdTokens?: number | null;
+  /** Overrides the plain-session opt-in (defaults to false). */
+  successionPlain?: boolean;
   /** Agents directory the succession watch reads (defaults to a temp dir under the harness root). */
   agentsDir?: string;
 }
@@ -159,6 +161,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     automaticHandoverAgents: options.automaticHandoverAgents,
     handoverThresholdTokens: options.handoverThresholdTokens,
     successionThresholdTokens: options.successionThresholdTokens,
+    successionPlain: options.successionPlain,
     agentsDir,
   };
   const workerThreadFactory = await loadWorkerThreadFactory(2);
