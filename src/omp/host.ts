@@ -56,6 +56,10 @@ export interface ExtensionContext {
   ui: { notify(message: string, type?: "info" | "warning" | "error"): void };
   /** UNCERTAIN: may return undefined before the first model response. */
   getContextUsage(): ContextUsage | undefined;
+  /** omp ExtensionContext: aborts the current agent turn (bound to session.abort; omp://extensions.md "Handler context"). */
+  abort(): void | Promise<void>;
+  /** omp ExtensionContext: true when the session is not streaming (omp://extensions.md "Handler context"). */
+  isIdle(): boolean;
   setInterval(fn: () => void, ms: number): TimerHandle;
   clearTimer(handle: TimerHandle): void;
 }

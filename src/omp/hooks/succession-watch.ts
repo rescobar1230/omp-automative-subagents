@@ -25,6 +25,10 @@
  * distinct reason and severity: `info` below 5 minutes armed, `warning` from 5
  * minutes, `error` from 15 (D15). Reasons come from the quiet-point predicate,
  * so the notice names the unmet condition without a second registry scan.
+ * If the session is still streaming `SUCCESSION_DRAIN_MS` after arming, the
+ * step driver aborts that turn once (Spec #74 stories 17, 19): the quiet point
+ * never came because the model ignored the steer, and a running worker keeps
+ * the attempt `armed` afterwards.
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -64,6 +68,12 @@ export const SUCCESSION_STEP_CUSTOM_TYPE = "omp-succession";
 /** Severity boundaries measured from the attempt's `updatedAt` while armed (D15). */
 export const SUCCESSION_WARNING_MS = 5 * 60_000;
 export const SUCCESSION_ERROR_MS = 15 * 60_000;
+
+/**
+ * The drain deadline (Spec #74 "Drain deadline", stories 17, 19): a streaming
+ * armed supervisor's turn is aborted once this long after arming.
+ */
+export const SUCCESSION_DRAIN_MS = 30 * 60_000;
 
 /** Result of one arming attempt. */
 export type SuccessionArmOutcome =
@@ -113,10 +123,17 @@ export function markStep(
  */
 function steerAtArming(ctx: ExtensionContext, runtime: Runtime, chain: string): void {
   try {
-    if (!markStep(runtime.coordinationDir, chain, "armed-steer", "armed")) return;
+    // Sample before the marker: a throwing sample must not consume it without
+    // a steer, so the next tick can still steer once with an unknown count.
     let tokens: number | null = null;
-    const reading = ctx.getContextUsage()?.tokens;
+    let reading: number | null | undefined;
+    try {
+      reading = ctx.getContextUsage()?.tokens;
+    } catch {
+      reading = undefined;
+    }
     if (typeof reading === "number" && Number.isFinite(reading)) tokens = reading;
+    if (!markStep(runtime.coordinationDir, chain, "armed-steer", "armed")) return;
     const content =
       `Succession is armed for supervisor chain "${chain}". ` +
       `Context tokens at arming: ${tokens ?? "unknown"}. ` +

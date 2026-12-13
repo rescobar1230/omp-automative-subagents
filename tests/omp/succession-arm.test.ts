@@ -683,6 +683,25 @@ describe("arming supervisor succession", () => {
     assert.match(content, /end your turn/i);
   });
 
+  test("a failing context sample at arming does not consume the steer marker without a steer (story 15)", async () => {
+    const { h, main } = await setup({ successionThresholdTokens: null });
+    installScribe(h);
+    main.setContextUsageError("context usage sample failed");
+
+    await main.runCommand("succession");
+
+    const sent = steers(main);
+    assert.equal(sent.length, 1, "the steer is still sent when the sample throws");
+    assert.match(sent[0]!.message.content, /tokens[^.]*unknown/i, "a failed sample reads as unknown");
+    assert.ok(
+      recordOf(h, main).succession?.steps.includes("armed-steer"),
+      "the durable marker is consumed by a real steer",
+    );
+
+    main.tick();
+    assert.equal(steers(main).length, 1, "the next tick does not steer a second time");
+  });
+
   test("a reload never resends the arming steer, but a re-armed attempt steers again (story 15)", async () => {
     const { h, main } = await setup();
     installScribe(h);

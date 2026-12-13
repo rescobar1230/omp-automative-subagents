@@ -75,6 +75,7 @@ import {
 import {
   markStep,
   notifySuccessionWaiting,
+  SUCCESSION_DRAIN_MS,
   SUCCESSION_STEP_CUSTOM_TYPE,
   successionTurnEnded,
   successionWaitingSeverity,
@@ -138,6 +139,54 @@ function sendWaitingFollowUps(
         "then wait for the next supervisor poll tick.",
     );
   }
+}
+
+/**
+ * Abort a streaming armed supervisor's turn once the drain deadline passes
+ * (Spec #74 "Drain deadline", stories 17, 19). The durable `drain-abort` step
+ * marker is written before the abort, so only one caller proceeds, a later
+ * tick does not abort again, and a reload does not repeat the notice. The
+ * attempt stays `armed`: running workers keep running, and succession waits
+ * for them as today. A throw or a rejected promise from `abort` is logged once
+ * and never propagates into omp.
+ *
+ * Returns true when this call owned the abort, so the caller skips the normal
+ * waiting notices for that tick.
+ */
+function abortAtDrainDeadline(
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  chain: string,
+  attempt: SuccessionAttempt,
+  reasons: readonly string[],
+): boolean {
+  if (attempt.steps.includes("drain-abort")) return false;
+  // The streaming test is `isIdle`, never the turn map: after a reload the map
+  // is empty and an idle resumed session would look mid-turn.
+  if (ctx.isIdle()) return false;
+  const armedForMs = Math.max(0, runtime.now() - attempt.updatedAt);
+  if (armedForMs < SUCCESSION_DRAIN_MS) return false;
+  if (!markStep(runtime.coordinationDir, chain, "drain-abort", "armed")) return false;
+
+  try {
+    void Promise.resolve(ctx.abort()).catch((error: unknown) => {
+      console.error(
+        `[omp-automative-subagents] succession: abort at the drain deadline failed: ${errorMessage(error)}`,
+      );
+    });
+  } catch (error) {
+    console.error(
+      `[omp-automative-subagents] succession: abort at the drain deadline failed: ${errorMessage(error)}`,
+    );
+  }
+
+  const minutes = Math.floor(armedForMs / 60_000);
+  ctx.ui.notify(
+    `Succession chain "${chain}" has been armed for ${minutes} minutes. Aborting the supervisor's turn; ` +
+      `still blocking: ${reasons.join("; ")}. Running workers keep running, and succession waits for them.`,
+    "error",
+  );
+  return true;
 }
 
 /** The exact `task` call that launches the succession scribe. */
@@ -867,6 +916,7 @@ export const checkSuccession: SupervisorScanCheck = ({ ctx, runtime, key }, stat
       unspawnedReservationIds: openUnspawnedReservationIds(states, runtime.coordinationDir),
     });
     if (!point.quiet) {
+      if (abortAtDrainDeadline(ctx, runtime, chain, attempt, point.reasons)) return;
       notifySuccessionWaiting(ctx, runtime, key, chain, attempt, point.reasons);
       sendWaitingFollowUps(runtime, chain, attempt, point.reasons);
       return;
