@@ -30,7 +30,8 @@ import {
 } from "../../src/core/succession.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
 import { successionScribePath } from "../../src/omp/hooks/succession-watch.ts";
-import { BRIEF_SECTIONS, briefPath } from "../../src/omp/succession-brief.ts";
+import { BRIEF_SECTIONS, CHECKPOINT_BRIEF_SECTIONS, briefPath } from "../../src/omp/succession-brief.ts";
+import { firstPrompt } from "../../src/omp/succession-launch.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
 const OWNER_AGENT = "mp-orchestrator";
@@ -215,6 +216,40 @@ function launch(
   main.setThinkingLevel(options.thinking);
   main.queueExecResult({ stdout: `${PANE}\n`, stderr: "", code: 0, killed: false });
   main.tick();
+}
+
+interface PlainLaunchSetup {
+  h: Harness;
+  main: FakeSession;
+  chain: string;
+}
+
+/**
+ * A plain attempt driven to the launch step: a main session that supervises no
+ * registry, opted in through the harness, arm at the threshold, reach the quiet
+ * point, bind the scribe and write the eleven Checkpoint sections. The next
+ * poll tick is the launch step.
+ */
+async function plainReadyToLaunch(): Promise<PlainLaunchSetup> {
+  const h = await createHarness({ successionPlain: true });
+  harnesses.push(h);
+  mkdirSync(h.agentsDir, { recursive: true });
+  writeFileSync(successionScribePath(h.agentsDir), "---\nname: succession-scribe\n---\n");
+  const main = await h.addSession({ id: "plain-main", kind: "main" });
+  main.setContextUsage({ tokens: 500_000, contextWindow: 1_000_000, percent: 50 });
+  await main.fire("turn_end", {});
+  main.tick();
+  const chain = chainOf(h, main);
+  assert.equal(recordOf(h, chain).succession?.form, "plain");
+  assert.equal(recordOf(h, chain).succession?.state, "armed");
+  await main.fire("agent_end", {});
+  main.tick();
+  assert.equal(recordOf(h, chain).succession?.state, "briefing");
+  main.tick();
+  assert.equal(await main.fire("before_subagent_spawn", { agent: SCRIBE_AGENT }), undefined);
+  await h.addSession({ id: "plain-main.Scribe", kind: "sub", parent: main, agentName: SCRIBE_AGENT });
+  writeFileSync(briefPath(h.coordinationDir, chain, 1), briefMarkdown(CHECKPOINT_BRIEF_SECTIONS));
+  return { h, main, chain };
 }
 
 describe("the tmux environment gate (stories 29, 34)", () => {
@@ -942,5 +977,104 @@ describe("crash after the claim (story 42)", () => {
     assert.equal(details(committed).status, "committed", text(committed));
     assert.equal(recordOf(h, chain).succession?.state, "closed");
     assert.deepEqual(recordOf(h, chain).succession?.owed, []);
+  });
+});
+
+describe("the first prompt of the fresh session (stories 11, 14)", () => {
+  const TOKEN = "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f.plainSecretForTests";
+  const BRIEF = "/coordination/successions/0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f/1/brief.md";
+  const CLAIM = `subagent_claim_succession ${JSON.stringify({ token: TOKEN })}`;
+
+  test("plain: claims the token, names the brief and continues from Next Stage without supervisor wording (story 11)", () => {
+    const prompt = firstPrompt({ briefPath: BRIEF, token: TOKEN, form: "plain" });
+    assert.ok(prompt.includes(CLAIM), prompt);
+    assert.ok(prompt.includes(BRIEF), prompt);
+    assert.ok(prompt.includes('"Next Stage"'), prompt);
+    assert.match(prompt, /continue the current Stage from its "Next Stage" section/i);
+    assert.match(prompt, /Do not act before the claim succeeds/, prompt);
+    assert.equal(/supervisor/i.test(prompt), false, prompt);
+    assert.equal(/implementation/i.test(prompt), false, prompt);
+  });
+
+  test("managed: returns today's text byte for byte (story 11)", () => {
+    const expected =
+      "You are the next supervisor of this omp run, launched in a fresh tmux pane. " +
+      `First call ${CLAIM} to take over supervisor authority. ` +
+      `Then read the succession brief at ${BRIEF} and reconcile it before dispatching further work. ` +
+      "Do not act as supervisor before the claim succeeds. " +
+      "Do not ask the user anything while an implementation still runs: decide open choices yourself, and hold owed approvals until work is stopped, just before merge.";
+    assert.equal(firstPrompt({ briefPath: BRIEF, token: TOKEN, form: "managed" }), expected);
+  });
+});
+
+describe("the plain-succession launch (stories 6, 11, 13)", () => {
+  test("a plain launch forwards OMP_SUCCESSION_PLAIN=1 in sorted order and ends with the plain prompt (stories 11, 13)", async () => {
+    setTmuxEnv();
+    setForwardedOmpEnv();
+    process.env.OMP_SUCCESSION_PLAIN = "1";
+    const { h, main, chain } = await plainReadyToLaunch();
+    launch(main);
+    await flush();
+
+    assert.equal(recordOf(h, chain).succession?.state, "launching");
+    assert.equal(main.execCalls.length, 1);
+    const call = main.execCalls[0]!;
+    assert.equal(call.command, "tmux");
+    assert.equal(call.args[0], "split-window");
+    const forwarded: string[] = [];
+    for (let index = 0; index < call.args.length - 1; index += 1) {
+      const value = call.args[index + 1]!;
+      if (call.args[index] === "-e" && value.startsWith("OMP_")) forwarded.push(value);
+    }
+    assert.deepEqual(forwarded, [
+      "OMP_HANDOVER_THRESHOLD_TOKENS=99000",
+      "OMP_SUCCESSION_PLAIN=1",
+      "OMP_SUCCESSION_THRESHOLD_TOKENS=127000",
+    ]);
+    assert.equal(
+      call.args.at(-1),
+      firstPrompt({ briefPath: briefPath(h.coordinationDir, chain, 1), token: launchedToken(main), form: "plain" }),
+    );
+    assert.equal(/supervisor|implementation/i.test(call.args.at(-1)!), false);
+  });
+
+  test("a plain attempt without $TMUX fails once and the threshold path never retries it (story 6)", async () => {
+    const { h, main, chain } = await plainReadyToLaunch();
+    main.setCurrentModel({ provider: "deepseek", id: "flash" });
+    main.tick();
+
+    let failed = recordOf(h, chain).succession;
+    assert.equal(failed?.state, "failed");
+    assert.equal(failed?.failure, "succession launch requires $TMUX; succession always fails without tmux");
+    assert.equal(failed?.tokenDigest, null, "no token exists after the failure");
+    assert.equal(main.execCalls.length, 0, "no tmux command ran");
+    const errors = () => main.notifies.filter((notice) => notice.type === "error");
+    assert.equal(errors().length, 1, "the failure is reported once");
+    const revision = recordOf(h, chain).revision;
+
+    await main.fire("turn_end", {});
+    main.tick();
+    main.tick();
+    failed = recordOf(h, chain).succession;
+    assert.equal(failed?.state, "failed", "the threshold path never retries a failed attempt");
+    assert.equal(recordOf(h, chain).revision, revision, "no later write");
+    assert.equal(errors().length, 1, "no second error notice");
+  });
+
+  test("a plain attempt with $TMUX but no $TMUX_PANE fails once (story 6)", async () => {
+    const { h, main, chain } = await plainReadyToLaunch();
+    process.env.TMUX = "/tmp/tmux-1000/default,4242,0";
+    main.setCurrentModel({ provider: "deepseek", id: "flash" });
+    main.tick();
+
+    const failed = recordOf(h, chain).succession;
+    assert.equal(failed?.state, "failed");
+    assert.equal(
+      failed?.failure,
+      "succession launch requires $TMUX_PANE; succession always fails without tmux",
+    );
+    assert.equal(failed?.tokenDigest, null);
+    assert.equal(main.execCalls.length, 0);
+    assert.equal(main.notifies.filter((notice) => notice.type === "error").length, 1);
   });
 });
