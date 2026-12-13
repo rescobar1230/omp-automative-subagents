@@ -433,7 +433,7 @@ describe("succession record", () => {
     });
   });
 
-  it("records the brief form at arming and carries it through issue and claim (stories 2, 3)", async () => {
+  it("records the brief form at arming and carries it through issue and claim (Decision 2)", async () => {
     await withTempDir("core-succession-form", async (root) => {
       const clock = createFakeClock();
       const io = clockedCoordinationIo(clock);
