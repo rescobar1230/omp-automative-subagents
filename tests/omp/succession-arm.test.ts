@@ -1077,12 +1077,22 @@ describe("plain-session succession (Spec #74 stories 1, 3, 4, 5, 14)", () => {
     console.error = (...args: unknown[]) => {
       logged.push(args.map((arg) => String(arg)).join(" "));
     };
+    // The pane kill reads the session's own `$TMUX_PANE`; pin it so the test
+    // does not depend on whether the runner itself sits in tmux.
+    const savedTmux = process.env.TMUX;
+    const savedPane = process.env.TMUX_PANE;
+    process.env.TMUX = "/tmp/tmux-test/default,1,0";
+    process.env.TMUX_PANE = "%1";
     try {
       await main.fire("turn_end", {});
       main.tick();
       await main.fire("turn_end", {});
     } finally {
       console.error = originalError;
+      if (savedTmux === undefined) delete process.env.TMUX;
+      else process.env.TMUX = savedTmux;
+      if (savedPane === undefined) delete process.env.TMUX_PANE;
+      else process.env.TMUX_PANE = savedPane;
     }
 
     assert.deepEqual(logged, [], "no error line, in particular no stale-index advice");
