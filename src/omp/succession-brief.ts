@@ -1,7 +1,8 @@
 /**
- * Succession brief (Spec #44 stories 15, 17, 18, 20, 24, 25): where the brief
- * and the per-implementation snapshots live, the five sections the brief must
- * carry, and the snapshot writer that feeds the succession scribe.
+ * Succession brief (Spec #44 stories 15, 17, 18, 20, 24, 25; Spec #74 stories
+ * 7–10): where the brief and the per-implementation snapshots live, the
+ * sections a managed or plain brief must carry, and the snapshot writer that
+ * feeds the succession scribe.
  *
  * Everything lives under `<coordinationDir>/successions/<chain>/<term>/`;
  * nothing here writes into the repository. The snapshot writer also removes
@@ -15,12 +16,14 @@ import { isImplementationId, type ImplementationState } from "../core/coordinati
 import {
   readSuccessionRecord,
   successionTermDir,
+  type SuccessionForm,
   type SuccessionRecord,
 } from "../core/succession.ts";
 
 /**
- * The five `##` headings a succession brief must carry, in order. `checkBrief`
- * compares case- and whitespace-insensitively but keeps this sequence.
+ * The five `##` headings a managed succession brief must carry, in order.
+ * `checkBrief` compares case- and whitespace-insensitively but keeps this
+ * sequence.
  */
 export const BRIEF_SECTIONS: readonly string[] = [
   "Role",
@@ -28,6 +31,21 @@ export const BRIEF_SECTIONS: readonly string[] = [
   "Open user Approvals and conversation",
   "Pending stop deliveries, integration and push work",
   "Next step",
+];
+
+/** The eleven Checkpoint-note `##` headings of a plain succession brief, in order (story 7). */
+export const CHECKPOINT_BRIEF_SECTIONS: readonly string[] = [
+  "What exists now",
+  "What changed",
+  "What we learned",
+  "Corrections",
+  "Spend",
+  "Time",
+  "ETA was / now",
+  "Acceptance check",
+  "Decisions made",
+  "Questions for you",
+  "Next Stage",
 ];
 
 /** `<coordinationDir>/successions/<chain>/<term>/brief.md`. */
@@ -56,38 +74,42 @@ function headingsOf(markdown: string): string[] {
 }
 
 /**
- * Check that the brief carries exactly the five required `##` headings, in
- * order, with no other `##` heading (D31). Missing sections are reported in
- * `BRIEF_SECTIONS` order; an extra or repeated `##` heading is reported in
- * `unexpected`. When every heading is present but out of order, the refusal
- * names the one section the forward scan could not place.
+ * Check that the brief carries exactly the required `##` headings of its form,
+ * in order, with no other `##` heading (D31): the five supervisor sections for
+ * a managed attempt, the eleven Checkpoint-note sections for a plain one.
+ * Missing sections are reported in that form's list order; an extra or repeated
+ * `##` heading is reported in `unexpected`. When every heading is present but
+ * out of order, the refusal names the one section the forward scan could not
+ * place.
  */
 export function checkBrief(
   markdown: string,
+  form: SuccessionForm,
 ): { ok: true } | { ok: false; missing: string[]; unexpected?: string[] } {
+  const sections = form === "plain" ? CHECKPOINT_BRIEF_SECTIONS : BRIEF_SECTIONS;
   const headings = headingsOf(markdown);
-  const required = new Set(BRIEF_SECTIONS.map(normalizeHeading));
+  const required = new Set(sections.map(normalizeHeading));
   const present = new Set(headings);
   const counts = new Map<string, number>();
   for (const heading of headings) counts.set(heading, (counts.get(heading) ?? 0) + 1);
   const unexpected = headings.filter(
     (heading) => !required.has(heading) || (counts.get(heading) ?? 0) > 1,
   );
-  const missing = BRIEF_SECTIONS.filter((section) => !present.has(normalizeHeading(section)));
+  const missing = sections.filter((section) => !present.has(normalizeHeading(section)));
   if (missing.length > 0) {
     return { ok: false, missing, ...(unexpected.length > 0 ? { unexpected } : {}) };
   }
   if (unexpected.length > 0) return { ok: false, missing: [], unexpected };
   let next = 0;
   for (const heading of headings) {
-    if (next < BRIEF_SECTIONS.length && heading === normalizeHeading(BRIEF_SECTIONS[next]!)) {
+    if (next < sections.length && heading === normalizeHeading(sections[next]!)) {
       next += 1;
     }
   }
-  if (next === BRIEF_SECTIONS.length) return { ok: true };
+  if (next === sections.length) return { ok: true };
   // Every heading is present, but one appears out of order: name the section
   // the forward scan could not find at its expected position.
-  return { ok: false, missing: [BRIEF_SECTIONS[next]!] };
+  return { ok: false, missing: [sections[next]!] };
 }
 
 /** The owner checkpoint an implementation's handover produced, if any. */
