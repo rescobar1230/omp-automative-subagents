@@ -26,7 +26,7 @@ import {
 import { successionScribePath } from "../../src/omp/hooks/succession-watch.ts";
 import { CHECKPOINT_BRIEF_SECTIONS, briefPath } from "../../src/omp/succession-brief.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
-import { createHarness, type ExecCall, type FakeSession, type Harness } from "./harness.ts";
+import { createHarness, sectionMarkdown, type ExecCall, type FakeSession, type Harness } from "./harness.ts";
 
 const SCRIBE_AGENT = "succession-scribe";
 const PANE = "%7";
@@ -73,10 +73,6 @@ function text(result: ToolResult): string {
 
 function details(result: ToolResult): Record<string, any> {
   return (result.details ?? {}) as Record<string, any>;
-}
-
-function checkpointBrief(): string {
-  return CHECKPOINT_BRIEF_SECTIONS.map((section) => `## ${section}\n\n${section} content.`).join("\n\n");
 }
 
 function followUps(session: FakeSession) {
@@ -159,7 +155,7 @@ async function prepareLaunch(
   assert.equal(await session.fire("before_subagent_spawn", { agent: SCRIBE_AGENT }), undefined);
   const scribe = await h.addSession({ id: scribeId, kind: "sub", parent: session, agentName: SCRIBE_AGENT });
   assert.equal(recordOf(h, chain).succession?.scribe?.sessionFile, scribe.sessionFile, "the scribe binds");
-  writeFileSync(briefPath(h.coordinationDir, chain, term), checkpointBrief());
+  writeFileSync(briefPath(h.coordinationDir, chain, term), sectionMarkdown(CHECKPOINT_BRIEF_SECTIONS));
   return scribe;
 }
 
@@ -198,6 +194,26 @@ async function claimAs(h: Harness, id: string, token: string): Promise<FakeSessi
   assert.ok(!claimed.isError, text(claimed));
   return claimant;
 }
+
+describe("the plain armed freeze (Spec #74 Testing Decisions)", () => {
+  test("a plain session's task is refused while armed, naming the chain and armed", async () => {
+    const { h, main } = await plainHarness();
+    setContext(main);
+    await main.fire("turn_end", {});
+    main.tick();
+    const chain = chainOf(h, main);
+    assert.equal(recordOf(h, chain).succession?.state, "armed");
+
+    const blocked = await main.fire("tool_call", {
+      toolName: "task",
+      toolCallId: "tc-plain-armed-task",
+      input: { agent: "mp-worker", task: "slice" },
+    });
+    assert.equal(blocked?.block, true, "a plain session's task is refused while armed");
+    assert.ok(blocked.reason.includes(chain), blocked.reason);
+    assert.match(blocked.reason, /armed/);
+  });
+});
 
 describe("the plain claim and the old pane (story 12)", () => {
   test("a plain claim closes the attempt at once and the old pane dies exactly once", async () => {

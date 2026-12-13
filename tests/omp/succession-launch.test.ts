@@ -32,7 +32,7 @@ import type { ToolResult } from "../../src/omp/host.ts";
 import { successionScribePath } from "../../src/omp/hooks/succession-watch.ts";
 import { BRIEF_SECTIONS, CHECKPOINT_BRIEF_SECTIONS, briefPath } from "../../src/omp/succession-brief.ts";
 import { firstPrompt } from "../../src/omp/succession-launch.ts";
-import { createHarness, type FakeSession, type Harness } from "./harness.ts";
+import { createHarness, sectionMarkdown, type FakeSession, type Harness } from "./harness.ts";
 
 const OWNER_AGENT = "mp-orchestrator";
 const SCRIBE_AGENT = "succession-scribe";
@@ -93,10 +93,6 @@ function chainOf(h: Harness, session: FakeSession): string {
   const chain = findChainForSession(h.coordinationDir, session.sessionId);
   assert.ok(chain, "the session heads a chain");
   return chain;
-}
-
-function briefMarkdown(sections: readonly string[] = BRIEF_SECTIONS): string {
-  return sections.map((section) => `## ${section}\n\n${section} content.`).join("\n\n");
 }
 
 function setTmuxEnv(pane: string = PANE): void {
@@ -202,7 +198,7 @@ async function readyToLaunch(): Promise<LaunchSetup> {
   main.tick();
   assert.equal(await main.fire("before_subagent_spawn", { agent: SCRIBE_AGENT }), undefined);
   await h.addSession({ id: "main.Scribe", kind: "sub", parent: main, agentName: SCRIBE_AGENT });
-  writeFileSync(briefPath(h.coordinationDir, chain, 1), briefMarkdown());
+  writeFileSync(briefPath(h.coordinationDir, chain, 1), sectionMarkdown(BRIEF_SECTIONS));
   return { h, main, owner, chain };
 }
 
@@ -248,7 +244,7 @@ async function plainReadyToLaunch(): Promise<PlainLaunchSetup> {
   main.tick();
   assert.equal(await main.fire("before_subagent_spawn", { agent: SCRIBE_AGENT }), undefined);
   await h.addSession({ id: "plain-main.Scribe", kind: "sub", parent: main, agentName: SCRIBE_AGENT });
-  writeFileSync(briefPath(h.coordinationDir, chain, 1), briefMarkdown(CHECKPOINT_BRIEF_SECTIONS));
+  writeFileSync(briefPath(h.coordinationDir, chain, 1), sectionMarkdown(CHECKPOINT_BRIEF_SECTIONS));
   return { h, main, chain };
 }
 

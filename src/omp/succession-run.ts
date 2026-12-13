@@ -19,12 +19,14 @@
  * `briefing`. A `preparing` attempt whose owners do not acknowledge within
  * `SUCCESSION_READY_TIMEOUT_MS` of `preparedAt` takes the failure path.
  *
- * In `briefing` the driver writes one implementation snapshot per supervised
- * registry and sends the old supervisor the single `task` call that launches
- * the succession scribe. Once the scribe's task call was observed, a brief
- * carrying the five required sections moves the attempt to `launching`; a
- * missing section, a missing brief after `SUCCESSION_SCRIBE_TIMEOUT_MS`, or a
- * scribe that ends early takes the same failure path as `preparing`.
+ * In `briefing` the driver writes the attempt form's inputs — one
+ * implementation snapshot per supervised registry for a managed attempt, none
+ * for a plain one — and sends the old supervisor the single `task` call that
+ * launches the succession scribe. Once the scribe's task call was observed, a
+ * brief carrying that form's required sections (the managed sections, or the
+ * plain Checkpoint headings) moves the attempt to `launching`; a missing
+ * section, a missing brief after `SUCCESSION_SCRIBE_TIMEOUT_MS`, or a scribe
+ * that ends early takes the same failure path as `preparing`.
  *
  * In `launching` the driver issues the token and opens the fresh supervisor's
  * tmux pane (no tmux or no model fails first, before any token exists). The new

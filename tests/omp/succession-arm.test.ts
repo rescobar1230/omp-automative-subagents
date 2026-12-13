@@ -11,7 +11,8 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
 
@@ -38,6 +39,7 @@ import {
   type SuccessionRecord,
   type SuccessionState,
 } from "../../src/core/succession.ts";
+import productionExtension from "../../src/omp/extension.ts";
 import {
   DEFAULT_SUCCESSION_THRESHOLD_TOKENS,
   successionPlainFromEnv,
@@ -46,7 +48,7 @@ import {
 import { successionScribePath } from "../../src/omp/hooks/succession-watch.ts";
 import { QUIET_REASON_TURN_NOT_ENDED } from "../../src/omp/succession-quiet.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
-import { createHarness, type FakeSession, type Harness, type HarnessOptions } from "./harness.ts";
+import { createHarness, scribeTaskCalls, type FakeSession, type Harness, type HarnessOptions } from "./harness.ts";
 
 const IMPL = "impl-1";
 const OWNER_AGENT = "mp-orchestrator";
@@ -154,22 +156,6 @@ function followUps(session: FakeSession) {
 /** Model-facing steers, the messages that never start a turn. */
 function steers(session: FakeSession) {
   return session.sent.filter((sent) => sent.options?.deliverAs === "steer");
-}
-
-const SCRIBE_AGENT = "succession-scribe";
-
-/** The `task {...}` calls the briefing follow-ups carried for the scribe. */
-function scribeTaskCalls(session: FakeSession): { agent: string; task: string }[] {
-  const calls: { agent: string; task: string }[] = [];
-  for (const sent of followUps(session)) {
-    for (const match of sent.message.content.matchAll(/^task (\{.*\})$/gm)) {
-      const parsed = JSON.parse(match[1]!) as { agent?: unknown; task?: unknown };
-      if (parsed.agent === SCRIBE_AGENT && typeof parsed.task === "string") {
-        calls.push({ agent: SCRIBE_AGENT, task: parsed.task });
-      }
-    }
-  }
-  return calls;
 }
 
 /** A main session that supervises no registry. */
@@ -290,6 +276,60 @@ describe("plain-session opt-in parsing (story 1, Decision 1)", () => {
     assert.equal(parse("1"), true, "the exact string 1 opts in");
     for (const value of [undefined, "", "0", "true", " 1", "1 ", "yes"]) {
       assert.equal(parse(value), false, `${JSON.stringify(value)} does not opt in`);
+    }
+  });
+});
+
+describe("the production default export's plain opt-in (Spec #74 Decision 1)", () => {
+  test("arms a session only when OMP_SUCCESSION_PLAIN=1 is in the environment", async () => {
+    const savedEnv = new Map<string, string | undefined>();
+    for (const key of Object.keys(process.env)) {
+      if (key === "TMUX" || key === "TMUX_PANE" || key.startsWith("OMP_")) savedEnv.set(key, process.env[key]);
+    }
+    for (const key of savedEnv.keys()) delete process.env[key];
+    const savedHome = process.env.HOME;
+    const home = mkdtempSync(join(tmpdir(), "omp-plain-entry-"));
+    process.env.HOME = home;
+    try {
+      // The production entry reads process.env for its coordination root and
+      // agent definitions, so the fake HOME keeps both inside the test.
+      const h = await createHarness({ factory: productionExtension });
+      harnesses.push(h);
+      const agentsDir = join(home, ".omp", "agent", "agents");
+      mkdirSync(agentsDir, { recursive: true });
+      writeFileSync(join(agentsDir, "succession-scribe.md"), "---\nname: succession-scribe\n---\n");
+      const coordinationDir = join(home, ".omp", "agent", "coordination");
+
+      const unset = await h.addSession({ id: "env-unset", kind: "main" });
+      setContext(unset);
+      await unset.fire("turn_end", {});
+      unset.tick();
+      assert.equal(
+        findChainForSession(coordinationDir, unset.sessionId),
+        null,
+        "without the variable the session stays unarmed",
+      );
+
+      process.env.OMP_SUCCESSION_PLAIN = "1";
+      const optedIn = await h.addSession({ id: "env-plain", kind: "main" });
+      setContext(optedIn);
+      await optedIn.fire("turn_end", {});
+      optedIn.tick();
+      const chain = findChainForSession(coordinationDir, optedIn.sessionId);
+      assert.ok(chain, "the default export arms the opted-in session");
+      const attempt = readSuccessionRecord(coordinationDir, chain)?.succession;
+      assert.equal(attempt?.state, "armed");
+      assert.equal(attempt?.form, "plain");
+    } finally {
+      for (const key of Object.keys(process.env)) {
+        if (key === "TMUX" || key === "TMUX_PANE" || key.startsWith("OMP_")) delete process.env[key];
+      }
+      for (const [key, value] of savedEnv) {
+        if (value !== undefined) process.env[key] = value;
+      }
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });
