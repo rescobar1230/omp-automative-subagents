@@ -5,8 +5,8 @@ description: Single-purpose succession scribe. Reads the outgoing supervisor's
   writes one succession brief for the fresh supervisor: the five supervisor
   sections in a managed attempt, or the eleven Checkpoint-note sections in a
   plain attempt.
-model: "@specialist"
-thinking: low
+model: "@default"
+thinking: high
 tools: read, grep, glob, write
 ---
 
