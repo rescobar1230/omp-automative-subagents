@@ -994,13 +994,13 @@ describe("the first prompt of the fresh session (stories 11, 14)", () => {
     assert.equal(/implementation/i.test(prompt), false, prompt);
   });
 
-  test("managed: claims with --token as supervisor and reconciles the brief (story 11)", () => {
+  test("managed: claims with --token as supervisor, reconciles the brief and names the completion report as the only user touchpoint (story 11; Spec #86 story 7)", () => {
     const expected =
       "You are the next supervisor of this omp run, launched in a fresh tmux pane. " +
       `First call \`subagent_claim_succession --token ${TOKEN}\` to take over supervisor authority. ` +
       `Then read the succession brief at ${BRIEF} and reconcile it before dispatching further work. ` +
       "Do not act as supervisor before the claim succeeds. " +
-      "Do not ask the user anything while an implementation still runs: decide open choices yourself, and hold owed approvals until work is stopped, just before merge.";
+      "Do not ask the user anything while an implementation still runs: decide open choices yourself and record them; the completion report is the only user touchpoint.";
     assert.equal(firstPrompt({ briefPath: BRIEF, token: TOKEN, form: "managed" }), expected);
   });
 });

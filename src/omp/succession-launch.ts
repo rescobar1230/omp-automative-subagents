@@ -92,6 +92,6 @@ export function firstPrompt(input: { briefPath: string; token: string; form: Suc
     `First call ${claim} to take over supervisor authority.`,
     `Then read the succession brief at ${input.briefPath} and reconcile it before dispatching further work.`,
     "Do not act as supervisor before the claim succeeds.",
-    "Do not ask the user anything while an implementation still runs: decide open choices yourself, and hold owed approvals until work is stopped, just before merge.",
+    "Do not ask the user anything while an implementation still runs: decide open choices yourself and record them; the completion report is the only user touchpoint.",
   ].join(" ");
 }

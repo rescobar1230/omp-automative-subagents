@@ -99,6 +99,8 @@ export interface FakeSession {
   toolNames(): string[];
   /** The JSON schema a registered tool advertises to the model. */
   toolSchema(name: string): JsonSchema;
+  /** The description a registered tool advertises to the model. */
+  toolDescription(name: string): string;
   callTool(name: string, params: Record<string, unknown>): Promise<ToolResult>;
   /** Run a registered slash command in this session with this session's ctx. */
   runCommand(name: string, args?: string): Promise<void>;
@@ -333,6 +335,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const tool = tools.get(name);
         if (!tool) throw new Error(`tool ${name} is not registered in session ${options.id}`);
         return tool.parameters;
+      },
+      toolDescription(name) {
+        const tool = tools.get(name);
+        if (!tool) throw new Error(`tool ${name} is not registered in session ${options.id}`);
+        return tool.description;
       },
       async callTool(name, params) {
         const tool = tools.get(name);

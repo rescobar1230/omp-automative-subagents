@@ -24,7 +24,10 @@ const oneOf = (values: readonly string[], description: string): JsonSchema => ({
 export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
   type: "object",
   properties: {
-    action: oneOf(ACTIONS, "The handover action to run."),
+    action: oneOf(
+      ACTIONS,
+      "The handover action to run; see the tool description's per-action lines for when to use each and what it returns.",
+    ),
     implementation: string("Managed implementation identity (required for every action)."),
     agent: string("For action=establish: the agent definition the managed owner runs (for example mp-orchestrator)."),
     checkpoint_dir: string(
@@ -36,7 +39,7 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
       type: "boolean",
       description:
         "For action=establish: unattended run. While this implementation is not stopped, the supervisor's ask " +
-        "tool is refused; questions wait until work is stopped, just before merge. Subagents are never affected.",
+        "tool is refused; questions go to the completion report. Subagents are never affected.",
     },
     task: string("For action=establish: the approved brief handed to the managed owner."),
     handover_id: string("Handover id; defaults to the current handover."),

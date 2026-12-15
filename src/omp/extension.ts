@@ -6,7 +6,15 @@ import { CONTEXT_HANDOVER_TOKENS } from "../core/context-policy.ts";
 import { defaultCoordinationDir } from "../core/coordination.ts";
 import type { OwnerIdentity } from "../core/owner-identity.ts";
 import { DEFAULT_SUCCESSION_THRESHOLD_TOKENS } from "../core/succession.ts";
-import { ACTIONS, actions, ownerTools, type Action, type ActionHandler, type OwnerTool } from "./actions/index.ts";
+import {
+  ACTION_DESCRIPTIONS,
+  ACTIONS,
+  actions,
+  ownerTools,
+  type Action,
+  type ActionHandler,
+  type OwnerTool,
+} from "./actions/index.ts";
 import { runSuccessionCommand, SUCCESSION_COMMAND } from "./commands/succession.ts";
 import type {
   ExtensionAPI,
@@ -275,8 +283,8 @@ function register(
     name: "subagent_handover",
     label: "Subagent handover",
     description:
-      "Managed-owner coordination (supervisor; the exact current owner may call status and scope-free reconcile): " +
-      `${ACTIONS.join(", ")}.`,
+      `Managed-owner coordination (supervisor; current owner: status, scope-free reconcile): ${ACTIONS.join(", ")}.\n` +
+      ACTIONS.map((action) => `\`${action}\`: ${ACTION_DESCRIPTIONS[action]}`).join("\n"),
     parameters: SUBAGENT_HANDOVER_PARAMETERS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const action = params.action;
