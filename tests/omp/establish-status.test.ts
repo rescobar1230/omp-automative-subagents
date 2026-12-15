@@ -28,7 +28,8 @@ import {
   type ImplementationState,
   type WorkerRecord,
 } from "../../src/core/coordination.ts";
-import type { ContinuationProjection, ImplementationStatus } from "../../src/core/projection.ts";
+import type { ImplementationStatus } from "../../src/core/projection.ts";
+import { continuationStatusText, type ContinuationView } from "../../src/omp/actions/continuation.ts";
 import type { ToolResult } from "../../src/omp/host.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 import { isCompleteSubagentLoadout } from "../../src/core/session.ts";
@@ -40,7 +41,7 @@ function text(result: ToolResult): string {
 }
 
 /** The `status` action's `details` contract: `{status: "ok", ...projectStatus, continuation}`. */
-type StatusDetails = ImplementationStatus & { status: "ok"; continuation: ContinuationProjection };
+type StatusDetails = ImplementationStatus & { status: "ok"; continuation: ContinuationView };
 
 function okStatus(result: ToolResult): StatusDetails {
   assert.equal(result.details?.status, "ok", text(result));
@@ -780,4 +781,92 @@ describe("inherited managed-parent isolation", () => {
       }
     });
   }
+});
+
+describe("story 2 narrative sample marker", () => {
+  let h: Harness;
+  let main: FakeSession;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    await establishOwner(h, main);
+  });
+  afterEach(() => h.dispose());
+
+  async function acknowledgedStatus(checkpoint: string) {
+    acknowledge(h, prepare(h, main), checkpoint);
+    const result = await status(main);
+    assert.ok(!result.details?.error, text(result));
+    return { result, view: okStatus(result).continuation };
+  }
+
+  test("story 2: renders a 300-character sample whole and marks a 301-character sample with length and checkpoint path", async () => {
+    const atLimitBody = `${"a".repeat(299)}\n`;
+    const { result: whole, view: wholeView } = await acknowledgedStatus(atLimitBody);
+    assert.equal(wholeView.checkpoint.sample, atLimitBody);
+    assert.ok(text(whole).includes(`Narrative sample: ${"a".repeat(299)} \n`), text(whole));
+    assert.doesNotMatch(text(whole), /cut at 300/);
+
+    const path = wholeView.checkpoint.path;
+    assert.ok(path, "acknowledged checkpoint carries a path");
+    writeFileSync(path, `${"a".repeat(300)}\n`, "utf8");
+    const cut = await status(main);
+    assert.ok(!cut.details?.error, text(cut));
+    assert.equal(okStatus(cut).continuation.checkpoint.path, path);
+    assert.ok(
+      text(cut).includes(
+        `Narrative sample: ${"a".repeat(300)}… (cut at 300 of 301 characters; full checkpoint at ${path})`,
+      ),
+      text(cut),
+    );
+  });
+
+  test("story 2: shows both (sample truncated) and the 300-character marker for a checkpoint over the 4,096-byte cap", async () => {
+    const oversized = "z".repeat(4_096 + 64);
+    const { result, view } = await acknowledgedStatus(oversized);
+    assert.equal(view.checkpoint.truncated, true);
+    assert.ok(text(result).includes("(sample truncated)"), text(result));
+    assert.ok(
+      text(result).includes(
+        `… (cut at 300 of 4096 characters; full checkpoint at ${view.checkpoint.path})`,
+      ),
+      text(result),
+    );
+  });
+
+  test("story 2: counts characters after whitespace collapse and leaves a raw-long but collapsed-short sample whole", async () => {
+    const rawLongCollapsedCut = `${"a".repeat(150)}\n\n${"b".repeat(150)}`;
+    assert.ok(rawLongCollapsedCut.length > 300);
+    const { result, view } = await acknowledgedStatus(rawLongCollapsedCut);
+    const path = view.checkpoint.path;
+    assert.ok(
+      text(result).includes(
+        `Narrative sample: ${"a".repeat(150)} ${"b".repeat(149)}… (cut at 300 of 302 characters; full checkpoint at ${path})`,
+      ),
+      text(result),
+    );
+
+    const rawLongCollapsedWhole = `${"a".repeat(150)}\n\n\n${"b".repeat(148)}`;
+    assert.ok(rawLongCollapsedWhole.length > 300);
+    writeFileSync(String(path), `${rawLongCollapsedWhole}\n`, "utf8");
+    const whole = await status(main);
+    assert.ok(!whole.details?.error, text(whole));
+    assert.ok(
+      text(whole).includes(`Narrative sample: ${"a".repeat(150)} ${"b".repeat(148)} \n`),
+      text(whole),
+    );
+    assert.doesNotMatch(text(whole), /cut at 300/);
+  });
+
+  test("story 2: omits the full-checkpoint clause from the marker when the checkpoint path is null", async () => {
+    const { view } = await acknowledgedStatus("x".repeat(301));
+    assert.ok(view.checkpoint.path, "status view carries the checkpoint path");
+    const withoutPath = continuationStatusText({
+      ...view,
+      checkpoint: { ...view.checkpoint, path: null },
+    });
+    assert.ok(withoutPath.includes("… (cut at 300 of 302 characters)"), withoutPath);
+    assert.ok(!withoutPath.includes("full checkpoint at"), withoutPath);
+  });
 });

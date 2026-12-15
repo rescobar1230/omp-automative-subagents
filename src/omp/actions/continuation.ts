@@ -215,8 +215,14 @@ export function continuationStatusText(view: ContinuationView): string {
         : view.checkpoint.stopRelation === "no-stop"
           ? "no stop evidence"
           : "relation unknown";
-  const narrativeSample = view.checkpoint.sample
-    ? ` Narrative sample: ${view.checkpoint.sample.replace(/\s+/g, " ").slice(0, 300)}`
+  const collapsedSample = view.checkpoint.sample?.replace(/\s+/g, " ");
+  const narrativeSample = collapsedSample
+    ? ` Narrative sample: ${
+        collapsedSample.length <= 300
+          ? collapsedSample
+          : `${collapsedSample.slice(0, 300)}… (cut at 300 of ${collapsedSample.length} characters` +
+            `${view.checkpoint.path ? `; full checkpoint at ${view.checkpoint.path}` : ""})`
+      }`
     : "";
   const candidates = view.candidateEvidence.available
     ? `candidate evidence present (${view.candidateEvidence.candidates.integrated.length} integrated, ` +
