@@ -30,6 +30,7 @@ import {
   finishWorker,
   markHandoverLaunchState,
   markOwnerExited,
+  mutateImplementation,
   ownerFromInput,
   readImplementation,
   recordReadyAck,
@@ -232,6 +233,35 @@ describe("automatic context-threshold handover", () => {
     assert.equal(state.handover?.id, first.handover?.id, "one automatic handover per owner generation");
     assert.equal(state.contextHandover?.triggeredAt, first.contextHandover?.triggeredAt);
     assert.equal(requests(owner).length, 1, "the checkpoint request is never duplicated");
+  });
+
+  test("story 1: a fenced owner with a checkpoint directory is told bash writes are refused and write/edit stay open inside it", async () => {
+    const checkpointDir = join(h.root, "coord", "impl-1");
+    mutateImplementation(h.coordinationDir, IMPL, (state) => ({ ...state!, checkpointDir }));
+    await turnAt(owner, usage(127_000));
+    const sent = requests(owner);
+    assert.equal(sent.length, 1, "exactly one checkpoint request");
+    const content = String(sent[0]?.message.content);
+    assert.ok(content.includes(checkpointDir), content);
+    assert.ok(
+      content.includes(
+        `(bash writes are refused now; the write and edit tools stay open only for files inside ${checkpointDir} until you call subagent_ready)`,
+      ),
+      content,
+    );
+    assert.ok(content.includes("bash writes are refused now"), content);
+    assert.ok(content.includes("until you call subagent_ready"), content);
+    assert.equal(content.includes("file writes are fenced"), false, content);
+  });
+
+  test("story 1: a fenced owner without a checkpoint directory is told file writes are refused without a directory clause", async () => {
+    await turnAt(owner, usage(127_000));
+    const sent = requests(owner);
+    assert.equal(sent.length, 1, "exactly one checkpoint request");
+    const content = String(sent[0]?.message.content);
+    assert.ok(content.includes("(file writes are refused now)"), content);
+    assert.equal(content.includes("stay open only for files inside"), false, content);
+    assert.equal(content.includes("bash writes are refused now"), false, content);
   });
 
   // hand 3338
