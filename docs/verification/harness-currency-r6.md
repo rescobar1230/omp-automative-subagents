@@ -71,6 +71,6 @@ The one-line system-prompt tool summary shows only the first line of the `subage
 
 | Check | Drift | Disposition |
 | --- | --- | --- |
-| 1 | Check 1 ran before merge per Decision register entry 4, deviating from the Spec wording "after merge". | Confirmed deviation; to be confirmed by the user. The Supervisor reruns check 1 from the primary checkout after merge and reports it in the completion report. |
-| Setup | omp warned that the default model `claude-code/claude-opus-5-5:high` was not found and used `deepseek/deepseek-v4-pro`. | Environment drift. Both checks ran on the fallback. |
-| 2 | The live copy was updated by the afishtant session after the run. | Outside this run; the diff above is the observed run evidence. |
+| 1 | Check 1 ran before merge, from the integration worktree, per Decision register entry 4; the Spec says "after merge", from the primary checkout. | Listed for the user to confirm. The Supervisor reruns check 1 from the primary checkout after merge and reports it in the completion report. |
+| Setup | omp warned that the default model `claude-code/claude-opus-5-5:high` was not found and used `deepseek/deepseek-v4-pro`. | Environment drift. Check 1 ran on the fallback; check 2 needs no model. |
+| 2 | The live copy still carries the old sentence; it was not changed in this run. | The afishtant session applies the story 6 sentence to the live copy after the run, outside this run. |
