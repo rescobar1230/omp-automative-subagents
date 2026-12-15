@@ -1002,9 +1002,9 @@ export interface ImplementationState {
   checkpointDir: string | null;
   /**
    * Unattended run (Blueprint): while this implementation's execution is not
-   * stopped, the supervisor's `ask` is refused, so the user is asked only once
-   * work is stopped, just before merge. False (legacy or not supplied) leaves
-   * `ask` open, as ordinary delegation runs may ask mid-run.
+   * stopped, the supervisor's `ask` is refused and questions go to the
+   * completion report. False (legacy or not supplied) leaves `ask` open, as
+   * ordinary delegation runs may ask mid-run.
    */
   deferUserQuestions: boolean;
   createdAt: number;

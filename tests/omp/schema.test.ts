@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 
+import { ACTIONS } from "../../src/omp/actions/index.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
 /** Parameters each tool's handlers read, from the action and tool modules. */
@@ -84,5 +85,31 @@ describe("tool schemas", () => {
     for (const tool of Object.keys(READ_BY_HANDLERS)) {
       assert.equal("coordination_dir" in ((s.toolSchema(tool).properties ?? {}) as object), false, tool);
     }
+  });
+
+  test("subagent_handover description gives every action exactly one non-empty line", () => {
+    const lines = s.toolDescription("subagent_handover").split("\n");
+    for (const action of ACTIONS) {
+      const prefix = `\`${action}\`: `;
+      const matching = lines.filter((line) => line.startsWith(prefix));
+      assert.equal(matching.length, 1, `expected one line starting ${JSON.stringify(prefix)}`);
+      assert.ok(matching[0]!.slice(prefix.length).trim().length > 0, `${action} has no description text`);
+    }
+  });
+
+  test("action parameter description points to the tool description's per-action lines", () => {
+    const properties = (s.toolSchema("subagent_handover").properties ?? {}) as Record<string, { description?: string }>;
+    const description = properties.action?.description ?? "";
+    assert.notEqual(description, "The handover action to run.");
+    assert.match(description, /tool description/i);
+  });
+
+  test("defer_user_questions says ask is refused until stopped and questions go to the completion report", () => {
+    const properties = (s.toolSchema("subagent_handover").properties ?? {}) as Record<string, { description?: string }>;
+    assert.equal(
+      properties.defer_user_questions?.description,
+      "For action=establish: unattended run. While this implementation is not stopped, the supervisor's ask " +
+        "tool is refused; questions go to the completion report. Subagents are never affected.",
+    );
   });
 });
