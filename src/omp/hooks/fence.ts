@@ -280,6 +280,17 @@ function fileTargets(call: EffectiveCall, cwd: string): string[] | null {
 }
 
 /**
+ * The checkpoint directory the fenced exact owner may still write and edit,
+ * or null when no owner fence holds, the handover is acknowledged, or the
+ * implementation has no `checkpointDir`.
+ */
+export function checkpointWritesOpen(state: ImplementationState): string | null {
+  const fenced = ownerFence(state);
+  if (!fenced || fenced === "acknowledged") return null;
+  return state.checkpointDir;
+}
+
+/**
  * What the fenced exact current owner may still do (retro finding 2): message
  * its supervisor, and save narrative checkpoints inside the implementation's
  * `checkpointDir`. The supervisor is the owner's direct parent (establishment
@@ -295,9 +306,9 @@ function fencedOwnerAllowance(ctx: ExtensionContext, call: EffectiveCall, state:
     const message = AGENT_TARGET.exec(path);
     if (message) return !!ctx.agent.parentId && message[1] === ctx.agent.parentId;
   }
-  if (fenced === "acknowledged" || !state.checkpointDir) return false;
+  const dir = checkpointWritesOpen(state);
+  if (!dir) return false;
   const targets = fileTargets(call, ctx.cwd);
-  const dir = state.checkpointDir;
   return !!targets && targets.every((target) => isInsideDir(dir, target));
 }
 
@@ -311,10 +322,10 @@ function fencedOwnerAllowanceText(ctx: ExtensionContext, state: ImplementationSt
   if (!fenced) return null;
   const allowed: string[] = [];
   if (ctx.agent.parentId) allowed.push(`messages to your supervisor with write agent://${ctx.agent.parentId}`);
-  const files = fenced !== "acknowledged" && !!state.checkpointDir;
-  if (files) allowed.push(`the write and edit tools on files inside ${state.checkpointDir}`);
+  const dir = checkpointWritesOpen(state);
+  if (dir) allowed.push(`the write and edit tools on files inside ${dir}`);
   if (allowed.length === 0) return null;
-  return `Still allowed while fenced: ${allowed.join("; ")}.${files ? " bash writes stay refused, even inside that directory." : ""}`;
+  return `Still allowed while fenced: ${allowed.join("; ")}.${dir ? " bash writes stay refused, even inside that directory." : ""}`;
 }
 
 /** Supervisor actions frozen from `preparing` until the attempt is claimed or fails. */
@@ -506,11 +517,13 @@ function fenceScribe(
 }
 
 /**
- * Unattended runs ask the user only once work is stopped (just before merge):
- * the main session's `ask` is refused while any implementation it supervises
- * was established with `defer_user_questions` and is not yet stopped. A
- * successor supervisor inherits the fence through the chain. Subagents and
- * implementations without the marker are never affected.
+ * Unattended runs ask the user only in the completion report: while a marked
+ * implementation runs, questions are decided and recorded, or held for the
+ * completion report. The main session's `ask` is refused while any
+ * implementation it supervises was established with `defer_user_questions`
+ * and is not yet stopped. A successor supervisor inherits the fence through
+ * the chain. Subagents and implementations without the marker are never
+ * affected.
  */
 function fenceSupervisorAsk(ctx: ExtensionContext, runtime: Runtime, call: EffectiveCall): BlockResult | undefined {
   if (ctx.agent.kind !== "main" || call.toolName !== "ask") return undefined;
@@ -524,9 +537,8 @@ function fenceSupervisorAsk(ctx: ExtensionContext, runtime: Runtime, call: Effec
   }
   if (running.length === 0) return undefined;
   return block(
-    `This unattended run defers user questions until work is stopped: ${running.join(", ")} still running. ` +
-      "Decide the open choice yourself and record it, or hold the question for the completion report; " +
-      "ask becomes available once every such implementation is stopped, just before merge.",
+    `This unattended run defers user questions: ${running.join(", ")} still running. ` +
+      "Decide the open choice yourself and record it, or hold the question for the completion report.",
   );
 }
 

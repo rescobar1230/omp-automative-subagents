@@ -43,6 +43,7 @@ import { ownerQuiescence } from "../quiescence.ts";
 import { findCallerImplementation } from "../registry.ts";
 import { errorMessage, SUBAGENT_HANDOVER_NOTICE } from "../results.ts";
 import type { Runtime } from "../extension.ts";
+import { checkpointWritesOpen } from "./fence.ts";
 import type { HookHandler } from "./index.ts";
 import type { SupervisorCheck } from "./supervisor-poll.ts";
 
@@ -121,6 +122,10 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
 
   const handover = prepared.handover;
   if (!handover) return;
+  const checkpointDir = checkpointWritesOpen(prepared);
+  const writesText = checkpointDir
+    ? `(bash writes are refused now; the write and edit tools stay open only for files inside ${checkpointDir} until you call subagent_ready)`
+    : "(file writes are refused now)";
   try {
     runtime.sendMessage(
       {
@@ -131,7 +136,7 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
           `(threshold ${threshold}). Stop dispatching, resuming, integrating, or mutating implementation work. ` +
           `Write a concise durable checkpoint (stage, decisions, evidence paths, remaining work, live workers) ` +
           `as the checkpoint argument of subagent_ready; the tool persists it at ${handover.checkpointPath} ` +
-          `(file writes are fenced now). Acknowledge readiness by calling:\n` +
+          `${writesText}. Acknowledge readiness by calling:\n` +
           `subagent_ready({ handover_id: "${handover.id}", generation: ${handover.fromGeneration}, checkpoint: "…", summary: "…", pending_work: "…" })\n\n` +
           `After acknowledging, end your turn and wait. Do not poll. The supervisor commits a fresh-context ` +
           `generation ${handover.toGeneration} only after your acknowledgement, observed quiescence, and zero running workers.`,

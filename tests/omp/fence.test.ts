@@ -30,6 +30,7 @@ import {
   type WorkerRecord,
 } from "../../src/core/coordination.ts";
 import type { ToolCallEvent } from "../../src/omp/host.ts";
+import { checkpointWritesOpen } from "../../src/omp/hooks/fence.ts";
 import { createHarness, type FakeSession, type Harness } from "./harness.ts";
 
 const IMPL = "impl-1";
@@ -693,6 +694,27 @@ describe("a fenced exact owner can report to its supervisor and save checkpoints
     assert.doesNotMatch(refused?.reason ?? "", /inside/, "acknowledged checkpoint: no file allowance is advertised");
   });
 
+  test("checkpointWritesOpen names the checkpoint directory only while an unacknowledged owner fence holds", () => {
+    const unfenced = current(h);
+    assert.equal(checkpointWritesOpen(unfenced), null, "no owner fence holds");
+    prepare();
+    const prepared = current(h);
+    assert.equal(checkpointWritesOpen(prepared), checkpointDir, "prepared handover with a checkpoint directory");
+    assert.equal(
+      checkpointWritesOpen({ ...prepared, checkpointDir: null }),
+      null,
+      "prepared handover without a checkpoint directory",
+    );
+    recordReadyAck({
+      coordinationDir: h.coordinationDir,
+      implementationId: IMPL,
+      generation: 1,
+      handoverId: prepared.handover!.id,
+      checkpoint: "# checkpoint",
+    });
+    assert.equal(checkpointWritesOpen(current(h)), null, "acknowledged handover");
+  });
+
   test("without a checkpoint_dir, a fenced owner may only message the supervisor", async () => {
     mutateImplementation(h.coordinationDir, IMPL, (state) => ({ ...state!, checkpointDir: null }));
     stop(h, main);
@@ -767,6 +789,20 @@ describe("unattended runs defer the supervisor's ask until work is stopped", () 
     const result = await call(main, "ask", { html: "<form></form>" });
     assert.equal(result?.block, true);
     assert.ok(result?.reason?.includes(IMPL), result?.reason);
+  });
+
+  test("story 8: a refused supervisor ask says to decide and record or hold for the completion report", async () => {
+    defer();
+    const result = await call(main, "ask", { html: "<form></form>" });
+    assert.equal(result?.block, true);
+    assert.equal(
+      result?.reason,
+      `This unattended run defers user questions: ${IMPL} still running. ` +
+        "Decide the open choice yourself and record it, or hold the question for the completion report.",
+    );
+    assert.ok(result?.reason?.includes(IMPL), result?.reason);
+    assert.equal(result?.reason?.includes("just before merge"), false, result?.reason);
+    assert.equal(result?.reason?.includes("ask becomes available"), false, result?.reason);
   });
 
   test("the supervisor's ask is allowed again once the marked implementation is stopped", async () => {
