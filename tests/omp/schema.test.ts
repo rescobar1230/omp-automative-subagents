@@ -90,6 +90,11 @@ describe("tool schemas", () => {
   test("subagent_handover description gives every action exactly one non-empty line in order", () => {
     const lines = s.toolDescription("subagent_handover").split("\n");
     assert.ok(lines[0]!.endsWith(`: ${ACTIONS.join(", ")}.`), "first line must list every action");
+    assert.ok(
+      lines[0]!.length <= 190,
+      `first line is ${lines[0]!.length} chars; omp 19.4.0 cuts the one-line system-prompt summary at ~197 chars ` +
+        "including the trailing ellipsis, so every action name must fit before the cut",
+    );
     assert.equal(lines.length, ACTIONS.length + 1, "expected a caller line then one line per action");
     ACTIONS.forEach((action, index) => {
       const prefix = `\`${action}\`: `;
