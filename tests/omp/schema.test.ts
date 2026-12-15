@@ -89,6 +89,7 @@ describe("tool schemas", () => {
 
   test("subagent_handover description gives every action exactly one non-empty line in order", () => {
     const lines = s.toolDescription("subagent_handover").split("\n");
+    assert.ok(lines[0]!.endsWith(`: ${ACTIONS.join(", ")}.`), "first line must list every action");
     assert.equal(lines.length, ACTIONS.length + 1, "expected a caller line then one line per action");
     ACTIONS.forEach((action, index) => {
       const prefix = `\`${action}\`: `;

@@ -1,32 +1,44 @@
 # Harness currency R6 manual acceptance (Spec #86)
 
-Date: 2026-12-15. omp 19.4.0, Linux (WSL2). The Supervisor ran both checks in a fresh `omp -p` session.
+Date: 2026-12-15. omp 19.4.0, Linux (WSL2). Manual checks ran in fresh `omp -p` sessions.
 
-Extension loaded explicitly with `-e`, from the integration worktree at `e0af3c1`:
+Extension loaded explicitly with `-e`. First run, from the integration worktree at `e0af3c1`:
 
 ```text
 omp -p --no-session --no-extensions -e /home/rigo/projects/.worktrees/harness-currency-r6/s1-integration/src/omp/extension.ts --max-cost 0.5 "<prompt asking to quote the tool listing and run subagent_handover --help>"
 ```
 
-omp warned that the default model `claude-code/claude-opus-5-5:high` was not found and used `deepseek/deepseek-v4-pro`.
+Second run, from the `s1-fix` worktree after the description change:
+
+```text
+omp -p --no-session --no-extensions -e /home/rigo/projects/.worktrees/harness-currency-r6/s1-fix/src/omp/extension.ts --max-cost 0.5 "Do two things and nothing else. 1) Quote verbatim, in a fenced block, the full entry for the subagent_handover tool command exactly as it appears in your tool listing / system prompt (summary text included). 2) Run the bash command 'subagent_handover --help' and paste its first 20 lines verbatim in a fenced block. Make no other tool calls."
+```
+
+Both runs warned that the default model `claude-code/claude-opus-5-5:high` was not found and used `deepseek/deepseek-v4-pro`.
 
 ## Result
 
 | Check | Verdict | Observed | Evidence |
 | --- | --- | --- | --- |
-| 1. `subagent_handover` tool listing shows the per-action lines | PASS | `subagent_handover --help` printed the caller sentence, then one line per action for all 11 actions in `ACTIONS` order (`establish`, `prepare`, `commit`, `cancel`, `mandate`, `reconcile`, `record`, `status`, `recover`, `restart`, `stop`). The `<action>` argument description read "The handover action to run; see the tool description's per-action lines for when to use each and what it returns." | `/home/rigo/.omp/agent/coordination/blueprint-harness-currency-r6/s1/manual-1/omp-print.txt` |
+| 1a. System-prompt summary lists every action | FAIL | The summary shows the caller sentence followed by `establish, prepare, commit, cancel, mandate, reconcile, record, status, recover, restart,…`. omp truncated the one-line summary with `…` before `stop`; `stop` is not shown. The one-line summary cannot carry per-action lines in omp 19.4.0; Decision register entry 6 (https://github.com/rescobar1230/omp-automative-subagents/issues/86#issuecomment-7720393568) is the interpretation for the user to confirm | `/home/rigo/.omp/agent/coordination/blueprint-harness-currency-r6/s1/manual-1/omp-print-2.txt` |
+| 1b. `subagent_handover --help` shows one line per action | PASS | The help printed the caller sentence with all 11 actions ending `stop.`, then one line per action for all 11 actions in `ACTIONS` order (`establish`, `prepare`, `commit`, `cancel`, `mandate`, `reconcile`, `record`, `status`, `recover`, `restart`, `stop`). The `<action>` argument description read "The handover action to run; see the tool description's per-action lines for when to use each and what it returns." | `/home/rigo/.omp/agent/coordination/blueprint-harness-currency-r6/s1/manual-1/omp-print-2.txt` |
 | 2. `diff agents/succession-scribe.md ~/.omp/agent/agents/succession-scribe.md` shows only the story 6 sentence | PASS | The diff showed only lines 54–56, the story 6 "Open user Approvals" sentence | `/home/rigo/.omp/agent/coordination/blueprint-harness-currency-r6/s1/manual-1/scribe-diff.txt` |
 
-Check 1 output (`omp-print.txt`):
+Check 1 output (`omp-print-2.txt`):
+
+````text
+Warning: Default model claude-code/claude-opus-5-5:high not found. Using deepseek/deepseek-v4-pro
+Working...
+1) Verbatim entry for the `subagent_handover` tool command:
 
 ```text
-## 1) Verbatim entry from tool listing
+`subagent_handover` — Managed-owner coordination (supervisor; the exact current owner may call status and scope-free reconcile): establish, prepare, commit, cancel, mandate, reconcile, record, status, recover, restart,…
+```
 
-- `subagent_handover` — Managed-owner coordination (supervisor; the exact current owner may call status and scope-free reconcile):
+2) First 20 lines of `subagent_handover --help`:
 
-## 2) `subagent_handover --help` — first 20 lines
-
-subagent_handover — Managed-owner coordination (supervisor; the exact current owner may call status and scope-free reconcile):
+```text
+subagent_handover — Managed-owner coordination (supervisor; the exact current owner may call status and scope-free reconcile): establish, prepare, commit, cancel, mandate, reconcile, record, status, recover, restart, stop.
 `establish`: start a managed implementation (supervisor only); returns the exact `task` call to spawn its owner
 `prepare`: start a handover of a live owner; returns the `write agent://` checkpoint request to send (refused while stopped)
 `commit`: commit a prepared live-owner handover once the checkpoint is acknowledged and no workers are running, or an owner recovery recorded by recover mode=replace-owner; returns the exact `task` call carrying the fresh owner's launch token
@@ -44,7 +56,10 @@ Usage:
 
 Arguments:
   <action> {establish|prepare|commit|cancel|mandate|reconcile|record|status|recover|restart|stop}  The handover action to run; see the tool description's per-action lines for when to use each and what it returns.
+
+Options:
 ```
+````
 
 Check 2 output (`scribe-diff.txt`):
 
@@ -65,12 +80,14 @@ The live copy `~/.omp/agent/agents/succession-scribe.md` is updated by the afish
 
 ## Finding
 
-The one-line system-prompt tool summary shows only the first line of the `subagent_handover` description, the caller sentence ending with a colon. The per-action lines do not appear there; they appear in the command's help (`subagent_handover --help`), as check 1 observed.
+omp 19.4.0 shows only the first line of an extension tool's description in the system-prompt tool summary, and truncates that one-line summary. After the change, the summary shows the caller sentence and action names through `restart,`, then `…`; `stop` is not shown. The per-action lines appear only in the command's help (`subagent_handover --help`), as check 1b observed.
 
 ## Drift
 
 | Check | Drift | Disposition |
 | --- | --- | --- |
-| 1 | Check 1 ran before merge, from the integration worktree, per Decision register entry 4; the Spec says "after merge", from the primary checkout. | Listed for the user to confirm. The Supervisor reruns check 1 from the primary checkout after merge and reports it in the completion report. |
-| Setup | omp warned that the default model `claude-code/claude-opus-5-5:high` was not found and used `deepseek/deepseek-v4-pro`. | Environment drift. Check 1 ran on the fallback; check 2 needs no model. |
-| 2 | The live copy still carries the old sentence; it was not changed in this run. | The afishtant session applies the story 6 sentence to the live copy after the run, outside this run. |
+| 1a | The first run (`omp-print.txt`, at `e0af3c1`) showed the system-prompt summary with the caller sentence and no action names. | Led to Decision register entry 6: the description's first line now lists the action names, and check 1 was split into 1a and 1b. |
+| 1a, 1b | Both check 1 runs ran before merge, per Decision register entry 4; the Spec says "after merge", from the primary checkout. The first ran from the integration worktree, the second from the `s1-fix` worktree. | Listed for the user to confirm. The Supervisor reruns check 1 from the primary checkout after merge and reports it in the completion report. |
+| 1a | The one-line system-prompt summary cannot carry per-action lines in omp 19.4.0, and omp truncated it before `stop`. | Decision register entry 6 is the interpretation for the user to confirm. Check 1a is marked FAIL because `stop` is not shown. |
+| Setup | omp warned that the default model `claude-code/claude-opus-5-5:high` was not found and used `deepseek/deepseek-v4-pro`. | Environment drift. Both check 1 runs used the fallback; check 2 needs no model. |
+| 2 | The live copy is updated by the afishtant session after the run. | Outside this run; the diff above is the observed run evidence. |

@@ -283,7 +283,7 @@ function register(
     name: "subagent_handover",
     label: "Subagent handover",
     description:
-      "Managed-owner coordination (supervisor; the exact current owner may call status and scope-free reconcile):\n" +
+      `Managed-owner coordination (supervisor; the exact current owner may call status and scope-free reconcile): ${ACTIONS.join(", ")}.\n` +
       ACTIONS.map((action) => `\`${action}\`: ${ACTION_DESCRIPTIONS[action]}`).join("\n"),
     parameters: SUBAGENT_HANDOVER_PARAMETERS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
