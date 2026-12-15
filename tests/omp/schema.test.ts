@@ -87,14 +87,15 @@ describe("tool schemas", () => {
     }
   });
 
-  test("subagent_handover description gives every action exactly one non-empty line", () => {
+  test("subagent_handover description gives every action exactly one non-empty line in order", () => {
     const lines = s.toolDescription("subagent_handover").split("\n");
-    for (const action of ACTIONS) {
+    assert.equal(lines.length, ACTIONS.length + 1, "expected a caller line then one line per action");
+    ACTIONS.forEach((action, index) => {
       const prefix = `\`${action}\`: `;
-      const matching = lines.filter((line) => line.startsWith(prefix));
-      assert.equal(matching.length, 1, `expected one line starting ${JSON.stringify(prefix)}`);
-      assert.ok(matching[0]!.slice(prefix.length).trim().length > 0, `${action} has no description text`);
-    }
+      const line = lines[index + 1]!;
+      assert.ok(line.startsWith(prefix), `line ${index + 2} must start with ${JSON.stringify(prefix)}`);
+      assert.ok(line.slice(prefix.length).trim().length > 0, `${action} has no description text`);
+    });
   });
 
   test("action parameter description points to the tool description's per-action lines", () => {
