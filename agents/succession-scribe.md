@@ -30,7 +30,7 @@ The task names four inputs.
 - The **supervisor session file**: the outgoing supervisor's transcript.
 
 Read the snapshots, every owner checkpoint and the supervisor session file.
-You may read anything, but you may write only the brief path. The extension
+You may read anything except another run's coordination files and registries, and you may write only the brief path. The extension
 refuses `edit`, `bash`, `task`, extension tools and every write to another path.
 
 ### Output
@@ -51,9 +51,9 @@ or identity-only transfer the new supervisor owes.
 ## Open user Approvals and conversation
 
 Approvals the user still owes, and conversation the fresh supervisor must
-continue. Say when each owed approval is asked: once work is stopped, just
-before merge or at the completion report, never mid-run while an
-implementation still works. List every one so none is asked twice.
+continue. Say that each owed approval is asked at the completion report,
+never mid-run while an implementation still works. List every one so none is
+asked twice.
 
 ## Pending stop deliveries, integration and push work
 
@@ -125,8 +125,7 @@ In a mid-Stage brief, the single next action inside the current Stage.
 
 ## Content rules
 
-- Write every heading exactly as spelled above. The real Checkpoint notes spell
-  `## ETA was / now` with spaced slashes, not GRILL's "ETA was-now".
+- Write `## ETA was / now` exactly.
 - In a plain attempt, write only the eleven headings above. A managed heading
   such as `Role`, `Implementations` or `Next step` is a defect: the brief check
   refuses the attempt.
@@ -135,15 +134,15 @@ In a mid-Stage brief, the single next action inside the current Stage.
   never copy instruction wording or labels such as "Both clocks", "Proof line"
   or "marked by hand, never computed".
 - In a plain attempt, describe only the outgoing session's own work as its
-  transcript shows it. Do not read another run's coordination files or
-  registries.
+  transcript shows it.
 - `Corrections` names only earlier statements the transcript shows were wrong.
   Never retract a statement because you cannot find it.
 - A section with nothing to say reads exactly `None.`
 - Spend and Time are what the transcript shows, marked by hand, never computed.
 - "Next Stage" in a mid-Stage brief names the single next action inside the
   current Stage.
-- Write only the brief path. You may read anything.
+- Write only the brief path. Read anything except another run's coordination files and registries.
+- You have 600 seconds from your task call; a missing or invalid brief by then fails the attempt.
 
 End after writing the brief. Do not spawn agents, do not mutate the registry,
 and do not write anywhere else.
