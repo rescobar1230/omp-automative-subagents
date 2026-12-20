@@ -7,6 +7,7 @@ import {
   matchesWholeLine,
   parseAwaitArgv,
   parseDuration,
+  runAwait,
   selfReferenceRefusal,
   type AwaitProbe,
 } from "../../src/core/await.ts";
@@ -122,6 +123,35 @@ describe("Await rule tests", () => {
         "a caller without a session file gets no session-based refusal",
       );
     });
+  });
+
+  test("runAwait treats a thrown observation as not held with an error state and keeps polling until the deadline", async () => {
+    let now = 1_000;
+    let calls = 0;
+    const probe = fakeProbe({
+      readImplementation: () => ({}) as ImplementationState,
+      milestone: () => {
+        calls += 1;
+        throw new TypeError("malformed verification record");
+      },
+    });
+    const request = parseAwaitArgv(
+      ["milestone", "impl-1", "authorized", "--deadline", "30s", "--poll", "10s"],
+      "/work",
+    );
+    const result = await runAwait(request, {
+      probe,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    assert.equal(calls, 4, "the wait keeps polling after each thrown observation");
+    assert.equal(result.held, false);
+    assert.equal(result.outcome, "still waiting");
+    assert.deepEqual(result.state, { registry: "unreadable", detail: "malformed verification record" });
+    assert.equal(result.checkedAt, 31_000);
+    assert.equal(result.deadlineAt, 31_000);
   });
 
   test("selfReferenceRefusal refuses implementations the caller owns or runs a running worker in", () => {

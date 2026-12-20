@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "node:test";
 
@@ -472,6 +472,23 @@ describe("await tool", () => {
     });
     assert.equal(supervisor.isError, undefined, text(supervisor));
     assert.equal(details(supervisor).armed, true);
+  });
+
+  test("refuses a file-line path through a symlink loop as an invalid refusal", async () => {
+    const { h: harness, main } = await setup();
+    const loop = join(harness.root, "loop.md");
+    symlinkSync("loop.md", loop);
+
+    const result = await awaitTool(main, {
+      condition: "file-line",
+      path: loop,
+      line: "ready",
+      deadline: "1m",
+    });
+    assert.equal(result.isError, true, text(result));
+    assert.equal(details(result).code, "invalid", text(result));
+    assert.ok(text(result).includes(loop), text(result));
+    assert.match(text(result), /ELOOP/);
   });
 
   test("a failed sendMessage is logged once, keeps the wait armed and retries once (story 13)", async () => {

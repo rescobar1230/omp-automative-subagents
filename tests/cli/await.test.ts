@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { runAwaitCli } from "../../src/cli/await.ts";
+import type { AwaitProbe } from "../../src/core/await.ts";
 import {
   establishImplementation,
   mutateImplementation,
@@ -97,6 +98,7 @@ async function runInProcess(options: {
   clock: FakeClock;
   onSleep?: (sleepCount: number) => void;
   env?: Record<string, string | undefined>;
+  probe?: AwaitProbe;
 }): Promise<CliRun> {
   const lines: string[] = [];
   let sleeps = 0;
@@ -104,6 +106,7 @@ async function runInProcess(options: {
     cwd: options.dir,
     env: options.env ?? { HOME: options.dir },
     coordinationDir: options.coordinationDir,
+    probe: options.probe,
     now: () => options.clock.now(),
     sleep: async (ms) => {
       options.clock.advance(ms);
@@ -504,6 +507,68 @@ describe("omp-await CLI acceptance", () => {
       }
       assert.equal(result.state.path, checkpoint);
       assert.equal(result.state.exists, true);
+    });
+  });
+
+  test("a thrown observation writes one still-waiting JSON line and exits 1 at the deadline", async () => {
+    await withTempDir("await-cli-throw", async (dir) => {
+      const clock = createFakeClock(1_000);
+      const probe: AwaitProbe = {
+        readImplementation: () => ({}) as ImplementationState,
+        milestone: () => {
+          throw new TypeError("malformed verification record");
+        },
+        resolveRef: () => ({ fullName: null, sha: null }),
+        readText: () => null,
+      };
+      const run = await runInProcess({
+        argv: ["milestone", IMPL, "authorized", "--deadline", "20s", "--poll", "10s"],
+        dir,
+        coordinationDir: join(dir, "coordination"),
+        clock,
+        probe,
+      });
+      assert.equal(run.code, 1);
+      const result = parseAwaitResult(run);
+      assert.equal(result.held, false);
+      assert.equal(result.outcome, "still waiting");
+      assert.deepEqual(result.state, { registry: "unreadable", detail: "malformed verification record" });
+      assert.equal(result.checkedAt, 21_000);
+      assert.equal(result.deadlineAt, 21_000);
+    });
+  });
+
+  test("launcher bin/omp-await.mjs reports a symlink-loop file-line path as a usage error with one JSON line", async () => {
+    await withTempDir("await-cli-eloop", (dir) => {
+      const loop = join(dir, "loop.md");
+      symlinkSync("loop.md", loop);
+      const sessionFile = join(dir, "sessions", "caller.jsonl");
+      mkdirSync(dirname(sessionFile), { recursive: true });
+      writeFileSync(sessionFile, "{}\n");
+      const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+      const launcher = join(root, "bin", "omp-await.mjs");
+      const env: NodeJS.ProcessEnv = { ...process.env, HOME: dir, PI_SESSION_FILE: sessionFile };
+      const run = spawnSync(
+        process.execPath,
+        [launcher, "file-line", loop, "Run complete.", "--deadline", "10s"],
+        { cwd: root, encoding: "utf8", env, timeout: 30_000 },
+      );
+
+      assert.equal(run.status, 2, run.stderr || run.stdout);
+      const lines = run.stdout.trimEnd().split("\n");
+      assert.equal(lines.length, 1, "exactly one JSON line");
+      const parsed: unknown = JSON.parse(lines[0]);
+      if (
+        parsed === null ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed) ||
+        !("error" in parsed) ||
+        typeof parsed.error !== "string"
+      ) {
+        assert.fail("usage-error result JSON shape is invalid");
+      }
+      assert.ok(parsed.error.includes(loop), parsed.error);
+      assert.match(parsed.error, /ELOOP/);
     });
   });
 
