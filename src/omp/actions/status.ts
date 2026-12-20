@@ -21,6 +21,12 @@ import { readSuccessionRecord } from "../../core/succession.ts";
 import { assertSupervisorSessionFile, classifyCaller } from "../caller.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, ToolResult } from "../host.ts";
+import {
+  assessImplementation,
+  createThrottledLivenessReader,
+  formatDuration,
+  type AgentLiveness,
+} from "../liveness.ts";
 import { pendingStopDelivery } from "../stop-message.ts";
 import {
   buildContinuation,
@@ -30,6 +36,30 @@ import {
   type ContinuationView,
 } from "./continuation.ts";
 import { readPendingEstablishment, type PendingEstablishment } from "./establish.ts";
+
+/** One throttled worktree reader for every status render in this module. */
+const livenessReader = createThrottledLivenessReader();
+
+/** Render the `Liveness:` block for every covered owner and worker. */
+export function livenessStatusText(agents: readonly AgentLiveness[], now: number): string {
+  if (agents.length === 0) return "Liveness: no running owner or worker.";
+  const lines = agents.map((agent) => {
+    const { verdict } = agent;
+    const stuckAfter = verdict.stuckAfter;
+    const stuckSource = stuckAfter.source === "calibrated" ? `calibrated n=${stuckAfter.n}` : stuckAfter.source;
+    const tool = agent.tool;
+    const toolSuffix = tool
+      ? `; tool ${tool.name} running ${formatDuration(now - tool.startedAt)} (budget ` +
+        `${tool.budgetMs === null ? "unbounded" : formatDuration(tool.budgetMs)})`
+      : "";
+    return (
+      `- ${agent.role} ${agent.agentId} (${agent.kind}): ${verdict.class}; ` +
+      `last side effect ${verdict.lastSideEffect.source} ${formatDuration(now - verdict.lastSideEffect.at)} ago; ` +
+      `stuck-after ${formatDuration(stuckAfter.ms)} (${stuckSource})${toolSuffix}`
+    );
+  });
+  return ["Liveness:", ...lines].join("\n");
+}
 
 /** Owner lease states with exact durable identity; exited/paused leases have none. */
 const LIVE_OWNER_STATUSES: Record<OwnerStatus, boolean> = {
@@ -88,13 +118,18 @@ function renderImplementationStatus(
   snapshot: ImplementationStatus,
   pendingOwner: PendingEstablishment | null,
   continuation: ContinuationView,
+  runtime: Runtime,
 ): string {
   const pendingStop = pendingStopDeliveryText(state);
-  return (
-    `${handoverStatusText(snapshot, ownerLaunchText(state), pendingOwner, successionOwedText(state))}\n\n` +
-    (pendingStop ? `${pendingStop}\n\n` : "") +
-    `${continuationStatusText(continuation)}`
-  );
+  const liveness = livenessStatusText(assessImplementation(state, runtime, livenessReader), runtime.now());
+  return [
+    handoverStatusText(snapshot, ownerLaunchText(state), pendingOwner, successionOwedText(state)),
+    liveness,
+    pendingStop ?? "",
+    continuationStatusText(continuation),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 /**
@@ -102,7 +137,11 @@ function renderImplementationStatus(
  * `status()` keeps `assertMayInspect`; the snapshot writer is the extension
  * itself, which supervises every state it snapshots.
  */
-export function implementationStatusText(state: ImplementationState, worktree: string | null = null): string {
+export function implementationStatusText(
+  state: ImplementationState,
+  runtime: Runtime,
+  worktree: string | null = null,
+): string {
   return renderImplementationStatus(
     state,
     projectStatus(state),
@@ -110,6 +149,7 @@ export function implementationStatusText(state: ImplementationState, worktree: s
       ? null
       : readPendingEstablishment(state.coordinationDir, state.implementationId, state.generationHighWater),
     buildContinuation(state, worktree),
+    runtime,
   );
 }
 
@@ -134,7 +174,7 @@ export async function status(
       : readPendingEstablishment(runtime.coordinationDir, state.implementationId, state.generationHighWater);
     const continuation = buildContinuation(state, typeof params.worktree === "string" ? params.worktree : null);
     return {
-      content: [{ type: "text", text: renderImplementationStatus(state, snapshot, pendingOwner, continuation) }],
+      content: [{ type: "text", text: renderImplementationStatus(state, snapshot, pendingOwner, continuation, runtime) }],
       details: { status: "ok", ...snapshot, pendingOwner, continuation },
     };
   } catch (error) {

@@ -4,7 +4,13 @@
  */
 import type { ImplementationState } from "../../core/coordination.ts";
 import { appendQuietGaps, quietGaps, type QuietGapRecord } from "../../core/liveness.ts";
-import { assessImplementation, createThrottledLivenessReader, type AgentLiveness, type LivenessReader } from "../liveness.ts";
+import {
+  assessImplementation,
+  createThrottledLivenessReader,
+  formatDuration,
+  type AgentLiveness,
+  type LivenessReader,
+} from "../liveness.ts";
 import { errorMessage, SUBAGENT_HANDOVER_NOTICE } from "../results.ts";
 import type { SupervisorCheck } from "./supervisor-poll.ts";
 
@@ -57,20 +63,12 @@ function flushTracker(trackerKey: string, tracker: GapTracker): void {
   }
 }
 
-function formatAge(ms: number): string {
-  const elapsed = Math.max(0, ms);
-  if (elapsed < 60_000) return `${Math.floor(elapsed / 1_000)}s`;
-  if (elapsed < 3_600_000) return `${Math.floor(elapsed / 60_000)}m`;
-  if (elapsed < 86_400_000) return `${Math.floor(elapsed / 3_600_000)}h`;
-  return `${Math.floor(elapsed / 86_400_000)}d`;
-}
-
 function noticeContent(state: ImplementationState, agent: AgentLiveness, now: number): string {
   const { verdict } = agent;
   const implementationId = state.implementationId;
   return (
     `Agent "${agent.agentId}" (${agent.role}, kind "${agent.kind}") is ${verdict.class}: ${verdict.reason}\n` +
-    `Last side effect: ${verdict.lastSideEffect.source} ${formatAge(now - verdict.lastSideEffect.at)} ago.\n` +
+    `Last side effect: ${verdict.lastSideEffect.source} ${formatDuration(now - verdict.lastSideEffect.at)} ago.\n` +
     `Stuck-after: ${verdict.stuckAfter.ms}ms (${verdict.stuckAfter.source}).\n` +
     `Status: subagent_handover -j '{"action":"status","implementation":"${implementationId}"}'\n` +
     `Recover: subagent_handover -j '{"action":"recover","implementation":"${implementationId}"}'\n` +
