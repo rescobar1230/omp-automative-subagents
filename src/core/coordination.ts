@@ -1000,6 +1000,8 @@ export interface ImplementationState {
    * still `write`/`edit` inside it. Null (legacy or not supplied) allows none.
    */
   checkpointDir: string | null;
+  /** Absolute worktree the owner and workers work in (establish `worktree`); null when not supplied. */
+  worktree: string | null;
   /**
    * Unattended run (Blueprint): while this implementation's execution is not
    * stopped, the supervisor's `ask` is refused and questions go to the
@@ -2469,6 +2471,14 @@ function validateState(value: unknown): ImplementationState {
     }
     checkpointDir = value.checkpointDir;
   }
+  // Absent legacy field reads as null; anything else must be an absolute path.
+  let worktree: string | null = null;
+  if (value.worktree !== undefined && value.worktree !== null) {
+    if (typeof value.worktree !== "string" || !isAbsolute(value.worktree)) {
+      throw corrupt("worktree must be an absolute path or null");
+    }
+    worktree = value.worktree;
+  }
   if (value.deferUserQuestions !== undefined && typeof value.deferUserQuestions !== "boolean") {
     throw corrupt("deferUserQuestions must be a boolean");
   }
@@ -2588,6 +2598,7 @@ function validateState(value: unknown): ImplementationState {
     supervisorSessionFile: isStringOrNull(value.supervisorSessionFile) ? value.supervisorSessionFile : null,
     supervisorChain,
     checkpointDir,
+    worktree,
     deferUserQuestions,
     createdAt: isFiniteNumber(value.createdAt) ? value.createdAt : 0,
     updatedAt: isFiniteNumber(value.updatedAt) ? value.updatedAt : 0,
@@ -3417,6 +3428,7 @@ export function establishImplementation(params: {
         supervisorSessionFile: params.supervisorSessionFile ?? null,
         supervisorChain: params.supervisorChain ?? null,
         checkpointDir: null,
+        worktree: null,
         deferUserQuestions: false,
         createdAt: now,
         updatedAt: now,
@@ -3454,6 +3466,8 @@ export function reserveManagedEstablishment(params: {
   supervisorChain?: string | null;
   /** Checkpoint directory named by the reservation skeleton (see `checkpointDir`). */
   checkpointDir?: string | null;
+  /** Absolute worktree named by the reservation skeleton (see `worktree`). */
+  worktree?: string | null;
   /** Refuse the supervisor's `ask` while execution runs (see `deferUserQuestions`). */
   deferUserQuestions?: boolean;
   /** Explicit replaceExisting opt-in; false rejects another in-flight skeleton. */
@@ -3478,6 +3492,7 @@ export function reserveManagedEstablishment(params: {
           supervisorSessionFile: params.supervisorSessionFile ?? null,
           supervisorChain: params.supervisorChain ?? null,
           checkpointDir: params.checkpointDir ?? null,
+          worktree: params.worktree ?? null,
           deferUserQuestions: params.deferUserQuestions ?? false,
           createdAt: now,
           updatedAt: now,

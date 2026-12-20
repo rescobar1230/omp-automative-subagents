@@ -40,7 +40,9 @@ const MAX_CANDIDATE_ENTRIES = 2_000;
 const MAX_ERROR_CHARS = 400;
 const MAX_IDENTITY_PATH_CHARS = 4_096;
 const MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024;
+const MAX_BASE_CHARS = 256;
 const IMPLEMENTATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const PATCH_ID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 export type CandidateState = "clean" | "dirty" | "unsupported" | "unavailable";
 
@@ -132,6 +134,45 @@ function runGit(worktree: string, args: string[], input?: string): GitResult {
     return { ok: false, stdout: result.stdout ?? "", error: detail || `git exited with status ${String(result.status)}` };
   }
   return { ok: true, stdout: result.stdout ?? "", error: null };
+}
+
+/**
+ * `git patch-id --stable` of the diff from `merge-base(base, HEAD)` to `HEAD`
+ * in `worktree`. An empty diff yields `patchId: null`; an unresolvable base or
+ * failed merge-base yields `ok: false`.
+ */
+export function computePatchId(
+  worktree: string,
+  base: string,
+): { ok: true; patchId: string | null } | { ok: false; error: string } {
+  if (typeof base !== "string" || !base.trim() || base.length > MAX_BASE_CHARS) {
+    return { ok: false, error: "base must be a non-empty git ref name within the length bound." };
+  }
+  const resolved = runGit(worktree, ["rev-parse", "--verify", "--quiet", `${base}^{commit}`]);
+  if (!resolved.ok) {
+    return { ok: false, error: `base "${base}" is not resolvable in ${worktree}: ${resolved.error ?? "unknown error"}` };
+  }
+  const resolvedSha = resolved.stdout.trim();
+  const merged = runGit(worktree, ["merge-base", resolvedSha, "HEAD"]);
+  if (!merged.ok) {
+    return { ok: false, error: `merge-base ${base} HEAD failed: ${merged.error ?? "unknown error"}` };
+  }
+  const mergeBase = merged.stdout.trim();
+  if (!mergeBase) return { ok: false, error: `merge-base ${base} HEAD produced no commit.` };
+  const diff = runGit(worktree, ["diff", "--no-color", "--no-ext-diff", mergeBase, "HEAD"]);
+  if (!diff.ok) {
+    return { ok: false, error: `git diff ${mergeBase} HEAD failed: ${diff.error ?? "unknown error"}` };
+  }
+  if (diff.stdout.trim() === "") return { ok: true, patchId: null };
+  const hashed = runGit(worktree, ["patch-id", "--stable"], diff.stdout);
+  if (!hashed.ok) {
+    return { ok: false, error: `git patch-id --stable failed: ${hashed.error ?? "unknown error"}` };
+  }
+  const first = hashed.stdout.trim().split(/\s+/)[0] ?? "";
+  if (!PATCH_ID_RE.test(first)) {
+    return { ok: false, error: "git patch-id --stable produced no patch id." };
+  }
+  return { ok: true, patchId: first };
 }
 
 function clipError(value: string): string {
@@ -1198,6 +1239,10 @@ export interface VerificationRecord {
   reviewKind: ReviewKind | null;
   reviewResult: ReviewResult | null;
   totals: VerificationTotals | null;
+  /** Ref the patch-id was measured against (record `base`), or null. */
+  base: string | null;
+  /** `git patch-id --stable` of the diff from merge-base(base, HEAD) to HEAD; null without base, dirty, or empty diff. */
+  patchId: string | null;
 }
 
 export interface VerificationLedger {
@@ -1222,6 +1267,10 @@ export interface VerificationRecordInput {
   reviewKind: ReviewKind | null;
   reviewResult: ReviewResult | null;
   totals: VerificationTotals | null;
+  /** Ref the patch-id is measured against, or null. */
+  base: string | null;
+  /** Precomputed `git patch-id --stable` for a clean candidate at `base`, or null. */
+  patchId: string | null;
 }
 
 export class VerificationInputError extends Error {
@@ -1332,6 +1381,22 @@ function assertSafeText(value: string, field: string, max: number): string {
 function optionalSafeText(value: string | null, field: string, max: number): string | null {
   if (value == null) return null;
   return assertSafeText(value, field, max);
+}
+
+function normalizeBase(value: unknown): string | null {
+  if (value == null) return null;
+  if (typeof value !== "string") throw new VerificationInputError("base must be a git ref name or null.");
+  if (!value.trim()) throw new VerificationInputError("base must not be empty.");
+  if (value.length > MAX_BASE_CHARS) throw new VerificationInputError(`base exceeds ${MAX_BASE_CHARS} characters.`);
+  return value;
+}
+
+function normalizePatchId(value: unknown): string | null {
+  if (value == null) return null;
+  if (typeof value !== "string" || !PATCH_ID_RE.test(value)) {
+    throw new VerificationInputError("patchId must be a lowercase hex object id (40 or 64 characters) or null.");
+  }
+  return value;
 }
 
 function assertTotals(totals: VerificationTotals | null): VerificationTotals | null {
@@ -1540,6 +1605,8 @@ function normalizeInput(
     reviewKind: input.reviewKind,
     reviewResult: input.reviewResult,
     totals: assertTotals(input.totals),
+    base: normalizeBase(input.base),
+    patchId: normalizePatchId(input.patchId),
   };
 }
 
@@ -1673,6 +1740,8 @@ export interface EvidenceCategory {
    */
   inconclusive: boolean;
   applicable: number;
+  /** Applicable records that are carried by an unchanged patch-id. */
+  carried: number;
   stale: number;
   unverified: number;
   latestApplicableId: string | null;
@@ -1681,6 +1750,8 @@ export interface EvidenceCategory {
 export interface ProjectedVerificationRecord extends VerificationRecord {
   status: EvidenceStatus;
   statusReason: string;
+  /** True only for a review carried after a rebase by an unchanged patch-id. */
+  carried: boolean;
   /** Explicit: aggregate suite totals never stand in for correctness. */
   aggregateTotalsAreProof: false;
 }
@@ -1785,10 +1856,34 @@ function category(records: ProjectedVerificationRecord[], fallbackUnverified: bo
       (latestApplicable?.classification === "fixture-failure" ||
         latestApplicable?.classification === "infrastructure-failure"),
     applicable: applicable.length,
+    carried: applicable.filter((record) => record.carried).length,
     stale: records.filter((record) => record.status === "stale").length,
     unverified: records.filter((record) => record.status === "unverified").length,
     latestApplicableId: latestApplicable?.id ?? null,
   };
+}
+
+/**
+ * Whether a stale review carries across a rebase: same worktree, clean exact
+ * current candidate, recorded patch-id equal to the current patch-id at the
+ * record's `base`, and an intact snapshot artifact. Checks and acceptance
+ * never carry.
+ */
+function reviewCarries(
+  record: VerificationRecord,
+  current: CandidateSnapshot | null,
+  options: {
+    validateSnapshot?: (record: VerificationRecord) => { ok: true } | { ok: false; reason: string };
+    currentPatchId?: (base: string) => string | null;
+  },
+): boolean {
+  if (record.kind !== "review") return false;
+  if (!current || !current.exact || current.identity == null || current.dirty) return false;
+  if (record.candidate.worktree !== current.worktree) return false;
+  if (record.base == null || record.patchId == null) return false;
+  if (options.currentPatchId?.(record.base) !== record.patchId) return false;
+  if (!record.snapshot || !options.validateSnapshot) return false;
+  return options.validateSnapshot(record).ok;
 }
 
 /**
@@ -1801,12 +1896,23 @@ export function projectVerification(
   options: {
     currentCandidate: CandidateSnapshot | null;
     validateSnapshot?: (record: VerificationRecord) => { ok: true } | { ok: false; reason: string };
+    currentPatchId?: (base: string) => string | null;
   },
 ): VerificationProjection {
   const current = options.currentCandidate;
   const records: ProjectedVerificationRecord[] = (ledger?.records ?? []).map((record) => {
     const status = recordStatus(record, current, options.validateSnapshot);
-    return { ...record, status: status.status, statusReason: status.reason, aggregateTotalsAreProof: false };
+    if (status.status === "stale" && reviewCarries(record, current, options)) {
+      return {
+        ...record,
+        status: "applicable",
+        statusReason:
+          `The ticket's patch-id at ${record.base} is unchanged since review; review carried after rebase.`,
+        carried: true,
+        aggregateTotalsAreProof: false,
+      };
+    }
+    return { ...record, status: status.status, statusReason: status.reason, carried: false, aggregateTotalsAreProof: false };
   });
   const checks = records.filter((record) => record.kind === "check");
   const standards = records.filter((record) => record.kind === "review" && record.reviewKind === "standards");

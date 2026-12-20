@@ -161,6 +161,8 @@ export interface HarnessOptions {
   successionPlain?: boolean;
   /** Agents directory the succession watch reads (defaults to a temp dir under the harness root). */
   agentsDir?: string;
+  /** Injectable clock for `runtime.now` (defaults to `Date.now`). */
+  now?: () => number;
   /**
    * Factory for the main-thread module; defaults to `createExtension` with the
    * options above. The production default export reads `process.env` and
@@ -194,6 +196,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     successionThresholdTokens: options.successionThresholdTokens,
     successionPlain: options.successionPlain,
     agentsDir,
+    now: options.now,
   };
   const workerThreadFactory = await loadWorkerThreadFactory(2);
   const primaryFactory = options.factory ?? createExtension(extensionOptions);

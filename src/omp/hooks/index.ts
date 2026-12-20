@@ -7,7 +7,15 @@ import type {
 } from "../host.ts";
 import type { Runtime } from "../extension.ts";
 import { completeEstablishment } from "../actions/establish.ts";
-import { contextAgentEnd, contextLifecycle, contextSessionShutdown, contextSessionStart, contextTurnEnd } from "./context.ts";
+import {
+  contextAgentEnd,
+  contextLifecycle,
+  contextSessionShutdown,
+  contextSessionStart,
+  contextToolCall,
+  contextToolResult,
+  contextTurnEnd,
+} from "./context.ts";
 import { gateWorkerSpawn } from "./dispatch.ts";
 import { recordOwnerExit } from "./exit-diagnostics.ts";
 import { fence } from "./fence.ts";
@@ -48,8 +56,8 @@ export const hooks: HookTable = {
   turn_end: [contextTurnEnd, managedTriggerTurnEnd, successionWatchTurnEnd],
   agent_end: [contextAgentEnd, successionWatchAgentEnd],
   // fence first: a blocked call never records a stop delivery attempt.
-  tool_call: [fence, recordStopSending],
-  tool_result: [recordRelayResult, recordStopDelivery],
+  tool_call: [fence, recordStopSending, contextToolCall],
+  tool_result: [recordRelayResult, recordStopDelivery, contextToolResult],
   // gateScribeSpawn owns the scribe name before any launch or reservation claim;
   // claimSupervisorSpawn acts only in main sessions, gateWorkerSpawn only in the current owner.
   before_subagent_spawn: [gateScribeSpawn, claimSupervisorSpawn, gateWorkerSpawn],

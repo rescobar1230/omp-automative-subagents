@@ -86,6 +86,11 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
     contract_ref: string("For action=record: exact contract/ticket reference this evidence is evaluated against."),
     contract_revision: string("For action=record: exact contract revision/identity, if applicable."),
     check_command: string("For kind=check: the exact command that produced the result."),
+    base: string(
+      "For action=record with kind=check or review: git ref name or sha (for example the integration branch) the " +
+        "recorded patch-id is measured against, so a review can stay applicable after a pure rebase whose patch-id is " +
+        "unchanged. Refused for kind=claim and kind=acceptance; omit it to record without a patch-id.",
+    ),
     classification: oneOf(
       ["behavioral-pass", "behavioral-red", "fixture-failure", "infrastructure-failure"],
       "For kind=check: behavioral-pass (intended green), behavioral-red (intended failing evidence), fixture-failure " +
@@ -111,7 +116,8 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
         "Claims do not require this.",
     ),
     worktree: string(
-      "For action=record/status: absolute worktree to snapshot. Status with a worktree also returns the exact current " +
+      "For action=establish: absolute worktree the owner and its workers work in; the liveness check reads its commits and file changes. " +
+        "For action=record/status: absolute worktree to snapshot. Status with a worktree also returns the exact current " +
         "candidate identity for pre-pinning. Defaults to the recorded worktree for status, or the cwd for record.",
     ),
     mandate: {

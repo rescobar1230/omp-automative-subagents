@@ -1739,6 +1739,7 @@ export function projectMilestones(
   // A record whose identity matches but whose snapshot artifact failed is NOT
   // superseded: it stays unverified evidence about the current candidate.
   const supersededMatches = (record: ProjectedVerificationRecord): boolean => {
+    if (record.carried) return false;
     if (record.kind !== "check" && record.kind !== "review" && record.kind !== "acceptance") return false;
     if (current?.exact && current.identity != null) return record.candidate.identity !== current.identity;
     return record.status === "stale";

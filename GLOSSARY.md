@@ -55,3 +55,21 @@ _Avoid_: watcher, handoff agent, briefer
 **Quiet point**:
 A moment when the supervisor's turn has ended, no owner handover is prepared or committed, no establishment awaits its launch, no stop is still `stop_requested` or has a delivery still `sending`, and no running owner has workers. A `stopped` execution whose worker accounting is final does not block it, even without stop delivery evidence.
 _Avoid_: idle, safe point
+
+## Liveness
+
+**Liveness class**:
+One of `progressing`, `quiet`, `stuck`, `waiting` or `dead`, assessed from an agent's side effects and lifecycle state rather than from its reported status; `quiet` here is not a supervisor **Quiet point**.
+_Avoid_: status, agent state
+
+**Side effect**:
+An observable change the agent caused (an activity update for a tool, turn or provider event, a tool call starting or ending, a commit or file change in its worktree, or a registry record), as opposed to what it reports.
+_Avoid_: heartbeat, progress message
+
+**Stuck-after**:
+The quiet interval after which an agent counts as `stuck`, taken from the role default, a kind's calibrated quiet gaps, or `OMP_LIVENESS_STUCK_AFTER_MS`.
+_Avoid_: timeout, deadline
+
+**Await**:
+A wait on one durable condition with a required deadline, waking the caller once.
+_Avoid_: poll, wait loop
