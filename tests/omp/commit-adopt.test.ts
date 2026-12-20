@@ -15,6 +15,7 @@ import { setImmediate } from "node:timers/promises";
 
 import { getSubagentActivityFile, writeSubagentActivityFile } from "../../src/core/activity.ts";
 import { CONTEXT_HANDOVER_TOKENS } from "../../src/core/context-policy.ts";
+import { DEFAULT_TOOL_BUDGETS } from "../../src/core/liveness.ts";
 import {
   beginHandover,
   beginOwnerReplacement,
@@ -309,6 +310,8 @@ describe("commit (hand 433, 2024, 3992 commit/cancel/reload)", () => {
       successionThresholdTokens: 127_000,
       successionPlain: false,
       agentsDir: join(h.root, "agents"),
+      livenessStuckAfterMs: null,
+      livenessToolBudgets: DEFAULT_TOOL_BUDGETS,
       now: Date.now,
       sendMessage: () => {},
       exec: (command, args, options) => main.pi.exec(command, args, options),
