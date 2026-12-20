@@ -66,7 +66,7 @@ omp has no API to spawn or message an agent from an extension. Wherever pi sent 
 
 ## Liveness
 
-The supervisor polls every implementation each tick and assigns each running owner and worker one **liveness class** from its side effects, never from what it reports:
+The supervisor polls every implementation whose execution state is `running` each tick and assigns each covered owner and worker one **liveness class** from its side effects, never from what it reports. An owner is covered when its lease is `active` or `exited`; a worker is covered when its status is `running` or its current run ended with an `aborted` or `failed` result:
 
 - `progressing`: a side effect happened since the agent started, and the last one is within its stuck-after.
 - `quiet`: the agent is within its stuck-after with no side effect yet since start, or an in-flight tool is within its budget or has an unbounded budget.
@@ -74,19 +74,19 @@ The supervisor polls every implementation each tick and assigns each running own
 - `waiting`: an open question for the agent, activity phase `waiting`, or tool `ask` in flight.
 - `dead`: the lifecycle ended without a terminal result; for an owner, exited or a runtime error while execution is running, and for a worker, its current run ended with an `aborted` or `failed` result.
 
-A **side effect** is an observable change the agent caused, as opposed to what it reports. Activity updates count when the event is one of `session_start`, `turn_start`, `turn_end`, `before_provider_request`, `after_provider_response`, `tool_execution_start`, `tool_call`, `tool_result`, `tool_execution_end`, `agent_start` or `agent_end`; streaming `message_update` and other non-progress events never count. A tool call starting or ending counts, as does a commit or dirty/untracked file change in the worktree (HEAD mtime and modified-file mtime), a registry record, or the agent's start.
+A **side effect** is an observable change the agent caused, as opposed to what it reports. Activity updates count when the event is one of `session_start`, `turn_start`, `turn_end`, `before_provider_request`, `after_provider_response`, `tool_execution_start`, `tool_call`, `tool_result`, `tool_execution_end`, `agent_start` or `agent_end`; streaming `message_update` and other non-progress events never count. A tool call starting or ending counts, as does a commit (the mtime of `HEAD` or its branch ref) or a modified or untracked worktree file (the latest mtime among up to 2,000 paths from `git ls-files -m -o --exclude-standard`; staged-only changes are not seen), a registry record, or the agent's start.
 
 The **stuck-after** is 15 minutes (900,000 ms) for an owner and 10 minutes (600,000 ms) for a worker by default. Quiet gaps between an agent's consecutive side effects are appended to `<coordinationDir>/liveness/<kind>.jsonl` when the agent ends. A kind with at least 10 recorded gaps calibrates its stuck-after to `max(default, nearest-rank p95 × 2)` of those gaps.
 
 `OMP_LIVENESS_STUCK_AFTER_MS` (a positive integer of milliseconds) replaces the stuck-after of every kind and calibration, for example to force a notice in a rehearsal; `status` shows its source as `override`. Unset or invalid keeps the role default or calibrated value.
 
-`OMP_LIVENESS_TOOL_BUDGETS` (comma-separated `name=ms` or `name=unbounded` entries, for example `bash=600000,task=unbounded`) merges over the defaults `bash=600000,task=unbounded,wait=unbounded`. Malformed entries are ignored. An in-flight tool past its budget makes the agent `stuck`; an unbounded tool stays `quiet`; a tool with no entry uses the agent's stuck-after.
+`OMP_LIVENESS_TOOL_BUDGETS` (comma-separated `name=ms` or `name=unbounded` entries, for example `bash=600000,task=unbounded`) merges over the defaults `bash=600000,task=unbounded,wait=unbounded`. Malformed entries are ignored. `dead` and `waiting` take precedence over the tool budget. Otherwise an in-flight tool past its budget makes the agent `stuck`; an unbounded tool stays `quiet`; a tool with no entry uses the agent's stuck-after.
 
-When an agent enters `stuck` or `dead`, the supervisor gets one notice per episode as a steer message naming `subagent_handover -j '{"action":"status","implementation":"<id>"}'` and `subagent_handover -j '{"action":"recover","implementation":"<id>"}'`. To restart a stuck owner, run `stop`, renew the mandate (`mandate`), then `restart`. Nothing is stopped, restarted or replaced automatically.
+When an agent's class changes into `stuck` or `dead`, the supervisor gets one notice per change as a steer message naming `subagent_handover -j '{"action":"status","implementation":"<id>"}'` and `subagent_handover -j '{"action":"recover","implementation":"<id>"}'`. A `stuck` agent that later becomes `dead` gets a second notice. A `dead` owner whose death comes from a recorded runtime error gets the runtime-error notice only; the liveness check sends no second notice and `status` still shows `dead`. To restart a stuck owner, run `stop`, renew the mandate (`mandate`), then `restart`. Nothing is stopped, restarted or replaced automatically.
 
 `subagent_handover` `action=establish` takes an optional absolute `worktree` parameter for the worktree the owner and its workers use; the liveness check reads its commits and file changes. The check reads the worktree from `state.worktree`, then the latest verification record's candidate worktree, then `owner.loadout.cwd`.
 
-`status` renders one `Liveness:` block after the owner/handover lines, with one line per running owner and worker: class, last side effect source and age, stuck-after and its source (`default`, `calibrated n=<n>` or `override`), and any in-flight tool with its age and budget. With no running owner or worker it prints `Liveness: no running owner or worker.` Succession snapshots rendered by `implementationStatusText` include the same block. `status` stays read-only: it writes no registry record and appends no quiet gaps.
+`status` renders one `Liveness:` block after the owner/handover lines, with one line per covered owner and worker (the same coverage as the poller above): class, last side effect source and age, stuck-after and its source (`default`, `calibrated n=<n>` or `override`), and any in-flight tool with its age and budget. With no covered owner or worker it prints `Liveness: no running owner or worker.` Succession snapshots rendered by `implementationStatusText` include the same block. `status` stays read-only: it writes no registry record and appends no quiet gaps.
 
 ## Lifecycle
 
