@@ -5,6 +5,9 @@
   "description": "omp port of the orchestration extension from pi-automative-subagents",
   "type": "module",
   "license": "MIT",
+  "bin": {
+    "omp-await": "./bin/omp-await.mjs"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/rescobar1230/omp-automative-subagents.git"

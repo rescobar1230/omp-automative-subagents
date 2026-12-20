@@ -31,11 +31,13 @@ import { SUBAGENT_LIFECYCLE_CHANNEL } from "./host.ts";
 import { hooks, lifecycle, type HookHandler } from "./hooks/index.ts";
 import { errorMessage, errorResult, refusal } from "./results.ts";
 import {
+  AWAIT_PARAMETERS,
   SUBAGENT_ADOPT_PARAMETERS,
   SUBAGENT_CLAIM_SUCCESSION_PARAMETERS,
   SUBAGENT_HANDOVER_PARAMETERS,
   SUBAGENT_READY_PARAMETERS,
 } from "./schema.ts";
+import { awaitTool } from "./tools/await.ts";
 import { claimSuccessionTool } from "./tools/claim-succession.ts";
 
 /**
@@ -394,5 +396,18 @@ function register(
     parameters: SUBAGENT_CLAIM_SUCCESSION_PARAMETERS,
     execute: (_toolCallId, params, _signal, _onUpdate, ctx) =>
       dispatch("subagent_claim_succession", claimSuccessionTool)(params, ctx),
+  });
+
+  pi.registerTool({
+    name: "await",
+    label: "Await",
+    description:
+      "Wait until one durable condition holds or a required deadline passes (24h max) and wake this session once. " +
+      "Conditions: milestone, owner-state, execution, git-ref, file-line. Returns at once; the wait does not survive a reload.",
+    parameters: AWAIT_PARAMETERS,
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => {
+      if (!runtime) return Promise.resolve(errorResult("await called before session_start."));
+      return awaitTool(toolCallId, params, ctx, runtime);
+    },
   });
 }

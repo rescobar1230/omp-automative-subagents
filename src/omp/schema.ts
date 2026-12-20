@@ -9,6 +9,7 @@
  * model; it is not the authority. Actions that must refuse extra keys
  * (`reconcile`, `restart`) do so themselves, as pi did.
  */
+import { AWAIT_MILESTONES } from "../core/await.ts";
 import { ACTIONS } from "./actions/index.ts";
 import type { JsonSchema } from "./host.ts";
 
@@ -206,5 +207,39 @@ export const SUBAGENT_CLAIM_SUCCESSION_PARAMETERS: JsonSchema = {
   type: "object",
   properties: { token: string("The single-use succession token from your first prompt.") },
   required: ["token"],
+  additionalProperties: true,
+};
+
+export const AWAIT_PARAMETERS: JsonSchema = {
+  type: "object",
+  properties: {
+    condition: oneOf(
+      ["milestone", "owner-state", "execution", "git-ref", "file-line"],
+      "The durable condition kind to await: milestone, owner-state, execution, git-ref or file-line.",
+    ),
+    implementation: string("For milestone, owner-state and execution: the implementation id."),
+    milestone: oneOf(
+      AWAIT_MILESTONES,
+      "For milestone: the derived milestone name; holds when that milestone is established.",
+    ),
+    state: string(
+      "For owner-state (active, retiring, pending_adoption, paused, exited, none) or execution " +
+        "(running, stop_requested, stopped): the state to await.",
+    ),
+    repo: string("For git-ref: the local git repository path, resolved against the caller's working directory."),
+    ref: string("For git-ref: the ref whose local resolution holds; a bare sha never holds."),
+    path: string("For file-line: the file path, resolved against the caller's working directory."),
+    line: string("For file-line: the exact whole line to await, after trailing-whitespace trim."),
+    deadline: string(
+      "For all condition kinds (milestone, owner-state, execution, git-ref, file-line): required duration " +
+        "<n>s|m|h, max 24h. When it passes with the condition still false, the session wakes once with " +
+        "still waiting and the current state.",
+    ),
+    poll: string(
+      "For all condition kinds (milestone, owner-state, execution, git-ref, file-line): poll interval " +
+        "<n>s|m|h, default 10s; at least 1s and no longer than the deadline.",
+    ),
+  },
+  required: ["condition", "deadline"],
   additionalProperties: true,
 };

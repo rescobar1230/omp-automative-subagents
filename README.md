@@ -61,6 +61,7 @@ omp exposes extension tools as bash tool commands: call each one as a single bar
 | `subagent_ready` | current owner, during a prepared handover | writes the generation-tied checkpoint and acknowledges readiness |
 | `subagent_adopt` | fresh owner, first call | claims the single-use launch token from its task text and adopts the handover |
 | `subagent_claim_succession` | fresh main session, first call | claims the single-use succession token from its first prompt and becomes the supervisor |
+| `await` | any session | waits on one durable condition with a required deadline (24 h max) and wakes the session once. |
 
 omp has no API to spawn or message an agent from an extension. Wherever pi sent something itself, these actions return the exact `task` call or `write agent://<id>` message for the supervisor to issue. The extension observes those calls and records their outcome.
 
@@ -87,6 +88,48 @@ When an agent's class changes into `stuck` or `dead`, the supervisor gets one no
 `subagent_handover` `action=establish` takes an optional absolute `worktree` parameter for the worktree the owner and its workers use; the liveness check reads its commits and file changes. The check reads the worktree from `state.worktree`, then the latest verification record's candidate worktree, then `owner.loadout.cwd`.
 
 `status` renders one `Liveness:` block after the owner/handover lines, with one line per covered owner and worker (the same coverage as the poller above): class, last side effect source and age, stuck-after and its source (`default`, `calibrated n=<n>` or `override`), and any in-flight tool with its age and budget. With no covered owner or worker it prints `Liveness: no running owner or worker.` Succession snapshots rendered by `implementationStatusText` include the same block. `status` stays read-only: it writes no registry record and appends no quiet gaps.
+
+## Await
+
+`omp-await` waits on one durable condition with a required deadline and wakes the caller once. It reads durable state only, never screen text. The extension's `await` tool uses the same core.
+
+```sh
+omp-await <condition> <args...> --deadline <dur> [--poll <dur>]
+```
+
+The condition positionals come first and take exactly the arguments shown below; only `--deadline <dur>` and `--poll <dur>` may follow, in either order. An expected line may begin with `--` because positionals are read before flags. The launcher is `bin/omp-await.mjs`; `package.json` exposes it as the `omp-await` bin. The coordination dir is `~/.omp/agent/coordination` from `HOME`.
+
+Conditions:
+
+- `milestone <impl> <name>`: `<name>` is `authorized`, `in-progress`, `candidate`, `checks`, `reviewed`, `integrated` or `accepted`. Holds when the derived milestone is established.
+- `owner-state <impl> <state>`: `<state>` is `active`, `retiring`, `pending_adoption`, `paused`, `exited` or `none`. Holds when the current owner status (or `none` without an owner) equals it.
+- `execution <impl> <state>`: `<state>` is `running`, `stop_requested` or `stopped`. Holds when the execution state equals it.
+- `git-ref <repo> <ref>`: holds when local `git -C <repo> rev-parse --verify --quiet --symbolic-full-name --end-of-options <ref>` exits 0 and prints a non-empty `refs/...` name. A bare sha prints no name, so it never holds. Nothing fetches.
+- `file-line <path> <exact line>`: holds when one line of the file, after trimming trailing whitespace (including `\r`), equals the expected line with trailing whitespace trimmed. Leading whitespace counts and a substring never matches. An empty or whitespace-only expected line is a usage error. For example, a file holding `echo "Run complete."` does not match `Run complete.`; a line `Run complete.` does.
+
+`<repo>` and `<path>` resolve against the caller's working directory and the stored condition holds an absolute path.
+
+Durations are `<n>s`, `<n>m` or `<n>h` with a positive decimal integer `<n>`. `--deadline` is required and caps at 24h (`24h` and `1440m` pass; `25h` and `1441m` fail). `--poll` defaults to 10s and must be at least 1s and no longer than the deadline.
+
+A wait refuses conditions that refer to the caller: `file-line` cannot name the caller's own session file or a path inside its artifacts directory (the session file without `.jsonl`), including through a symlink; `milestone`, `owner-state` and `execution` cannot name an implementation whose current owner or a running worker is the caller. For the CLI, the caller's session file comes from `PI_SESSION_FILE` when non-empty; with none set, no session-based refusal applies. The `await` tool uses the calling session's own session file. If a `file-line` path cannot be canonicalized for a reason other than `ENOENT` or `ENOTDIR` (for example `ELOOP` or `EACCES`), the wait is a usage error naming the path and the error code.
+
+Exit codes: `0` when held, `1` when the deadline passes with the condition still false, and `2` for a usage error or refusal. Stdout is always exactly one JSON line, except when the process is killed: the result `{"held":true,"outcome":"held","condition":"...","state":{...},"checkedAt":<ms>,"deadlineAt":<ms>}` on exit `0`, the same shape with `"held":false,"outcome":"still waiting"` and the current state on exit `1`, or `{"error":"<message>"}` on exit `2`.
+
+The extension's `await` tool exposes the same conditions to any session. Parameters: `condition` (`milestone`, `owner-state`, `execution`, `git-ref` or `file-line`); the condition's own parameters (`implementation` with `milestone` or `state`; `repo` and `ref`; `path` and `line`); `deadline` (required duration, max `24h`); and optional `poll` (duration, default `10s`). The tool validates the condition and deadline, refuses a self-referential condition, and returns immediately. A condition already holding returns the held result in the tool result with no follow-up; otherwise the call returns with `armed: true` and one timer in the caller's session wakes the session exactly once: with `Await held: <condition>.` and the current state when the condition holds, or with `Await still waiting: <condition>; deadline <ISO> passed.` and the current state when the deadline has passed and the condition is still false. Waits live in module memory only and do not survive a reload, a shutdown or a process exit; the arm text says to call `await` again after a reload.
+
+Blueprint completion marker: a Blueprint run writes one exact line `Run complete.` into its coordination file, and a watcher awaits it with:
+
+```sh
+omp-await file-line <coordination dir>/checkpoint.md "Run complete." --deadline <dur>
+```
+
+The same marker through the tool (any session):
+
+```json
+{"condition":"file-line","path":"<coordination dir>/checkpoint.md","line":"Run complete.","deadline":"30m"}
+```
+
+The marker's writer is a pi-agent-policies follow-up; this repository provides the `await` core, CLI, tool and documentation.
 
 ## Lifecycle
 
