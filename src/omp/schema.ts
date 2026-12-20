@@ -111,7 +111,8 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
         "Claims do not require this.",
     ),
     worktree: string(
-      "For action=record/status: absolute worktree to snapshot. Status with a worktree also returns the exact current " +
+      "For action=establish: absolute worktree the owner and its workers work in; the liveness check reads its commits and file changes. " +
+        "For action=record/status: absolute worktree to snapshot. Status with a worktree also returns the exact current " +
         "candidate identity for pre-pinning. Defaults to the recorded worktree for status, or the cwd for record.",
     ),
     mandate: {

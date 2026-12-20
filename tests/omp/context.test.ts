@@ -5,6 +5,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 import { getSubagentActivityFile, readSubagentActivityFile, type ActivityReadResult } from "../../src/core/activity.ts";
+import { requestStop } from "../../src/core/coordination.ts";
 import {
   CONTEXT_USAGE_FRESH_FOR_MS,
   MAX_CONTEXT_ALERT_LENGTH,
@@ -111,6 +112,122 @@ describe("child context sampling (ctxmon 135–201)", () => {
     child.setContextUsage(usage(42_000));
     await child.fire("turn_end", {});
     assert.equal(activityOf(child).contextUsage?.tokens, 42_000);
+  });
+});
+
+describe("subagent tool activity (story 2, 5)", () => {
+  let h: Harness;
+  let main: FakeSession;
+  before(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "tools-main", kind: "main" });
+  });
+  after(() => h.dispose());
+
+  test("an allowed tool call shows as in flight in a subagent's activity file", async () => {
+    const child = await h.addSession({ id: "tools-main.Worker", kind: "sub", parent: main, agentName: "mp-worker" });
+    const result = await child.fire("tool_call", {
+      toolName: "bash",
+      toolCallId: "call-start",
+      input: { command: "true" },
+    });
+    assert.equal(result, undefined, "a normal tool call is not blocked");
+    const activity = activityOf(child);
+    assert.equal(activity.latestEvent, "tool_execution_start");
+    assert.equal(activity.toolActive, true);
+    assert.equal(activity.toolName, "bash");
+    assert.equal(activity.toolCallId, "call-start");
+    assert.equal(typeof activity.toolStartedAt, "number");
+    assert.equal(activity.activeScope, "tool");
+  });
+
+  test("a tool result ends the in-flight tool and refreshes the active scope", async () => {
+    const child = await h.addSession({ id: "tools-main.End", kind: "sub", parent: main, agentName: "mp-worker" });
+    await child.fire("tool_call", { toolName: "bash", toolCallId: "call-end", input: { command: "true" } });
+    await child.fire("tool_result", {
+      toolName: "bash",
+      toolCallId: "call-end",
+      input: {},
+      content: [],
+      isError: false,
+    });
+    const activity = activityOf(child);
+    assert.equal(activity.latestEvent, "tool_execution_end");
+    assert.equal(activity.toolActive, false);
+    assert.equal(typeof activity.toolEndedAt, "number");
+    assert.ok((activity.toolEndedAt ?? 0) >= (activity.toolStartedAt ?? 0));
+    assert.notEqual(activity.activeScope, "tool");
+  });
+
+  test("a tool result for another call leaves the activity file unchanged", async () => {
+    const child = await h.addSession({ id: "tools-main.Other", kind: "sub", parent: main, agentName: "mp-worker" });
+    await child.fire("tool_call", { toolName: "bash", toolCallId: "call-live", input: { command: "true" } });
+    const before = activityOf(child);
+    assert.equal(before.toolActive, true, "the call is in flight before its result");
+    assert.equal(before.toolCallId, "call-live");
+    await child.fire("tool_result", {
+      toolName: "bash",
+      toolCallId: "call-stale",
+      input: {},
+      content: [],
+      isError: false,
+    });
+    assert.deepEqual(activityOf(child), before);
+  });
+
+  test("a fence-blocked tool call leaves the activity file unchanged (story 2)", async () => {
+    const h2 = await createHarness();
+    try {
+      const supervisor = await h2.addSession({ id: "fenced-main", kind: "main" });
+      const reserved = await supervisor.callTool("subagent_handover", {
+        action: "establish",
+        implementation: "impl-fenced",
+        agent: "mp-orchestrator",
+        task: "own the implementation",
+      });
+      assert.equal(reserved.details?.status, "reserved");
+      assert.equal(await supervisor.fire("before_subagent_spawn", { agent: "mp-orchestrator" }), undefined);
+      const owner = await h2.addSession({ id: "FencedOwner", kind: "sub", parent: supervisor, agentName: "mp-orchestrator" });
+      assert.equal(
+        await owner.fire("tool_call", { toolName: "read", toolCallId: "allowed-read", input: { path: "notes.md" } }),
+        undefined,
+        "an active owner's read is allowed",
+      );
+      assert.equal(activityOf(owner).latestEvent, "tool_execution_start");
+      requestStop({
+        coordinationDir: h2.coordinationDir,
+        implementationId: "impl-fenced",
+        supervisorSessionId: supervisor.sessionId,
+        supervisorSessionFile: supervisor.sessionFile,
+        isSubagentProcess: false,
+        reason: "operator stop",
+      });
+      const before = activityOf(owner);
+      const result = await owner.fire("tool_call", {
+        toolName: "write",
+        toolCallId: "blocked-write",
+        input: { path: "notes.md", content: "x" },
+      });
+      assert.equal(result?.block, true);
+      assert.deepEqual(activityOf(owner), before);
+    } finally {
+      h2.dispose();
+    }
+  });
+
+  test("a tool call records activity only in a subagent, never in its main session", async () => {
+    const solo = await h.addSession({ id: "tools-solo", kind: "main" });
+    const child = await h.addSession({ id: "tools-solo.Worker", kind: "sub", parent: solo, agentName: "mp-worker" });
+    await solo.fire("tool_call", {
+      toolName: "write",
+      toolCallId: "main-call",
+      input: { path: "notes.md", content: "x" },
+    });
+    assert.deepEqual(childTelemetry(solo), { ok: false, reason: "missing" });
+    await child.fire("tool_call", { toolName: "bash", toolCallId: "child-call", input: { command: "true" } });
+    const childActivity = activityOf(child);
+    assert.equal(childActivity.latestEvent, "tool_execution_start");
+    assert.equal(childActivity.toolCallId, "child-call");
   });
 });
 

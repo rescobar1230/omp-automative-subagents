@@ -97,6 +97,14 @@ export const contextAgentEnd: HookHandler<"agent_end"> = (_event, ctx) => {
   recorders.get(ctx.agent.id)?.agentEndWaiting();
 };
 
+export const contextToolCall: HookHandler<"tool_call"> = (event, ctx) => {
+  recorders.get(ctx.agent.id)?.toolExecutionStart(event.toolCallId, event.toolName);
+};
+
+export const contextToolResult: HookHandler<"tool_result"> = (event, ctx) => {
+  recorders.get(ctx.agent.id)?.toolExecutionEnd(event.toolCallId);
+};
+
 export const contextSessionShutdown: HookHandler<"session_shutdown"> = (event, ctx) => {
   const reason = "reason" in event && typeof event.reason === "string" ? event.reason : "";
   // The parking reason was not observed (S3); anything unknown is non-final.

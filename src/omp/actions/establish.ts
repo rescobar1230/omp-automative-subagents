@@ -16,7 +16,7 @@
  *    unmanaged.
  */
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { getSubagentActivityFile } from "../../core/activity.ts";
 import { isCompleteSubagentLoadout, type SubagentLoadout } from "../../core/session.ts";
@@ -217,6 +217,22 @@ function requiredText(params: Record<string, unknown>, key: string): string {
   return value.trim();
 }
 
+/** Optional absolute worktree the owner and its workers work in, normalized; else null. */
+function worktreeInput(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || !value.trim()) {
+    throw new CoordinationError("invalid", `action=establish requires "worktree" to be a non-empty absolute path.`, {
+      recoverable: false,
+    });
+  }
+  if (!isAbsolute(value)) {
+    throw new CoordinationError("invalid", `action=establish "worktree" must be an absolute path (got ${JSON.stringify(value)}).`, {
+      recoverable: false,
+    });
+  }
+  return resolve(value);
+}
+
 export async function establish(
   params: Record<string, unknown>,
   ctx: ExtensionContext,
@@ -227,6 +243,7 @@ export async function establish(
     const agent = requiredText(params, "agent");
     const task = requiredText(params, "task");
     const checkpointDir = checkpointDirInput(params.checkpoint_dir);
+    const worktree = worktreeInput(params.worktree);
     if (params.defer_user_questions !== undefined && typeof params.defer_user_questions !== "boolean") {
       throw new CoordinationError("invalid", `action=establish "defer_user_questions" must be a boolean.`, {
         recoverable: false,
@@ -291,6 +308,7 @@ export async function establish(
       supervisorSessionId,
       supervisorSessionFile,
       checkpointDir,
+      worktree,
       deferUserQuestions,
       // Find-or-create before the reservation and without nesting locks: the
       // exclusive index names one chain per supervisor, and the registry lock
