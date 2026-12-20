@@ -288,7 +288,10 @@ function canonicalPath(path: string): string {
       return suffix.length > 0 ? join(real, ...suffix.reverse()) : real;
     } catch (error) {
       const code = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : null;
-      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        const detail = code ?? (error instanceof Error ? error.message : String(error));
+        throw invalid(`Cannot resolve await file-line path ${JSON.stringify(path)}: ${detail}.`);
+      }
       const parent = dirname(current);
       if (parent === current) return absolute;
       suffix.push(basename(current));
@@ -372,6 +375,21 @@ function readRegistry(implementation: string, probe: AwaitProbe): RegistryRead {
   }
 }
 
+export function observationErrorState(condition: AwaitCondition, message: string): AwaitState {
+  switch (condition.kind) {
+    case "milestone":
+    case "owner-state":
+    case "execution":
+      return { registry: "unreadable", detail: message };
+    case "git-ref":
+      return { ref: condition.ref, fullName: null, sha: null, error: message };
+    case "file-line":
+      return { path: condition.path, exists: false, error: message };
+    default:
+      return assertNever(condition);
+  }
+}
+
 export function observeCondition(condition: AwaitCondition, probe: AwaitProbe): AwaitObservation {
   switch (condition.kind) {
     case "milestone": {
@@ -435,7 +453,13 @@ export async function runAwait(
   const condition = formatCondition(request.condition);
   for (;;) {
     const checkedAt = deps.now();
-    const observation = observeCondition(request.condition, deps.probe);
+    let observation: AwaitObservation;
+    try {
+      observation = observeCondition(request.condition, deps.probe);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      observation = { held: false, state: observationErrorState(request.condition, message) };
+    }
     if (observation.held) {
       return { held: true, outcome: "held", condition, state: observation.state, checkedAt, deadlineAt };
     }

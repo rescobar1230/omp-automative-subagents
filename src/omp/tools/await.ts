@@ -1,9 +1,9 @@
 import {
   awaitRequestFromParams,
   formatCondition,
+  observationErrorState,
   observeCondition,
   selfReferenceRefusal,
-  type AwaitCondition,
   type AwaitRequest,
   type AwaitResult,
   type AwaitState,
@@ -37,19 +37,6 @@ function settleWait(wait: ArmedWait): void {
   wait.settled = true;
   wait.ctx.clearTimer(wait.handle);
   waits.delete(wait.id);
-}
-
-function errorState(condition: AwaitCondition, message: string): AwaitState {
-  switch (condition.kind) {
-    case "milestone":
-    case "owner-state":
-    case "execution":
-      return { registry: "unreadable", detail: message };
-    case "git-ref":
-      return { ref: condition.ref, fullName: null, sha: null, error: message };
-    case "file-line":
-      return { path: condition.path, exists: false, error: message };
-  }
 }
 
 function formatPollMs(ms: number): string {
@@ -98,11 +85,17 @@ export const awaitTool = async (
   const id = `${sessionKey(ctx)}:${toolCallId}`;
   const probe = nodeAwaitProbe(runtime.coordinationDir);
 
-  const selfReference = selfReferenceRefusal(
-    request,
-    { sessionFile: ctx.sessionManager.getSessionFile() ?? null },
-    probe,
-  );
+  let selfReference: string | null;
+  try {
+    selfReference = selfReferenceRefusal(
+      request,
+      { sessionFile: ctx.sessionManager.getSessionFile() ?? null },
+      probe,
+    );
+  } catch (error) {
+    if (error instanceof CoordinationError) return refusal("invalid", error.message);
+    throw error;
+  }
   if (selfReference) return refusal("self-reference", selfReference);
 
   const initial = observeCondition(request.condition, probe);
@@ -188,13 +181,13 @@ export const awaitTool = async (
         return;
       }
     } catch (error) {
-      wait.lastState = errorState(wait.request.condition, errorMessage(error));
+      wait.lastState = observationErrorState(wait.request.condition, errorMessage(error));
       logWaitError(error);
     }
     if (runtime.now() >= wait.deadlineAt) {
       const checkedAt = runtime.now();
       const state =
-        wait.lastState ?? errorState(wait.request.condition, wait.lastError ?? "observation failed");
+        wait.lastState ?? observationErrorState(wait.request.condition, wait.lastError ?? "observation failed");
       const result: AwaitResult = {
         held: false,
         outcome: "still waiting",
