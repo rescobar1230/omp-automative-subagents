@@ -2,6 +2,7 @@ import { CoordinationError, mutateImplementation } from "../../core/coordination
 import {
   appendVerificationRecord,
   captureCandidate,
+  computePatchId,
   inspectCandidateSnapshot,
   persistCandidateSnapshot,
   projectVerification,
@@ -44,6 +45,10 @@ export const record: ActionHandler = async (params, ctx, runtime) => {
     const reviewKind = params.review_kind as ReviewKind | undefined;
     const reviewResult = params.review_result as ReviewResult | undefined;
     const checkCommand = optionalString(params.check_command, "check_command");
+    const base = optionalString(params.base, "base");
+    if (base !== undefined && kind !== "check" && kind !== "review") {
+      throw new VerificationInputError("base applies only to check and review records.");
+    }
 
     // An acceptance record is its own kind: it never borrows check or review
     // fields and always records result=passed. Supplying them is rejected.
@@ -114,6 +119,12 @@ export const record: ActionHandler = async (params, ctx, runtime) => {
         );
       }
     }
+    let patchId: string | null = null;
+    if (base !== undefined) {
+      const computed = computePatchId(worktree, base);
+      if (!computed.ok) throw new VerificationInputError(computed.error);
+      patchId = candidate.dirty ? null : computed.patchId;
+    }
     let snapshot: CandidateSnapshotRef;
     try {
       snapshot = persistCandidateSnapshot({ capture, coordinationDir, implementationId, now: runtime.now });
@@ -138,6 +149,8 @@ export const record: ActionHandler = async (params, ctx, runtime) => {
       reviewResult: reviewResult ?? null,
       // Core's assertTotals validates every field.
       totals: (params.totals as VerificationTotals | undefined) ?? null,
+      base: base ?? null,
+      patchId,
     };
     const ledgerState = mutateImplementation(
       coordinationDir,

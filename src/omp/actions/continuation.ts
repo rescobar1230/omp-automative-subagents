@@ -17,6 +17,7 @@ import {
 } from "../../core/projection.ts";
 import {
   captureCandidate,
+  computePatchId,
   inspectCandidateSnapshot,
   projectVerification,
   type CandidateSnapshotInspection,
@@ -73,8 +74,19 @@ export function buildContinuation(state: ImplementationState, worktreeOverride?:
   const worktree = (typeof worktreeOverride === "string" ? worktreeOverride.trim() : "") || recordedWorktree;
   const currentCandidate = worktree ? captureCandidate({ worktree }).snapshot : null;
   const inspectionCache = new Map<string, CandidateSnapshotInspection>();
+  const patchIdCache = new Map<string, string | null>();
+  const currentIsCleanExact =
+    currentCandidate?.exact === true && currentCandidate.identity != null && currentCandidate.dirty === false;
   const verification = projectVerification(state.verification, {
     currentCandidate,
+    currentPatchId: (base) => {
+      if (!currentIsCleanExact || !worktree) return null;
+      if (!patchIdCache.has(base)) {
+        const computed = computePatchId(worktree, base);
+        patchIdCache.set(base, computed.ok ? computed.patchId : null);
+      }
+      return patchIdCache.get(base) ?? null;
+    },
     validateSnapshot: (record) => {
       if (!record.snapshot) return { ok: false, reason: "no durable snapshot reference was recorded" };
       let inspected = inspectionCache.get(record.snapshot.identity);
@@ -105,8 +117,11 @@ export function verificationStatusText(verification: VerificationProjection): st
       : ` (${entry.applicable} applicable, ${entry.stale} stale, ${entry.unverified} unverified)`;
   // Fixture/infrastructure failures are inconclusive: neither a pass nor
   // behavioural red, and never blocking evidence.
+  const latestApplicableIsCarried = (entry: VerificationProjection["checks"]) =>
+    verification.records.find((record) => record.id === entry.latestApplicableId)?.carried === true;
   const category = (label: string, entry: VerificationProjection["checks"]) =>
     `${label} ${entry.status}` +
+    (entry.status === "applicable" && latestApplicableIsCarried(entry) ? " (patch-id carried)" : "") +
     categoryDetail(entry) +
     (entry.passing === true ? " PASSING" : entry.passing === false ? " NOT PASSING" : "") +
     (label === "Checks" && verification.checks.inconclusive ? ` INCONCLUSIVE (${latestCheck?.classification})` : "");
