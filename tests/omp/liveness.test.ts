@@ -13,11 +13,13 @@ import { setImmediate } from "node:timers/promises";
 
 import { getSubagentActivityFile, type SubagentActivityState } from "../../src/core/activity.ts";
 import {
+  clearRuntimeError,
   ensureEvent,
   establishImplementation,
   mutateImplementation,
   ownerFromInput,
   readImplementation,
+  recordRuntimeError,
   requestStop,
   resultEventId,
 } from "../../src/core/coordination.ts";
@@ -224,7 +226,7 @@ describe("supervisor liveness check", () => {
     assert.match(content, /mp-orchestrator/);
     assert.match(content, /stuck/);
     assert.match(content, /activity 15m ago/);
-    assert.match(content, /900000ms \(default\)/);
+    assert.match(content, /Stuck-after: 15m \(default\)/);
     assert.ok(content.includes(`subagent_handover -j '{"action":"status","implementation":"impl-1"}'`), content);
     assert.ok(content.includes(`subagent_handover -j '{"action":"recover","implementation":"impl-1"}'`), content);
     assert.ok(
@@ -310,6 +312,79 @@ describe("supervisor liveness check", () => {
     assert.deepEqual(afterExited.owner, beforeExited.owner);
     assert.equal(afterParked.revision, beforeParked.revision);
     assert.deepEqual(afterParked.owner, beforeParked.owner);
+  });
+
+  test("a runtime-error owner death gets one notice across ticks, still shows dead, and notifies a later class change (register entry 16)", async () => {
+    const { h: harness, main, owner, clock } = await setup();
+    const started = clock.now();
+    establish(harness, main, owner, clock);
+    recordRuntimeError({
+      coordinationDir: harness.coordinationDir,
+      implementationId: IMPL,
+      generation: 1,
+      sessionFile: owner.sessionFile,
+      runtimeId: owner.agentId,
+      phase: "attach",
+      message: "owner failed to attach",
+      io: clockedCoordinationIo(clock),
+    });
+
+    clock.advance(3_000);
+    main.tick();
+    clock.advance(3_000);
+    main.tick();
+    assert.equal(main.sent.length, 1, "exactly one notice for the runtime-error death");
+    assert.match(main.sent[0]!.message.content, /Managed runtime error/);
+    assert.equal(livenessNotices(main).length, 0, "no liveness notice duplicates the runtime-error notice");
+
+    const status = await main.callTool("subagent_handover", { action: "status", implementation: IMPL });
+    assert.ok(!status.isError, status.content[0]?.text);
+    assert.match(
+      status.content[0]?.text ?? "",
+      new RegExp(`- owner ${owner.agentId} \\(${OWNER_AGENT}\\): dead;`),
+    );
+
+    clearRuntimeError({
+      coordinationDir: harness.coordinationDir,
+      implementationId: IMPL,
+      generation: 1,
+      sessionFile: owner.sessionFile,
+      runtimeId: owner.agentId,
+      io: clockedCoordinationIo(clock),
+    });
+    clock.set(started + 900_001);
+    main.tick();
+    const later = livenessNotices(main);
+    assert.equal(later.length, 1, "a later change into another class notifies normally");
+    assert.equal(noticeDetails(later[0]!).class, "stuck");
+  });
+
+  test("an exited owner with a same-generation runtime error gets one notice across ticks (register entry 16)", async () => {
+    const { h: harness, main, owner, clock } = await setup();
+    establish(harness, main, owner, clock);
+    recordRuntimeError({
+      coordinationDir: harness.coordinationDir,
+      implementationId: IMPL,
+      generation: 1,
+      sessionFile: owner.sessionFile,
+      runtimeId: owner.agentId,
+      phase: "attach",
+      message: "owner failed to attach then exited",
+      io: clockedCoordinationIo(clock),
+    });
+    harness.emitLifecycle(owner, "aborted");
+    await setImmediate();
+    const exited = readImplementation(harness.coordinationDir, IMPL);
+    assert.equal(exited?.owner?.status, "exited");
+    assert.ok(exited?.runtimeError, "the same-generation runtime error is still recorded");
+
+    clock.advance(3_000);
+    main.tick();
+    clock.advance(3_000);
+    main.tick();
+    assert.equal(main.sent.length, 1, "exactly one notice for the runtime-error death");
+    assert.match(main.sent[0]!.message.content, /Managed runtime error/);
+    assert.equal(livenessNotices(main).length, 0, "no liveness notice duplicates the runtime-error notice");
   });
 
   test("a worker committing in the worktree with a silent activity file stays progressing until the worktree goes quiet (story 2)", async () => {

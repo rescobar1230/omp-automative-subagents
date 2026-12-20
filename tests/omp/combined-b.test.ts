@@ -223,7 +223,23 @@ describe("combined scenario 8: unknown-cause owner exit during a prepared handov
     assert.match(text(status), /Owner exit: .*reason lifecycle-aborted/);
     assert.equal(ownerDispatch(afterTick).allowed, false);
     assert.equal(f.owner.sent.length, 0, "the exited owner receives no resume");
-    assert.equal(f.supervisor.sent.length, 0, "the supervisor is told nothing that implies a resume");
+    // Register entry 17: an exited owner is dead and gets one liveness notice
+    // naming only status and recover, never commit or resume.
+    assert.equal(f.supervisor.sent.length, 1, "the supervisor gets exactly one liveness dead notice");
+    const notice = f.supervisor.sent[0]!;
+    const details = notice.message.details as { implementationId?: string; class?: string } | undefined;
+    assert.equal(details?.implementationId, IMPL);
+    assert.equal(details?.class, "dead");
+    assert.ok(
+      notice.message.content.includes(`subagent_handover -j '{"action":"status","implementation":"impl-1"}'`),
+      notice.message.content,
+    );
+    assert.ok(
+      notice.message.content.includes(`subagent_handover -j '{"action":"recover","implementation":"impl-1"}'`),
+      notice.message.content,
+    );
+    assert.doesNotMatch(notice.message.content, /\bcommit\b/i);
+    assert.doesNotMatch(notice.message.content, /\bresume\b/i);
   });
 
   it("the same exit explained by a durable stop changes only the explanation, never the authority", async () => {

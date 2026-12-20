@@ -69,7 +69,7 @@ function noticeContent(state: ImplementationState, agent: AgentLiveness, now: nu
   return (
     `Agent "${agent.agentId}" (${agent.role}, kind "${agent.kind}") is ${verdict.class}: ${verdict.reason}\n` +
     `Last side effect: ${verdict.lastSideEffect.source} ${formatDuration(now - verdict.lastSideEffect.at)} ago.\n` +
-    `Stuck-after: ${verdict.stuckAfter.ms}ms (${verdict.stuckAfter.source}).\n` +
+    `Stuck-after: ${formatDuration(verdict.stuckAfter.ms)} (${verdict.stuckAfter.source}).\n` +
     `Status: subagent_handover -j '{"action":"status","implementation":"${implementationId}"}'\n` +
     `Recover: subagent_handover -j '{"action":"recover","implementation":"${implementationId}"}'\n` +
     `To restart a stuck owner: stop, renew the mandate, then restart. Nothing was stopped, restarted or replaced automatically.`
@@ -102,6 +102,11 @@ export const checkLiveness: SupervisorCheck = (state, { runtime, key }) => {
       episodes.set(dedupKey, episode);
     }
     if (episode.notifiedClass === cls) continue;
+    if (cls === "dead" && agent.endedBy === "runtime-error") {
+      // Register entry 16: the runtime-error check sends the one notice for this death.
+      episode.notifiedClass = "dead";
+      continue;
+    }
     try {
       runtime.sendMessage(
         {

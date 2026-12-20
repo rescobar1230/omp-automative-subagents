@@ -45,7 +45,8 @@ export function formatDuration(ms: number): string {
  * One agent's liveness verdict at a poll. `agentId` is the owner's runtime id
  * or the worker's worker id; `kind` is the agent definition name or `unknown`.
  * `tool` is the in-flight tool with its resolved budget for any non-dead agent,
- * `null` when none is in flight or the agent is dead.
+ * `null` when none is in flight or the agent is dead. `endedBy` names why the
+ * lifecycle ended, or `null` while it is live.
  */
 export interface AgentLiveness {
   agentId: string;
@@ -53,6 +54,7 @@ export interface AgentLiveness {
   kind: string;
   verdict: LivenessVerdict;
   tool: { name: string; startedAt: number; budgetMs: number | null } | null;
+  endedBy: "owner-exit" | "runtime-error" | "worker-result" | null;
 }
 
 /** Worktree change times for one poll; fields are null when a read failed. */
@@ -302,6 +304,11 @@ export function assessImplementation(
     );
     const runtimeError =
       state.runtimeError && state.runtimeError.generation === owner.generation ? state.runtimeError : null;
+    const endedBy: AgentLiveness["endedBy"] = runtimeError
+      ? "runtime-error"
+      : owner.status === "exited"
+        ? "owner-exit"
+        : null;
     const ended =
       owner.status === "exited"
         ? { reason: "owner exited" }
@@ -328,6 +335,7 @@ export function assessImplementation(
       kind,
       verdict,
       tool: resolvedToolOf(activity, verdict, runtime.livenessToolBudgets),
+      endedBy,
     });
   }
 
@@ -365,6 +373,7 @@ export function assessImplementation(
       kind,
       verdict,
       tool: resolvedToolOf(activity, verdict, runtime.livenessToolBudgets),
+      endedBy: ended ? "worker-result" : null,
     });
   }
   return results;
