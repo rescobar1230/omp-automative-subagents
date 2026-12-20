@@ -13,7 +13,8 @@
  *    step driver (`succession-run.ts`), which reads the record after arming
  *    and evaluates the quiet point from the same scan;
  * 4. runs every per-state check on each registry in order:
- *    runtime-error notices (`runtime-error.ts`); the automatic
+ *    runtime-error notices (`runtime-error.ts`); the liveness notices and
+ *    quiet-gap recording (`hooks/liveness.ts`); the automatic
  *    managed-handover commit (`managed-trigger.ts`); the result drain
  *    (`delivery.ts`): a registry whose owner may deliver gets its pending
  *    results marked delivered, whichever session lifted the fence; and the
@@ -55,6 +56,7 @@ import { supervisedImplementations } from "../registry.ts";
 import { errorMessage } from "../results.ts";
 import { sessionKey } from "../session-key.ts";
 import type { HookHandler } from "./index.ts";
+import { checkLiveness } from "./liveness.ts";
 import { advanceAutomaticHandover } from "./managed-trigger.ts";
 import { checkRuntimeError } from "./runtime-error.ts";
 import { checkSuccession } from "../succession-run.ts";
@@ -97,6 +99,7 @@ const SCAN_CHECKS: ReadonlyArray<[name: string, check: SupervisorScanCheck]> = [
 
 const CHECKS: ReadonlyArray<[name: string, check: SupervisorCheck]> = [
   ["runtime-error notice", checkRuntimeError],
+  ["liveness notice", checkLiveness],
   ["automatic handover", advanceAutomaticHandover],
   ["result delivery", markResultsDelivered],
   ["shutdown manifest refresh", refreshShutdownManifest],

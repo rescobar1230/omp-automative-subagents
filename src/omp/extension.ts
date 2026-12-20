@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { CONTEXT_HANDOVER_TOKENS } from "../core/context-policy.ts";
 import { defaultCoordinationDir } from "../core/coordination.ts";
+import { DEFAULT_TOOL_BUDGETS, type ToolBudgets } from "../core/liveness.ts";
 import type { OwnerIdentity } from "../core/owner-identity.ts";
 import { DEFAULT_SUCCESSION_THRESHOLD_TOKENS } from "../core/succession.ts";
 import {
@@ -110,6 +111,52 @@ export function successionPlainFromEnv(
   return env.OMP_SUCCESSION_PLAIN === "1";
 }
 
+/**
+ * Parse the liveness stuck-after override from the environment:
+ * `OMP_LIVENESS_STUCK_AFTER_MS`, a positive integer of milliseconds. Unset or
+ * anything else keeps calibration and the role default (`null`).
+ */
+export function livenessStuckAfterFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): number | null {
+  const raw = env.OMP_LIVENESS_STUCK_AFTER_MS?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+/**
+ * Parse the liveness tool budgets from the environment:
+ * `OMP_LIVENESS_TOOL_BUDGETS`, comma-separated `name=ms|unbounded` entries
+ * merged over `DEFAULT_TOOL_BUDGETS`; malformed entries are ignored.
+ */
+export function livenessToolBudgetsFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): ToolBudgets {
+  const parsed: Record<string, number | null> = {};
+  const raw = env.OMP_LIVENESS_TOOL_BUDGETS;
+  if (raw !== undefined) {
+    for (const entry of raw.split(",")) {
+      const trimmed = entry.trim();
+      if (!trimmed) continue;
+      const separator = trimmed.indexOf("=");
+      if (separator <= 0) continue;
+      const name = trimmed.slice(0, separator).trim();
+      const value = trimmed.slice(separator + 1).trim();
+      if (!name) continue;
+      if (value === "unbounded") {
+        parsed[name] = null;
+        continue;
+      }
+      if (!/^\d+$/.test(value)) continue;
+      const ms = Number(value);
+      if (!Number.isSafeInteger(ms) || ms <= 0) continue;
+      parsed[name] = ms;
+    }
+  }
+  return { ...DEFAULT_TOOL_BUDGETS, ...parsed };
+}
+
 /** This session's identity; `sessionFile` is null for unpersisted sessions. */
 export type RuntimeIdentity = Omit<OwnerIdentity, "sessionFile"> & { sessionFile: string | null };
 
@@ -130,6 +177,10 @@ export interface Runtime {
   successionPlain: boolean;
   /** Agents directory the succession watch reads the scribe definition from. */
   agentsDir: string;
+  /** Liveness stuck-after override in ms; `null` keeps calibration and the role default. */
+  livenessStuckAfterMs: number | null;
+  /** Per-tool expected durations in ms; `null` means unbounded. */
+  livenessToolBudgets: ToolBudgets;
   now: () => number;
   /** This session's `pi.sendMessage`; hooks deliver messages into their own session only. */
   sendMessage: ExtensionAPI["sendMessage"];
@@ -175,6 +226,12 @@ export interface ExtensionOptions {
   successionPlain?: boolean;
   /** Agents directory to find the succession scribe in (defaults to `~/.omp/agent/agents`). */
   agentsDir?: string;
+  /** Clock used for `runtime.now` (defaults to `Date.now`). */
+  now?: () => number;
+  /** Overrides the liveness stuck-after in ms; `null` keeps calibration and the role default. */
+  livenessStuckAfterMs?: number | null;
+  /** Overrides the per-tool liveness budgets (defaults to `DEFAULT_TOOL_BUDGETS`). */
+  livenessToolBudgets?: ToolBudgets;
 }
 
 export default function extension(pi: ExtensionAPI): void {
@@ -185,6 +242,8 @@ export default function extension(pi: ExtensionAPI): void {
     handoverThresholdTokens: handoverThresholdTokensFromEnv(),
     successionThresholdTokens: successionThresholdTokensFromEnv(),
     successionPlain: successionPlainFromEnv(),
+    livenessStuckAfterMs: livenessStuckAfterFromEnv(),
+    livenessToolBudgets: livenessToolBudgetsFromEnv(),
   })(pi);
 }
 
@@ -200,6 +259,9 @@ export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionA
       : options.successionThresholdTokens;
   const successionPlain = options.successionPlain ?? false;
   const agentsDir = options.agentsDir ?? join(homedir(), ".omp", "agent", "agents");
+  const now = options.now ?? Date.now;
+  const livenessStuckAfterMs = options.livenessStuckAfterMs === undefined ? null : options.livenessStuckAfterMs;
+  const livenessToolBudgets = options.livenessToolBudgets ?? DEFAULT_TOOL_BUDGETS;
   return (pi) =>
     register(
       pi,
@@ -209,6 +271,9 @@ export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionA
       successionThresholdTokens,
       successionPlain,
       agentsDir,
+      now,
+      livenessStuckAfterMs,
+      livenessToolBudgets,
     );
 }
 
@@ -220,6 +285,9 @@ function register(
   successionThresholdTokens: number | null,
   successionPlain: boolean,
   agentsDir: string,
+  now: () => number,
+  livenessStuckAfterMs: number | null,
+  livenessToolBudgets: ToolBudgets,
 ): void {
   let runtime: Runtime | null = null;
   // Bus handlers get no ctx; lifecycle handlers run with the receiving session's.
@@ -249,7 +317,9 @@ function register(
       successionThresholdTokens,
       successionPlain,
       agentsDir,
-      now: Date.now,
+      livenessStuckAfterMs,
+      livenessToolBudgets,
+      now,
       sendMessage: (message, options) => pi.sendMessage(message, options),
       exec: (command, args, options) => pi.exec(command, args, options),
       getThinkingLevel: () => pi.getThinkingLevel(),
