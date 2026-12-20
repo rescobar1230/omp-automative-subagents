@@ -61,6 +61,7 @@ omp exposes extension tools as bash tool commands: call each one as a single bar
 | `subagent_ready` | current owner, during a prepared handover | writes the generation-tied checkpoint and acknowledges readiness |
 | `subagent_adopt` | fresh owner, first call | claims the single-use launch token from its task text and adopts the handover |
 | `subagent_claim_succession` | fresh main session, first call | claims the single-use succession token from its first prompt and becomes the supervisor |
+| `await` | any session | waits on one durable condition with a required deadline (24 h max) and wakes the session once. |
 
 omp has no API to spawn or message an agent from an extension. Wherever pi sent something itself, these actions return the exact `task` call or `write agent://<id>` message for the supervisor to issue. The extension observes those calls and records their outcome.
 
@@ -114,13 +115,21 @@ A wait refuses conditions that refer to the caller: `file-line` cannot name the 
 
 Exit codes: `0` when held, `1` when the deadline passes with the condition still false, and `2` for a usage error or refusal. Stdout is always exactly one JSON line: the result `{"held":true,"outcome":"held","condition":"...","state":{...},"checkedAt":<ms>,"deadlineAt":<ms>}` on exit `0`, the same shape with `"held":false,"outcome":"still waiting"` and the current state on exit `1`, or `{"error":"<message>"}` on exit `2`.
 
+The extension's `await` tool exposes the same conditions to any session. Parameters: `condition` (`milestone`, `owner-state`, `execution`, `git-ref` or `file-line`); the condition's own parameters (`implementation` with `milestone` or `state`; `repo` and `ref`; `path` and `line`); `deadline` (required duration, max `24h`); and optional `poll` (duration, default `10s`). The tool validates the condition and deadline, refuses a self-referential condition, and returns immediately. A condition already holding returns the held result in the tool result with no follow-up; otherwise the call returns with `armed: true` and one timer in the caller's session wakes the session exactly once: with `Await held: <condition>.` and the current state when the condition holds, or with `Await still waiting: <condition>; deadline <ISO> passed.` and the current state when the deadline passes first. Waits live in module memory only and do not survive a reload, a shutdown or a process exit; the arm text says to call `await` again after a reload.
+
 Blueprint completion marker: a Blueprint run writes one exact line `Run complete.` into its coordination file, and a watcher awaits it with:
 
 ```sh
 omp-await file-line <coordination dir>/checkpoint.md "Run complete." --deadline <dur>
 ```
 
-The marker's writer is a pi-agent-policies follow-up; this repository provides the `await` core, CLI and documentation.
+The same marker through the tool (any session):
+
+```json
+{"condition":"file-line","path":"<coordination dir>/checkpoint.md","line":"Run complete.","deadline":"30m"}
+```
+
+The marker's writer is a pi-agent-policies follow-up; this repository provides the `await` core, CLI, tool and documentation.
 
 ## Lifecycle
 

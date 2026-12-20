@@ -24,6 +24,7 @@ import { recordScribeLifecycle, recordWorkerLifecycle } from "./lifecycle.ts";
 import { managedTriggerTurnEnd } from "./managed-trigger.ts";
 import { recordRelayResult, recordStopDelivery, recordStopSending } from "./relay-result.ts";
 import { startSupervisorPoll } from "./supervisor-poll.ts";
+import { awaitSessionShutdown, awaitSessionStart } from "../tools/await.ts";
 import {
   successionWatchAgentEnd,
   successionWatchAgentStart,
@@ -48,10 +49,11 @@ export const hooks: HookTable = {
     completeEstablishment,
     bindScribeSession,
     contextSessionStart,
+    awaitSessionStart,
     startSupervisorPoll,
     successionWatchSessionStart,
   ],
-  session_shutdown: [contextSessionShutdown],
+  session_shutdown: [contextSessionShutdown, awaitSessionShutdown],
   agent_start: [successionWatchAgentStart],
   turn_end: [contextTurnEnd, managedTriggerTurnEnd, successionWatchTurnEnd],
   agent_end: [contextAgentEnd, successionWatchAgentEnd],

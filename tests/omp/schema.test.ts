@@ -45,6 +45,18 @@ const READ_BY_HANDLERS: Record<string, string[]> = {
   ],
   subagent_ready: ["handover_id", "generation", "checkpoint", "summary", "pending_work"],
   subagent_adopt: ["token"],
+  await: [
+    "condition",
+    "implementation",
+    "milestone",
+    "state",
+    "repo",
+    "ref",
+    "path",
+    "line",
+    "deadline",
+    "poll",
+  ],
 };
 
 describe("tool schemas", () => {
