@@ -86,6 +86,11 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
     contract_ref: string("For action=record: exact contract/ticket reference this evidence is evaluated against."),
     contract_revision: string("For action=record: exact contract revision/identity, if applicable."),
     check_command: string("For kind=check: the exact command that produced the result."),
+    base: string(
+      "For action=record with kind=check or review: git ref name or sha (for example the integration branch) the " +
+        "recorded patch-id is measured against, so a review can stay applicable after a pure rebase whose patch-id is " +
+        "unchanged. Refused for kind=claim and kind=acceptance; omit it to record without a patch-id.",
+    ),
     classification: oneOf(
       ["behavioral-pass", "behavioral-red", "fixture-failure", "infrastructure-failure"],
       "For kind=check: behavioral-pass (intended green), behavioral-red (intended failing evidence), fixture-failure " +

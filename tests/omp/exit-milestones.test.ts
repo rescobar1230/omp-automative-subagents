@@ -602,6 +602,8 @@ function recordEvidence(f: Fixture, candidate: Pick<Candidate, "worktree">, fiel
           reviewKind: fields.reviewKind ?? null,
           reviewResult: fields.reviewResult ?? null,
           totals: null,
+          base: null,
+          patchId: null,
         },
         { now: Date.now, sessionId: f.supervisor.sessionId },
       );
@@ -930,6 +932,8 @@ describe("milestone and acceptance reporting through the continuation view (#8)"
       reviewKind: null,
       reviewResult: null,
       totals: null,
+      base: null,
+      patchId: null,
     };
     const meta = { now: Date.now, sessionId: f.supervisor.sessionId };
     for (const extra of [

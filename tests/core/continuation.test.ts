@@ -1703,6 +1703,8 @@ describe("verification evidence preservation (#7)", () => {
         reviewKind: null,
         reviewResult: null,
         totals: { tests: 88, passed: 88, failed: 0 },
+        base: null,
+        patchId: null,
       },
       { now: () => 2_000, sessionId: "sup" },
     );
