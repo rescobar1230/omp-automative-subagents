@@ -27,11 +27,26 @@ interface GapTracker {
   kind: string;
   agentId: string;
   implementationId: string;
-  times: Set<number>;
+  chains: Set<number>[];
 }
 
 /** Side-effect times per `${sessionKey}:${implementationId}:${runKey}`. */
 const gapTrackers = new Map<string, GapTracker>();
+
+function addSideEffectTime(tracker: GapTracker, at: number): void {
+  let chain = tracker.chains[tracker.chains.length - 1];
+  if (!chain) {
+    chain = new Set<number>();
+    tracker.chains.push(chain);
+  }
+  chain.add(at);
+}
+
+/** A paused poll (waiting or a tool in flight) ends the current gap chain. */
+function endGapChain(tracker: GapTracker): void {
+  const chain = tracker.chains[tracker.chains.length - 1];
+  if (chain && chain.size > 0) tracker.chains.push(new Set<number>());
+}
 
 function readerFor(key: string): LivenessReader {
   let reader = readers.get(key);
@@ -44,16 +59,21 @@ function readerFor(key: string): LivenessReader {
 
 function flushTracker(trackerKey: string, tracker: GapTracker): void {
   gapTrackers.delete(trackerKey);
-  const sorted = [...tracker.times].sort((a, b) => a - b);
-  const gaps = quietGaps(sorted);
-  if (gaps.length === 0) return;
-  const records: QuietGapRecord[] = gaps.map((gapMs, index) => ({
-    kind: tracker.kind,
-    agent: tracker.agentId,
-    implementation: tracker.implementationId,
-    gapMs,
-    at: sorted[index + 1]!,
-  }));
+  const records: QuietGapRecord[] = [];
+  for (const chain of tracker.chains) {
+    const sorted = [...chain].sort((a, b) => a - b);
+    const gaps = quietGaps(sorted);
+    for (const [index, gapMs] of gaps.entries()) {
+      records.push({
+        kind: tracker.kind,
+        agent: tracker.agentId,
+        implementation: tracker.implementationId,
+        gapMs,
+        at: sorted[index + 1]!,
+      });
+    }
+  }
+  if (records.length === 0) return;
   try {
     appendQuietGaps(tracker.coordinationDir, tracker.kind, records);
   } catch (error) {
@@ -153,7 +173,7 @@ export const checkLiveness: SupervisorCheck = (state, { runtime, key }) => {
     const tracker = gapTrackers.get(trackerKey);
     if (ended) {
       if (tracker) {
-        if (agent.verdict.class !== "waiting") tracker.times.add(agent.verdict.lastSideEffect.at);
+        if (agent.verdict.class !== "waiting") addSideEffectTime(tracker, agent.verdict.lastSideEffect.at);
         flushTracker(trackerKey, tracker);
       }
       continue;
@@ -165,11 +185,14 @@ export const checkLiveness: SupervisorCheck = (state, { runtime, key }) => {
         kind: agent.kind,
         agentId: agent.agentId,
         implementationId: state.implementationId,
-        times: new Set<number>(),
+        chains: [],
       };
       gapTrackers.set(trackerKey, live);
     }
-    if (agent.verdict.class !== "waiting") live.times.add(agent.verdict.lastSideEffect.at);
+    const waiting = agent.verdict.class === "waiting";
+    const toolInFlight = agent.verdict.tool !== null || agent.tool !== null;
+    if (!waiting) addSideEffectTime(live, agent.verdict.lastSideEffect.at);
+    if (waiting || toolInFlight) endGapChain(live);
     keptTrackers.add(trackerKey);
   }
   for (const [trackerKey, tracker] of [...gapTrackers.entries()]) {

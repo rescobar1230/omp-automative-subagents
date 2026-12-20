@@ -485,6 +485,110 @@ describe("supervisor liveness check", () => {
     assert.equal(readFileSync(path, "utf8"), raw, "a finished worker's gaps are appended once");
   });
 
+  test("a task tool in flight ends the gap chain so no recorded gap spans it (story 12)", async () => {
+    const { h: harness, main, owner, clock } = await setup();
+    const started = clock.now();
+    establish(harness, main, owner, clock);
+    const worker = await harness.addSession({
+      id: "Orch.Builder",
+      kind: "sub",
+      parent: owner,
+      agentName: "mp-worker",
+    });
+    harness.emitLifecycle(worker, "started");
+    await setImmediate();
+    const file = getSubagentActivityFile(dirname(worker.sessionFile), worker.agentId);
+    main.tick();
+
+    clock.set(started + 10_000);
+    writeActivity(worker.agentId, file, started + 10_000, { latestEvent: "turn_start", sequence: 2 });
+    main.tick();
+
+    const toolStartedAt = started + 20_000;
+    clock.set(toolStartedAt);
+    writeActivity(worker.agentId, file, toolStartedAt, {
+      latestEvent: "tool_execution_start",
+      toolActive: true,
+      toolName: "task",
+      toolStartedAt,
+      sequence: 3,
+    });
+    main.tick();
+
+    clock.set(toolStartedAt + 900_000);
+    main.tick();
+
+    const toolEndedAt = started + 1_000_000;
+    clock.set(toolEndedAt);
+    writeActivity(worker.agentId, file, toolEndedAt, {
+      latestEvent: "tool_result",
+      toolActive: false,
+      toolName: "task",
+      toolStartedAt,
+      toolEndedAt,
+      sequence: 4,
+    });
+    main.tick();
+
+    clock.set(toolEndedAt + 30_000);
+    writeActivity(worker.agentId, file, toolEndedAt + 30_000, { latestEvent: "turn_start", sequence: 5 });
+    main.tick();
+
+    harness.emitLifecycle(worker, "completed");
+    await setImmediate();
+    clock.set(toolEndedAt + 40_000);
+    main.tick();
+
+    assert.deepEqual(readQuietGaps(harness.coordinationDir, "mp-worker"), [10_000, 10_000, 30_000]);
+  });
+
+  test("a waiting poll ends the gap chain so no recorded gap spans the wait (story 12)", async () => {
+    const { h: harness, main, owner, clock } = await setup();
+    const started = clock.now();
+    establish(harness, main, owner, clock);
+    const worker = await harness.addSession({
+      id: "Orch.Builder",
+      kind: "sub",
+      parent: owner,
+      agentName: "mp-worker",
+    });
+    harness.emitLifecycle(worker, "started");
+    await setImmediate();
+    const file = getSubagentActivityFile(dirname(worker.sessionFile), worker.agentId);
+    main.tick();
+
+    clock.set(started + 10_000);
+    writeActivity(worker.agentId, file, started + 10_000, { latestEvent: "turn_start", sequence: 2 });
+    main.tick();
+
+    const parkAt = started + 50_000;
+    clock.set(parkAt);
+    writeActivity(worker.agentId, file, parkAt, {
+      latestEvent: "agent_end",
+      phase: "waiting",
+      agentActive: false,
+      waitingSince: parkAt,
+      sequence: 3,
+    });
+    main.tick();
+
+    const resumeAt = started + 600_000;
+    clock.set(resumeAt);
+    writeActivity(worker.agentId, file, resumeAt, { latestEvent: "turn_start", agentActive: true, sequence: 4 });
+    main.tick();
+
+    clock.set(resumeAt + 30_000);
+    writeActivity(worker.agentId, file, resumeAt + 30_000, { latestEvent: "turn_start", sequence: 5 });
+    main.tick();
+
+    harness.emitLifecycle(worker, "completed");
+    await setImmediate();
+    clock.set(resumeAt + 40_000);
+    main.tick();
+
+    assert.deepEqual(readQuietGaps(harness.coordinationDir, "mp-worker"), [10_000, 30_000]);
+  });
+
   test("a tracked worker's gaps are appended when it finishes during stop_requested (story 12)", async () => {
     const { h: harness, main, owner, clock } = await setup();
     const started = clock.now();
