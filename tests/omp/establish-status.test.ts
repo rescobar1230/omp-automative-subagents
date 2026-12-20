@@ -260,6 +260,36 @@ describe("managed establishment through before_subagent_spawn and the child's se
     assert.equal(valid.details?.status, "reserved", text(valid));
   });
 
+  test("refuses a relative worktree as invalid and writes no registry", async () => {
+    const denied = await establish(main, "impl-wt-bad", { worktree: "relative/worktree" });
+    assert.equal(denied.details?.code, "invalid", text(denied));
+    assert.equal(denied.details?.recoverable, false);
+    assert.equal(readImplementation(h.coordinationDir, "impl-wt-bad"), null);
+  });
+
+  test("a pre-change registry without worktree loads as null, and an omitted worktree stores null", async () => {
+    const reserved = await establish(main, "impl-1");
+    assert.equal(reserved.details?.status, "reserved", text(reserved));
+    const statePath = coordinationPaths(h.coordinationDir, "impl-1").statePath;
+    const legacy = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+    delete legacy.worktree;
+    writeFileSync(statePath, `${JSON.stringify(legacy, null, 2)}\n`);
+    const loaded = readImplementation(h.coordinationDir, "impl-1");
+    assert.ok(loaded);
+    assert.equal(loaded.worktree, null);
+    assert.equal((await establish(main, "impl-2")).details?.status, "reserved");
+    assert.equal(readImplementation(h.coordinationDir, "impl-2")?.worktree, null);
+  });
+
+  test("records an absolute worktree on the reservation and keeps it through status and reload", async () => {
+    const dir = join(h.root, "worktrees", "impl-1");
+    const reserved = await establish(main, "impl-1", { worktree: dir });
+    assert.equal(reserved.details?.status, "reserved", text(reserved));
+    assert.equal(readImplementation(h.coordinationDir, "impl-1")?.worktree, dir);
+    okStatus(await status(main, "impl-1"));
+    assert.equal(readImplementation(h.coordinationDir, "impl-1")?.worktree, dir);
+  });
+
   test("records an absolute checkpoint_dir, normalized, on the reservation", async () => {
     const dir = join(h.root, "coord", "..", "coord", "impl-1");
     const reserved = await establish(main, "impl-1", { checkpoint_dir: dir });

@@ -83,6 +83,7 @@ export interface SubagentActivityRecorder {
   modelSelect(contextUsage?: ContextUsageReading | null): void;
   sessionCompact(contextUsage?: ContextUsageReading | null): void;
   toolExecutionStart(toolCallId?: string, toolName?: string): void;
+  toolExecutionEnd(toolCallId?: string): void;
 }
 
 const MAX_WRITE_FAILURES = 3;
@@ -263,6 +264,7 @@ function createNoopRecorder(): SubagentActivityRecorder {
     modelSelect() {},
     sessionCompact() {},
     toolExecutionStart() {},
+    toolExecutionEnd() {},
   };
 }
 
@@ -455,6 +457,15 @@ export function createSubagentActivityRecorder(params: {
         current.toolName = toolName;
         current.toolStartedAt = observedAt;
         markActive(current, "tool", observedAt, true);
+      });
+    },
+    toolExecutionEnd(toolCallId) {
+      if (toolCallId !== undefined && activity.toolCallId !== toolCallId) return;
+      record("tool_execution_end", (current, observedAt) => {
+        current.toolActive = false;
+        current.toolEndedAt = observedAt;
+        if (toolCallId !== undefined) current.toolCallId = toolCallId;
+        refreshActiveScope(current);
       });
     },
   };

@@ -103,6 +103,7 @@ function state(overrides: Partial<ImplementationState> = {}): ImplementationStat
     supervisorSessionFile: "/tmp/main.jsonl",
     supervisorChain: null,
     checkpointDir: null,
+    worktree: null,
     deferUserQuestions: false,
     createdAt: AT,
     updatedAt: AT,
