@@ -250,7 +250,7 @@ function enterBriefing(
       chain,
       term: attempt.fromTerm,
       states,
-      statusText: implementationStatusText,
+      statusText: (state) => implementationStatusText(state, runtime),
     });
     rmSync(briefPath(runtime.coordinationDir, chain, attempt.fromTerm), { force: true });
   } catch (error) {

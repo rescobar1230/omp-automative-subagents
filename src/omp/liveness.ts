@@ -22,21 +22,37 @@ import type {
 import {
   classifyLiveness,
   computeStuckAfter,
+  inFlightToolOf,
   readQuietGaps,
+  toolBudgetMs,
   type LivenessRole,
   type LivenessVerdict,
+  type ToolBudgets,
 } from "../core/liveness.ts";
 import type { Runtime } from "./extension.ts";
+
+/** Render an age or duration as `<n>s`, `<n>m`, or `<n>h<m>m`; negative clamps to zero. */
+export function formatDuration(ms: number): string {
+  const elapsed = Math.max(0, ms);
+  if (elapsed < 60_000) return `${Math.floor(elapsed / 1_000)}s`;
+  if (elapsed < 3_600_000) return `${Math.floor(elapsed / 60_000)}m`;
+  const hours = Math.floor(elapsed / 3_600_000);
+  const minutes = Math.floor((elapsed % 3_600_000) / 60_000);
+  return `${hours}h${minutes}m`;
+}
 
 /**
  * One agent's liveness verdict at a poll. `agentId` is the owner's runtime id
  * or the worker's worker id; `kind` is the agent definition name or `unknown`.
+ * `tool` is the in-flight tool with its resolved budget for any non-dead agent,
+ * `null` when none is in flight or the agent is dead.
  */
 export interface AgentLiveness {
   agentId: string;
   role: LivenessRole;
   kind: string;
   verdict: LivenessVerdict;
+  tool: { name: string; startedAt: number; budgetMs: number | null } | null;
 }
 
 /** Worktree change times for one poll; fields are null when a read failed. */
@@ -194,7 +210,7 @@ function readWorktreeTimes(worktree: string): { headChangedAt: number | null; fi
   return { headChangedAt, fileModifiedAt };
 }
 
-/** Default reader: one fresh read per call, no cache (used by `status`). */
+/** Default reader: one fresh read per call, no cache (used when no reader is supplied). */
 export const uncachedLivenessReader: LivenessReader = {
   worktreeTimes(worktree) {
     return readWorktreeTimes(worktree);
@@ -224,6 +240,23 @@ function worktreeOf(state: ImplementationState): string | null {
   const latest = records.length > 0 ? records[records.length - 1]?.candidate.worktree : null;
   if (latest) return latest;
   return state.owner?.loadout?.cwd ?? null;
+}
+
+function resolvedToolOf(
+  activity: SubagentActivityState | null,
+  verdict: LivenessVerdict,
+  budgets: ToolBudgets,
+): AgentLiveness["tool"] {
+  if (verdict.class === "dead") return null;
+  if (verdict.tool) return verdict.tool;
+  const inFlight = inFlightToolOf(activity);
+  if (!inFlight) return null;
+  const configured = toolBudgetMs(inFlight.name, budgets);
+  return {
+    name: inFlight.name,
+    startedAt: inFlight.startedAt,
+    budgetMs: configured === undefined ? verdict.stuckAfter.ms : configured,
+  };
 }
 
 /** Assess every covered owner and worker of one running implementation. */
@@ -289,7 +322,13 @@ export function assessImplementation(
       stuckAfter,
       toolBudgets: runtime.livenessToolBudgets,
     });
-    results.push({ agentId: owner.runtimeId, role: "owner", kind, verdict });
+    results.push({
+      agentId: owner.runtimeId,
+      role: "owner",
+      kind,
+      verdict,
+      tool: resolvedToolOf(activity, verdict, runtime.livenessToolBudgets),
+    });
   }
 
   for (const worker of Object.values(state.workers)) {
@@ -320,7 +359,13 @@ export function assessImplementation(
       stuckAfter,
       toolBudgets: runtime.livenessToolBudgets,
     });
-    results.push({ agentId: worker.workerId, role: "worker", kind, verdict });
+    results.push({
+      agentId: worker.workerId,
+      role: "worker",
+      kind,
+      verdict,
+      tool: resolvedToolOf(activity, verdict, runtime.livenessToolBudgets),
+    });
   }
   return results;
 }

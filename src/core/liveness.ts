@@ -127,7 +127,8 @@ export function toolBudgetMs(toolName: string, budgets: ToolBudgets): number | n
   return budgets[toolName];
 }
 
-function inFlightToolOf(activity: SubagentActivityState | null): { name: string; startedAt: number } | null {
+/** The tool currently in flight in the activity file, if any. */
+export function inFlightToolOf(activity: SubagentActivityState | null): { name: string; startedAt: number } | null {
   if (
     !activity ||
     activity.toolActive !== true ||
