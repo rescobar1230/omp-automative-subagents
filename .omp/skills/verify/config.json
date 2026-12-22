@@ -1,0 +1,26 @@
+{
+  "driver": {
+    "name": "omp-verify",
+    "version": "0.1.0"
+  },
+  "surface": "omp-extension",
+  "launch": {
+    "extensions": [
+      "./src/omp/extension.ts"
+    ],
+    "skills": [],
+    "model": "deepseek/deepseek-flash",
+    "maxCostUsd": 0.5,
+    "maxTimeSec": 600
+  },
+  "proven": {
+    "runId": "ov-20261222063836-2d27d7",
+    "runIds": [
+      "ov-20261222063836-2d27d7",
+      "ov-20261222063858-903104"
+    ],
+    "feature": "establish",
+    "at": "2026-12-22T06:39:02.402Z",
+    "driverVersion": "0.1.0"
+  }
+}
