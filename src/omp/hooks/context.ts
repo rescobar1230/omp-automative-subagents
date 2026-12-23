@@ -30,6 +30,7 @@ import {
 } from "../../core/context-policy.ts";
 import type { Runtime } from "../extension.ts";
 import type { ExtensionContext, SubagentLifecycleEvent, TimerHandle } from "../host.ts";
+import { runPhase } from "../run-end.ts";
 import type { HookHandler, LifecycleHandler } from "./index.ts";
 
 /** Context changes only at turn boundaries, so a coarse poll is enough. */
@@ -121,7 +122,7 @@ export const contextLifecycle: LifecycleHandler = (event: SubagentLifecycleEvent
   const sessionFile = runtime.identity.sessionFile;
   if (!entry || entry.runtime !== runtime || !sessionFile) return;
 
-  if (event.status !== "started") {
+  if (runPhase(event.status) !== "started") {
     entry.watch?.children.delete(event.id);
     if (entry.watch && entry.watch.children.size === 0) {
       ctx.clearTimer(entry.watch.timer);

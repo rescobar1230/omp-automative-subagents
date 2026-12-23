@@ -306,11 +306,25 @@ export interface CoordinationPaths {
 }
 
 /**
- * Default coordination root: `~/.omp/agent/coordination/`. Implementations
- * live under `<root>/implementations/<id>/`.
+ * The omp agent directory: `PI_CODING_AGENT_DIR` when set (omp exports it for
+ * `--profile`/`OMP_PROFILE` in 19.4.0 and later), else `~/<PI_CONFIG_DIR or .omp>/agent`.
  */
-export function defaultCoordinationDir(home: string = homedir()): string {
-  return join(home, ".omp", "agent", "coordination");
+export function defaultAgentDir(
+  home: string = homedir(),
+  env: Record<string, string | undefined> = process.env,
+): string {
+  return env.PI_CODING_AGENT_DIR || join(home, env.PI_CONFIG_DIR || ".omp", "agent");
+}
+
+/**
+ * Default coordination root: `<agent dir>/coordination/` (`~/.omp/agent/coordination/`
+ * without a profile). Implementations live under `<root>/implementations/<id>/`.
+ */
+export function defaultCoordinationDir(
+  home: string = homedir(),
+  env: Record<string, string | undefined> = process.env,
+): string {
+  return join(defaultAgentDir(home, env), "coordination");
 }
 
 export function isImplementationId(id: unknown): id is string {

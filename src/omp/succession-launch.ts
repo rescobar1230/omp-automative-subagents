@@ -16,8 +16,33 @@ import { resolve } from "node:path";
 import type { SuccessionForm } from "../core/succession.ts";
 
 /**
+ * Environment the fresh pane inherits: every `OMP_*` variable (including the
+ * `OMP_PROFILE` omp exports for `--profile`) plus the profile and agent-dir
+ * variables omp reads, so a profiled session relaunches into the same profile
+ * rather than the default one.
+ */
+const FORWARDED_ENV = /^(?:OMP_.*|PI_PROFILE|PI_CODING_AGENT_DIR|PI_CONFIG_DIR)$/;
+
+/** First omp version whose `--thinking` accepts `persistent`. */
+const PERSISTENT_THINKING_SINCE = [19, 6];
+
+/**
+ * The `--thinking` value for the fresh `omp`. `persistent` exists from omp 19.6;
+ * an older target rejects it, so it relaunches at `high`. An unreadable version
+ * is treated as old: `high` is accepted everywhere.
+ */
+export function launchThinking(thinking: string | undefined, versionOutput: string | undefined): string | undefined {
+  if (thinking !== "persistent") return thinking;
+  const match = /(\d+)\.(\d+)\.\d+/.exec(versionOutput ?? "");
+  if (!match) return "high";
+  const [major, minor] = [Number(match[1]), Number(match[2])];
+  const [needMajor, needMinor] = PERSISTENT_THINKING_SINCE;
+  return major > needMajor || (major === needMajor && minor >= needMinor) ? thinking : "high";
+}
+
+/**
  * Exit code and arguments of `tmux split-window`: target the old pane, run in
- * the old cwd, print the new pane id, forward the `OMP_*` environment, then run
+ * the old cwd, print the new pane id, forward the `OMP_*` and profile environment, then run
  * `omp` with the model, optional thinking level, CLI extension paths and the
  * first prompt.
  */
@@ -31,7 +56,7 @@ export function splitWindowArgs(input: {
   firstPrompt: string;
 }): string[] {
   const forwarded = Object.keys(input.env)
-    .filter((key) => key.startsWith("OMP_") && input.env[key] !== undefined)
+    .filter((key) => FORWARDED_ENV.test(key) && input.env[key] !== undefined)
     .sort();
   const args = ["split-window", "-t", input.pane, "-c", input.cwd, "-P", "-F", "#{pane_id}"];
   for (const key of forwarded) args.push("-e", `${key}=${input.env[key]}`);

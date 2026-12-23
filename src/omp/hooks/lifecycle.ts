@@ -6,6 +6,7 @@ import { findChainForSession, readSuccessionRecord } from "../../core/succession
 import { markResultsDelivered } from "../delivery.ts";
 import { findCallerImplementation } from "../registry.ts";
 import { errorMessage } from "../results.ts";
+import { runPhase } from "../run-end.ts";
 import { briefPath, checkBrief } from "../succession-brief.ts";
 import { failSuccessionAttempt } from "../succession-run.ts";
 import type { LifecycleHandler } from "./index.ts";
@@ -18,7 +19,8 @@ import type { LifecycleHandler } from "./index.ts";
  * supervisor session.
  */
 export const recordScribeLifecycle: LifecycleHandler = (event, ctx, runtime) => {
-  if (event.agent !== "succession-scribe" || event.status === "started") return;
+  const phase = runPhase(event.status);
+  if (event.agent !== "succession-scribe" || phase === "started" || phase === "unknown") return;
   try {
     const chain = findChainForSession(runtime.coordinationDir, ctx.sessionManager.getSessionId());
     if (!chain) return;
@@ -33,7 +35,7 @@ export const recordScribeLifecycle: LifecycleHandler = (event, ctx, runtime) => 
       ctx,
       runtime,
       chain,
-      `succession scribe ${event.status} before a valid brief was written at ${path}`,
+      `succession scribe ${phase} before a valid brief was written at ${path}`,
     );
   } catch (error) {
     console.error(
@@ -55,10 +57,14 @@ export const recordScribeLifecycle: LifecycleHandler = (event, ctx, runtime) => 
  * - `started` for an unknown child registers it with its `parentToolCallId`.
  * - `started` for a known worker whose run is `finished` opens a new run,
  *   `<parentToolCallId or recorded base>#r<n>`, n = that worker's revivals.
- * - `started` while the worker's run is `running` is a no-op.
- * - A terminal event belongs to the worker's current run when it carries no
- *   call id or that run's base call id; any other call id names an older run,
- *   which core refuses.
+ * - `started` while the worker's run is `running` is a no-op, so omp's
+ *   `republishStarted` (a fresh frame for a follow-up turn) records nothing twice.
+ * - Frames this session's extensions create with `ctx.startAgent` carry
+ *   `detached: true` and no call id, and an agent definition from the user
+ *   directory reports `agentSource: "user"` for ordinary workers too, so
+ *   neither is a filter. Ownership is the registry: only a started frame with
+ *   a call id registers a worker, and a terminal frame for a child that was
+ *   never registered is ignored.
  */
 export const recordWorkerLifecycle: LifecycleHandler = (event, ctx, runtime) => {
   try {
@@ -68,9 +74,11 @@ export const recordWorkerLifecycle: LifecycleHandler = (event, ctx, runtime) => 
     const implementationId = found.state.implementationId;
     const generation = found.state.owner.generation;
     const known = found.state.workers[event.id];
+    const phase = runPhase(event.status);
+    if (phase === "unknown") return;
     // The worker's own name is the last segment of its dotted omp id (S2).
     const name = event.id.slice(event.id.lastIndexOf(".") + 1);
-    if (event.status === "started") {
+    if (phase === "started") {
       if (known) {
         if (known.status === "running") return;
         // A revival of a finished worker. Unlike registration this is not
@@ -128,15 +136,15 @@ export const recordWorkerLifecycle: LifecycleHandler = (event, ctx, runtime) => 
       });
       return;
     }
-    // completed / failed / aborted: durable result evidence first, then the
+    // completed / failed / aborted (and a `cancelled` alias): durable result evidence first, then the
     // exact run is finished (pi `handleManagedCompletion`). A repeated
     // terminal event for an already finished run changes nothing.
     const runId =
       known && (!event.parentToolCallId || event.parentToolCallId === parseRunId(known.runId).base)
         ? known.runId
         : event.parentToolCallId;
-    if (!runId) return;
-    if (known?.runId === runId && known.status === "finished") return;
+    if (!known || !runId) return;
+    if (known.runId === runId && known.status === "finished") return;
     const { event: result } = ensureEvent({
       coordinationDir,
       implementationId,
@@ -149,7 +157,7 @@ export const recordWorkerLifecycle: LifecycleHandler = (event, ctx, runtime) => 
         name,
         runId,
         ownerGeneration: generation,
-        payload: { status: event.status, agent: event.agent, sessionFile: event.sessionFile },
+        payload: { status: phase, agent: event.agent, sessionFile: event.sessionFile },
       },
     });
     const finished = finishWorker({

@@ -1,7 +1,7 @@
 /**
  * B1: the `tool_call` fence for owner and stop states (brief, B1 split of
  * `hand` 3828–4679). Seam: fake host `fire("tool_call")`, including
- * `write xd://<tool>`, asserting `{block, reason}`. Registry preconditions are
+ * bash tool commands, asserting `{block, reason}`. Registry preconditions are
  * built with `src/core` APIs, never through sibling actions.
  */
 import assert from "node:assert/strict";
@@ -128,10 +128,6 @@ function disposition(h: Harness, workerId: string, runId: string) {
   return current(h).shutdown?.workers.find((entry) => entry.workerId === workerId && entry.runId === runId);
 }
 
-function xd(tool: string, args: unknown) {
-  return { path: `xd://${tool}`, content: JSON.stringify(args) };
-}
-
 /** omp runs extension tools as bash tool commands: `<tool> -j '<json>'`. */
 function bashCommand(tool: string, args: unknown) {
   return { command: `${tool} -j '${JSON.stringify(args)}'` };
@@ -178,30 +174,10 @@ describe("owner fence under a durable stop (hand 3992, tool_call part)", () => {
 
   test("subagent_ready stays available for checkpoint preservation", async () => {
     assert.equal(await call(owner, "subagent_ready", { handover_id: "h", generation: 1 }), undefined);
-    assert.equal(await call(owner, "write", xd("subagent_ready", { generation: 1 })), undefined);
   });
 
-  test("write xd://subagent_handover with a mutating action is blocked by the stop", async () => {
-    for (const action of ["stop", "mandate", "prepare", "record"]) {
-      const result = await call(owner, "write", xd("subagent_handover", { action, implementation: IMPL }));
-      assert.equal(result?.block, true, action);
-      assert.match(result?.reason ?? "", /stop/i, action);
-    }
-  });
-
-  test("write xd://<read-only tool> counts as that tool", async () => {
-    assert.equal(await call(owner, "write", xd("read", { path: "notes.md" })), undefined);
-  });
-
-  test("write xd:// with unparseable content is treated as mutating", async () => {
-    const result = await call(owner, "write", { path: "xd://read", content: "{not json" });
-    assert.equal(result?.block, true);
-    assert.match(result?.reason ?? "", /stop/i);
-  });
-
-  test("exact-owner subagent_handover status is allowed, directly and through xd://", async () => {
+  test("exact-owner subagent_handover status is allowed", async () => {
     assert.equal(await call(owner, "subagent_handover", { action: "status", implementation: IMPL }), undefined);
-    assert.equal(await call(owner, "write", xd("subagent_handover", { action: "status", implementation: IMPL })), undefined);
   });
 
   test("exact-owner status and subagent_ready run as single bash tool commands", async () => {
@@ -399,7 +375,7 @@ describe("worker rules (pi index.ts 5595–5636)", () => {
       ["write", { path: "agent://Orch.X", content: "resume" }],
       ["subagent_ready", {}],
       ["subagent_handover", { action: "status", implementation: IMPL }],
-      ["write", xd("subagent_handover", { action: "status", implementation: IMPL })],
+      ["bash", bashCommand("subagent_handover", { action: "status", implementation: IMPL })],
     ];
     for (const [tool, input] of dispatches) {
       const result = await call(w, tool, input);

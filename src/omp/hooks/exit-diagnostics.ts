@@ -23,18 +23,18 @@ import { markOwnerExited, type OwnerExitEvidence, type OwnerLease } from "../../
 import type { SubagentLifecycleEvent } from "../host.ts";
 import { supervisedImplementations } from "../registry.ts";
 import { errorMessage } from "../results.ts";
+import { runPhase } from "../run-end.ts";
 import type { LifecycleHandler } from "./index.ts";
 
-type ExitStatus = Exclude<SubagentLifecycleEvent["status"], "started" | "completed">;
-
-const EXIT_REASONS: Record<ExitStatus, OwnerExitEvidence["reason"]> = {
+const EXIT_REASONS: Record<"failed" | "aborted", OwnerExitEvidence["reason"]> = {
   failed: "lifecycle-failed",
   aborted: "lifecycle-aborted",
 };
 
 export const recordOwnerExit: LifecycleHandler = (event, ctx, runtime) => {
-  if (event.status === "started" || event.status === "completed" || ctx.agent.kind !== "main") return;
-  const reason = EXIT_REASONS[event.status];
+  const phase = runPhase(event.status);
+  if ((phase !== "failed" && phase !== "aborted") || ctx.agent.kind !== "main") return;
+  const reason = EXIT_REASONS[phase];
   for (const state of supervisedImplementations(ctx, runtime.coordinationDir, "owner exit")) {
     if (!state.owner || !isOwnerChild(state.owner, event)) continue;
     try {
