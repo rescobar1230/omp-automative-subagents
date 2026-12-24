@@ -39,20 +39,21 @@ const SCRIBE_AGENT = "succession-scribe";
 const IMPL = "impl-1";
 const PANE = "%7";
 
+const PROFILE_KEYS = ["PI_PROFILE", "PI_CODING_AGENT_DIR", "PI_CONFIG_DIR"];
 const harnesses: Harness[] = [];
 const savedEnv = new Map<string, string | undefined>();
 let savedArgv: string[] = [];
 
 function clearForwardedEnv(): void {
   for (const key of Object.keys(process.env)) {
-    if (key === "TMUX" || key === "TMUX_PANE" || key.startsWith("OMP_")) delete process.env[key];
+    if (key === "TMUX" || key === "TMUX_PANE" || key.startsWith("OMP_") || PROFILE_KEYS.includes(key)) delete process.env[key];
   }
 }
 
 beforeEach(() => {
   savedEnv.clear();
   for (const key of Object.keys(process.env)) {
-    if (key === "TMUX" || key === "TMUX_PANE" || key.startsWith("OMP_")) {
+    if (key === "TMUX" || key === "TMUX_PANE" || key.startsWith("OMP_") || PROFILE_KEYS.includes(key)) {
       savedEnv.set(key, process.env[key]);
     }
   }
@@ -355,6 +356,54 @@ describe("the split-window launch (stories 29, 30, 31, 45)", () => {
     const args = main.execCalls[0]!.args;
     assert.equal(args.includes("--thinking"), false);
     assert.equal(args[args.indexOf("--model") + 1], "deepseek/flash");
+  });
+
+  test("forwards the active profile so the fresh pane does not fall back to the default profile", async () => {
+    setTmuxEnv();
+    process.env.OMP_PROFILE = "rehearsal";
+    process.env.PI_PROFILE = "rehearsal";
+    process.env.PI_CODING_AGENT_DIR = "/profiles/rehearsal/agent";
+    const { main } = await readyToLaunch();
+    launch(main);
+    await flush();
+
+    const args = main.execCalls[0]!.args;
+    const forwarded = args.flatMap((value, index) => (args[index - 1] === "-e" && value.includes("=") ? [value] : []));
+    assert.deepEqual(forwarded, [
+      "OMP_PROFILE=rehearsal",
+      "PI_CODING_AGENT_DIR=/profiles/rehearsal/agent",
+      "PI_PROFILE=rehearsal",
+    ]);
+  });
+
+  test("a persistent thinking level is kept when the launched omp is 19.6 or newer", async () => {
+    setTmuxEnv();
+    const { main } = await readyToLaunch();
+    main.queueExecResult({ stdout: "omp/19.8.11\n", stderr: "", code: 0, killed: false });
+    launch(main, { thinking: "persistent" });
+    await flush();
+    await flush();
+
+    assert.deepEqual(main.execCalls[0]!.args, ["--version"]);
+    const call = main.execCalls[1]!;
+    assert.equal(call.args[call.args.indexOf("--thinking") + 1], "persistent");
+  });
+
+  test("a persistent thinking level becomes high for omp 19.4.0 and for an unreadable version", async () => {
+    for (const reply of [
+      { stdout: "omp/19.4.0\n", code: 0 },
+      { stdout: "", code: 1 },
+    ]) {
+      setTmuxEnv();
+      const { main } = await readyToLaunch();
+      main.queueExecResult({ stdout: reply.stdout, stderr: "", code: reply.code, killed: false });
+      launch(main, { thinking: "persistent" });
+      await flush();
+      await flush();
+
+      const call = main.execCalls[1]!;
+      assert.equal(call.args[call.args.indexOf("--thinking") + 1], "high", reply.stdout);
+    }
   });
 
   test("a missing current model fails the attempt before a token is issued (story 29)", async () => {

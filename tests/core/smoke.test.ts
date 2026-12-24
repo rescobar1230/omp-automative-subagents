@@ -341,3 +341,12 @@ describe("omp owner exit evidence", () => {
       assert.equal(diagnostics?.exitCode, 3);
     }));
 });
+
+describe("agent directory under a profile", () => {
+  it("honours PI_CODING_AGENT_DIR, then PI_CONFIG_DIR, then ~/.omp/agent", () => {
+    assert.equal(coordination.defaultAgentDir("/h", { PI_CODING_AGENT_DIR: "/p/agent" }), "/p/agent");
+    assert.equal(coordination.defaultCoordinationDir("/h", { PI_CODING_AGENT_DIR: "/p/agent" }), "/p/agent/coordination");
+    assert.equal(coordination.defaultAgentDir("/h", { PI_CONFIG_DIR: ".custom" }), "/h/.custom/agent");
+    assert.equal(coordination.defaultAgentDir("/h", { PI_CODING_AGENT_DIR: "" }), "/h/.omp/agent");
+  });
+});

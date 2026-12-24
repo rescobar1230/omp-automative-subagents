@@ -10,7 +10,7 @@ omp port of the managed-orchestration extension from [`rescobar1230/pi-automativ
 - candidate-bound check, review and acceptance evidence;
 - context-pressure warnings from each subagent to its direct parent.
 
-State lives in a file registry under `~/.omp/agent/coordination/implementations/<id>/`, so it survives reloads and restarts. Supervisor authority lives separately in a succession record under `~/.omp/agent/coordination/successions/<chain>/record.json`. The design and every difference from pi are in [`docs/port-plan.md`](docs/port-plan.md). The live rehearsal against real omp is recorded in [`docs/verification/`](docs/verification/).
+State lives in a file registry under `~/.omp/agent/coordination/implementations/<id>/`, so it survives reloads and restarts. Under `omp --profile <name>` (or `OMP_PROFILE`), `~/.omp/agent` is the profile's agent dir, taken from `PI_CODING_AGENT_DIR`, and a tmux succession relaunch forwards the profile. Supervisor authority lives separately in a succession record under `~/.omp/agent/coordination/successions/<chain>/record.json`. The design and every difference from pi are in [`docs/port-plan.md`](docs/port-plan.md). The live rehearsal against real omp is recorded in [`docs/verification/`](docs/verification/).
 
 ## Install
 
@@ -97,7 +97,7 @@ When an agent's class changes into `stuck` or `dead`, the supervisor gets one no
 omp-await <condition> <args...> --deadline <dur> [--poll <dur>]
 ```
 
-The condition positionals come first and take exactly the arguments shown below; only `--deadline <dur>` and `--poll <dur>` may follow, in either order. An expected line may begin with `--` because positionals are read before flags. The launcher is `bin/omp-await.mjs`; `package.json` exposes it as the `omp-await` bin. The coordination dir is `~/.omp/agent/coordination` from `HOME`.
+The condition positionals come first and take exactly the arguments shown below; only `--deadline <dur>` and `--poll <dur>` may follow, in either order. An expected line may begin with `--` because positionals are read before flags. The launcher is `bin/omp-await.mjs`; `package.json` exposes it as the `omp-await` bin. The coordination dir is `coordination/` in the agent dir: `PI_CODING_AGENT_DIR` when set, else `~/.omp/agent` from `HOME`.
 
 Conditions:
 

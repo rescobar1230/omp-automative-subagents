@@ -29,7 +29,7 @@ export async function runAwaitCli(
   const env = deps?.env ?? process.env;
   const cwd = deps?.cwd ?? process.cwd();
   const coordinationDir =
-    deps?.coordinationDir ?? defaultCoordinationDir(env.HOME && env.HOME.length > 0 ? env.HOME : undefined);
+    deps?.coordinationDir ?? defaultCoordinationDir(env.HOME && env.HOME.length > 0 ? env.HOME : undefined, env);
   const probe = deps?.probe ?? nodeAwaitProbe(coordinationDir);
   const now = deps?.now ?? Date.now;
   const sleep = deps?.sleep ?? (async (ms: number) => {

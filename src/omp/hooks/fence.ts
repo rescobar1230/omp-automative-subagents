@@ -46,15 +46,14 @@ const BASH_TOOL_COMMANDS: Record<string, true> = { subagent_handover: true, suba
 const BASH_TOOL_COMMAND = /^\s*([a-z_]+)\s+(?:-j|--json)\s+'([^']*)'\s*$/;
 
 /**
- * The call the fence decides on. `write xd://<tool>` is a call of `<tool>`
- * with the `content` JSON as its input (invariant 6, S1); `input` is null when
- * that content does not parse to an object, and such a call counts as mutating.
- * A bash command that is exactly one extension tool command is a call of that
- * tool with its JSON argument as input; any other bash command is `bash`.
+ * The call the fence decides on. A bash command that is exactly one extension
+ * tool command is a call of that tool with its JSON argument as input; any
+ * other call is itself. (`write xd://<tool>` devices ended in omp 19.1.0, so
+ * neither supported omp has them.)
  */
 interface EffectiveCall {
   toolName: string;
-  input: Record<string, unknown> | null;
+  input: Record<string, unknown>;
 }
 
 function parseObject(text: string): Record<string, unknown> | null {
@@ -77,17 +76,11 @@ function effectiveCall(event: ToolCallEvent): EffectiveCall {
   if (event.toolName === "bash") {
     return bashToolCommand(event.input.command) ?? { toolName: "bash", input: event.input };
   }
-  const path = event.input.path;
-  if (event.toolName !== "write" || typeof path !== "string" || !path.startsWith("xd://")) {
-    return { toolName: event.toolName, input: event.input };
-  }
-  const toolName = path.slice("xd://".length).replace(/\/+$/, "");
-  return { toolName, input: parseObject(String(event.input.content)) };
+  return { toolName: event.toolName, input: event.input };
 }
 
 /** The tool name passed to core `canDispatch`. */
 function dispatchToolName(call: EffectiveCall): string {
-  if (!call.input) return "write";
   return Object.hasOwn(OMP_READ_ONLY_TOOLS, call.toolName) ? "read" : call.toolName;
 }
 
@@ -468,8 +461,8 @@ function successionFreeze(
 /**
  * A `succession-scribe` session may read. A bound scribe may `write` its brief
  * path and nothing else; an unbound one is refused every mutating tool. Every
- * other mutating tool — `edit`, `bash`, `task`, extension tools, `xd://`
- * writes — is refused, naming the brief path when one is bound. Gate on the
+ * other mutating tool — `edit`, `bash`, `task`, extension tools — is refused,
+ * naming the brief path when one is bound. Gate on the
  * agent name first so no other session scans the succession records.
  */
 function fenceScribe(

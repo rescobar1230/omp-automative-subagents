@@ -1,9 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { CONTEXT_HANDOVER_TOKENS } from "../core/context-policy.ts";
-import { defaultCoordinationDir } from "../core/coordination.ts";
+import { defaultAgentDir, defaultCoordinationDir } from "../core/coordination.ts";
 import { DEFAULT_TOOL_BUDGETS, type ToolBudgets } from "../core/liveness.ts";
 import type { OwnerIdentity } from "../core/owner-identity.ts";
 import { DEFAULT_SUCCESSION_THRESHOLD_TOKENS } from "../core/succession.ts";
@@ -226,7 +225,7 @@ export interface ExtensionOptions {
   successionThresholdTokens?: number | null;
   /** Overrides the plain-session opt-in (defaults to false). */
   successionPlain?: boolean;
-  /** Agents directory to find the succession scribe in (defaults to `~/.omp/agent/agents`). */
+  /** Agents directory to find the succession scribe in (defaults to `agents/` in the omp agent dir, `~/.omp/agent/agents` without a profile). */
   agentsDir?: string;
   /** Clock used for `runtime.now` (defaults to `Date.now`). */
   now?: () => number;
@@ -260,7 +259,7 @@ export function createExtension(options: ExtensionOptions = {}): (pi: ExtensionA
       ? DEFAULT_SUCCESSION_THRESHOLD_TOKENS
       : options.successionThresholdTokens;
   const successionPlain = options.successionPlain ?? false;
-  const agentsDir = options.agentsDir ?? join(homedir(), ".omp", "agent", "agents");
+  const agentsDir = options.agentsDir ?? join(defaultAgentDir(), "agents");
   const now = options.now ?? Date.now;
   const livenessStuckAfterMs = options.livenessStuckAfterMs === undefined ? null : options.livenessStuckAfterMs;
   const livenessToolBudgets = options.livenessToolBudgets ?? DEFAULT_TOOL_BUDGETS;

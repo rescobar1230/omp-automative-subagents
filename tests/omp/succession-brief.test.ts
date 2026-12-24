@@ -663,11 +663,6 @@ describe("the bound scribe's write fence (story 18)", () => {
       undefined,
       "a relative path that resolves to the brief is allowed",
     );
-    assert.equal(
-      await toolCall(scribe, "write", { path: "xd://read", content: JSON.stringify({ path: brief }) }),
-      undefined,
-      "write xd://read is a read",
-    );
 
     const repoFile = join(h.root, "repo-file.md");
     for (const [label, response] of [
@@ -684,10 +679,9 @@ describe("the bound scribe's write fence (story 18)", () => {
       ["bash", await toolCall(scribe, "bash", { command: "rm -rf ." })],
       ["task", await toolCall(scribe, "task", { agent: "mp-worker", task: "x" })],
       [
-        "an xd:// extension write",
-        await toolCall(scribe, "write", {
-          path: "xd://subagent_handover",
-          content: JSON.stringify({ action: "stop", implementation: ORCH.implementation }),
+        "a bash tool command",
+        await toolCall(scribe, "bash", {
+          command: `subagent_handover -j '${JSON.stringify({ action: "stop", implementation: ORCH.implementation })}'`,
         }),
       ],
     ] as const) {

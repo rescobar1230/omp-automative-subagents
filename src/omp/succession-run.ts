@@ -67,7 +67,7 @@ import type { ExtensionContext } from "./host.ts";
 import { supervisedImplementations, successionOwedOutcome } from "./registry.ts";
 import { errorMessage } from "./results.ts";
 import { evaluateQuietPoint, QUIET_REASON_TURN_NOT_ENDED } from "./succession-quiet.ts";
-import { cliExtensionPaths, firstPrompt, splitWindowArgs } from "./succession-launch.ts";
+import { cliExtensionPaths, firstPrompt, launchThinking, splitWindowArgs } from "./succession-launch.ts";
 import {
   briefPath,
   checkBrief,
@@ -355,21 +355,31 @@ function launchSuccessor(
     launchedAt: runtime.now(),
   });
   const expected = successionAttemptIdentity(issued.record.succession!);
-  const args = splitWindowArgs({
-    pane,
-    cwd: ctx.cwd,
-    env: process.env,
-    model,
-    thinking: runtime.getThinkingLevel(),
-    extensions: cliExtensionPaths(process.argv, ctx.cwd),
-    firstPrompt: firstPrompt({
-      briefPath: briefPath(runtime.coordinationDir, chain, attempt.fromTerm),
-      token: issued.token,
-      form: attempt.form,
-    }),
-  });
-  void runtime
-    .exec("tmux", args)
+  const buildArgs = (thinking: string | undefined) =>
+    splitWindowArgs({
+      pane,
+      cwd: ctx.cwd,
+      env: process.env,
+      model,
+      thinking,
+      extensions: cliExtensionPaths(process.argv, ctx.cwd),
+      firstPrompt: firstPrompt({
+        briefPath: briefPath(runtime.coordinationDir, chain, attempt.fromTerm),
+        token: issued.token,
+        form: attempt.form,
+      }),
+    });
+  const thinking = runtime.getThinkingLevel();
+  // `persistent` only exists in omp 19.6+; ask the `omp` the pane will run.
+  // Every other level launches in this tick.
+  const launched =
+    thinking === "persistent"
+      ? runtime
+          .exec("omp", ["--version"])
+          .then((version) => (version.code === 0 ? version.stdout : undefined), () => undefined)
+          .then((versionOutput) => runtime.exec("tmux", buildArgs(launchThinking(thinking, versionOutput))))
+      : runtime.exec("tmux", buildArgs(thinking));
+  void launched
     .then((result) => {
       if (result.code !== 0) {
         failSuccessionAttempt(
