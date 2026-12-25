@@ -23,7 +23,7 @@ In an omp session with this extension loaded, call `await` with `{"condition":"f
   - Command: `omp-verify omp tools --run <run-id> --expect-called await --expect-args '{"condition":"file-line","line":"Run complete."}' --expect-no-error`
   - Result: exit 0; assertions `tools: called await with {"condition":"file-line","line":"Run complete."}` and `tools: no error` passed
 - Step 3: Assert the product's await CLI refuses a poll longer than the deadline
-  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs await 2 git-ref <repo> HEAD --deadline 1s --poll 2s`
+  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs await 2 <run-id> git-ref <repo> HEAD --deadline 1s --poll 2s`
   - Result: exit 0 with `--expect-exit 0` met; the probe exits 0 only when `omp-await` exits 2 for the refused request
 
 ## Gotchas

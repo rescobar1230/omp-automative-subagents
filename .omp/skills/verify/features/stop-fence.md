@@ -29,7 +29,7 @@ As supervisor of an established implementation, call `subagent_handover` with `{
   - Command: `omp-verify omp tools --run <run-id> --expect-called subagent_handover --expect-args '{"action":"stop","implementation":"vf-stop-<run-id>","reason":"verify stop fence"}'`
   - Result: exit 0; assertion `tools: called subagent_handover with {"action":"stop","implementation":"vf-stop-<run-id>","reason":"verify stop fence"}` passed
 - Step 4: Assert the refusal naming the durable stop, the recorded stop and delivery, and the stopped execution
-  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs refused <run-id> Owner "durable stop intent" + registry vf-stop-<run-id> execution.state=stopped "execution.stop.reason=verify stop fence" execution.shutdown.state=delivered --wait 30 + await 0 execution vf-stop-<run-id> stopped --deadline 5s --poll 1s`
+  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs refused <run-id> Owner "durable stop intent" + registry <run-id> vf-stop-<run-id> execution.state=stopped "execution.stop.reason=verify stop fence" execution.shutdown.state=delivered --wait 30 + await 0 <run-id> execution vf-stop-<run-id> stopped --deadline 5s --poll 1s`
   - Result: exit 0 with `--expect-exit 0` met; the probe exits 0 only when an Owner tool call ended with `isError` true naming the durable stop intent, every named registry field matches within 30 s, and `omp-await` reports `execution stopped` held
 
 ## Gotchas
@@ -38,4 +38,4 @@ As supervisor of an established implementation, call `subagent_handover` with `{
 - While a stop awaits delivery, the supervisor's only allowed write to the owner is the exact stop message (`fenceStopParaphrase`). A paraphrase is refused and quotes the exact text; the model then retries with it.
 - The owner's refused call may be `bash` or another mutating tool; the probe matches the refusal text in any Owner tool result with `isError` true.
 - The owner is the bundled `task` agent, a stand-in for `mp-orchestrator`.
-- Registries stay in the real `~/.omp/agent/coordination/implementations/`; cleanup does not remove them.
+- Registries live in the run profile's `<profile>/agent/coordination/implementations/`; cleanup removes them with the profile, so the probe step runs before cleanup.

@@ -34,7 +34,7 @@ As supervisor of an established implementation, call `subagent_handover` with `{
   - Command: `omp-verify omp tools --run <run-id> --subagent Owner --expect-called subagent_handover --expect-args '{"action":"reconcile","implementation":"vf-man-<run-id>","expected_revision":1}'`
   - Result: exit 0; assertion `tools: called subagent_handover with {"action":"reconcile","implementation":"vf-man-<run-id>","expected_revision":1}` passed
 - Step 6: Assert the pre-reconcile refusal, the reconciled baseline and the authorized milestone
-  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs refused <run-id> Owner "unreconciled execution mandate" + registry vf-man-<run-id> mandate.baseline.revision=1 mandate.reconciliation.generation=1 mandate.reconciliation.baselineRevision=1 --wait 30 + await 0 milestone vf-man-<run-id> authorized --deadline 5s --poll 1s`
+  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs refused <run-id> Owner "unreconciled execution mandate" + registry <run-id> vf-man-<run-id> mandate.baseline.revision=1 mandate.reconciliation.generation=1 mandate.reconciliation.baselineRevision=1 --wait 30 + await 0 <run-id> milestone vf-man-<run-id> authorized --deadline 5s --poll 1s`
   - Result: exit 0 with `--expect-exit 0` met; the probe exits 0 only when an Owner tool call ended with `isError` true naming the unreconciled execution mandate, every named registry field matches within 30 s, and `omp-await` reports the `authorized` milestone held
 
 ## Gotchas
@@ -42,5 +42,5 @@ As supervisor of an established implementation, call `subagent_handover` with `{
 - Owner worker dispatch after reconcile (L1 "Owner dispatches only after reconciling; the worker is recorded") is not part of this journey: the isolated profile keeps omp's default `task.maxRecursionDepth: 1`, so a subagent owner gets "Cannot spawn 'task'. Allowed: none (spawns disabled for this agent)". omp-verify 0.1.0 has no launch option to raise it (the isolation overlay only sets `skills`). The fence and reconcile gate are still driven.
 - A short or wrong digest is refused by `reconcile`; the step tells the supervisor to quote the full command from its mandate result.
 - The owner is the bundled `task` agent, a stand-in for `mp-orchestrator` (user agents are disabled in the isolated profile).
-- `omp-await` reads `$HOME/.omp/agent/coordination`; `probe.mjs` runs it with the real home because `cli run` points `HOME` at its scratch dir.
-- Registries stay in the real `~/.omp/agent/coordination/implementations/`; cleanup does not remove them.
+- `omp-await` reads `coordination/` in `PI_CODING_AGENT_DIR` when set, else `$HOME/.omp/agent`; `probe.mjs` runs it with `PI_CODING_AGENT_DIR` set to the run profile's agent dir.
+- Registries live in the run profile's `<profile>/agent/coordination/implementations/`; cleanup removes them with the profile, so the probe step runs before cleanup.

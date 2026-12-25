@@ -40,7 +40,7 @@ As supervisor of an established implementation, call `subagent_handover` action 
   - Command: `omp-verify omp tools --run <run-id> --subagent Owner2 --expect-called subagent_adopt`
   - Result: exit 0; assertion `tools: called subagent_adopt` passed
 - Step 7: Assert the registry records generation 2 adopted by Owner2 and generation 1 retired
-  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs registry vf-ho-<run-id> owner.generation=2 owner.status=active owner.name=Owner2 handover.phase=adopted handover.fromGeneration=1 handover.toGeneration=2 previousOwners.0.generation=1 --wait 30`
+  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs registry <run-id> vf-ho-<run-id> owner.generation=2 owner.status=active owner.name=Owner2 handover.phase=adopted handover.fromGeneration=1 handover.toGeneration=2 previousOwners.0.generation=1 --wait 30`
   - Result: exit 0 with `--expect-exit 0` met; the probe exits 0 only when every named registry field matches within 30 s
 
 ## Gotchas
@@ -52,4 +52,4 @@ As supervisor of an established implementation, call `subagent_handover` action 
 - Commit's fresh-owner task appends the previous owner's brief, so Owner2 may also make the generation-1 owner's `status` call; no assertion depends on it.
 - The owners are the bundled `task` agent, a stand-in for `mp-orchestrator`.
 - A live drive of a ticket owner's brief needs the `mp-ticket-opus` / `mp-ticket-sonnet` agent definitions, which the Spec puts out of scope, so the harness tests carry that acceptance (register D8).
-- Registries stay in the real `~/.omp/agent/coordination/implementations/`; cleanup does not remove them.
+- Registries live in the run profile's `<profile>/agent/coordination/implementations/`; cleanup removes them with the profile, so the registry check runs before cleanup.
