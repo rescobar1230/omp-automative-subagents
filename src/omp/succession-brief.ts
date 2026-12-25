@@ -58,19 +58,32 @@ export function snapshotDir(coordinationDir: string, chain: string, term: number
   return join(successionTermDir(coordinationDir, chain, term), "implementations");
 }
 
-function normalizeHeading(text: string): string {
+export function normalizeHeading(text: string): string {
   return text.replace(/\s+#+\s*$/, "").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-/** Level-two (`##`) headings in document order, normalized for comparison. */
-function headingsOf(markdown: string): string[] {
-  const headings: string[] = [];
+/** One level-two (`##`) section: normalized heading and raw body text. */
+export interface BriefSection {
+  heading: string;
+  body: string;
+}
+
+/** Level-two (`##`) sections in document order. */
+export function sectionsOf(markdown: string): BriefSection[] {
+  const sections: BriefSection[] = [];
+  let current: { heading: string; lines: string[] } | null = null;
   for (const line of markdown.split(/\r?\n/)) {
     // Exactly `##`: `#` and `###` headings are not brief sections.
     const match = /^\s{0,3}##(?!#)\s+(.*)$/.exec(line);
-    if (match) headings.push(normalizeHeading(match[1]!));
+    if (match) {
+      if (current) sections.push({ heading: current.heading, body: current.lines.join("\n") });
+      current = { heading: normalizeHeading(match[1]!), lines: [] };
+    } else if (current) {
+      current.lines.push(line);
+    }
   }
-  return headings;
+  if (current) sections.push({ heading: current.heading, body: current.lines.join("\n") });
+  return sections;
 }
 
 /**
@@ -87,7 +100,7 @@ export function checkBrief(
   form: SuccessionForm,
 ): { ok: true } | { ok: false; missing: string[]; unexpected?: string[] } {
   const sections = form === "plain" ? CHECKPOINT_BRIEF_SECTIONS : BRIEF_SECTIONS;
-  const headings = headingsOf(markdown);
+  const headings = sectionsOf(markdown).map((section) => section.heading);
   const required = new Set(sections.map(normalizeHeading));
   const present = new Set(headings);
   const counts = new Map<string, number>();

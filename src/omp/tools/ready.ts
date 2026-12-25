@@ -13,6 +13,7 @@ import { CoordinationError, recordReadyAck } from "../../core/coordination.ts";
 import { coordinationErrorResult } from "../actions/continuation.ts";
 import type { ActionHandler } from "../actions/index.ts";
 import { findCallerImplementation } from "../registry.ts";
+import { checkTicketOwnerBrief, isTicketOwnerAgent } from "../ticket-owner-brief.ts";
 
 export const subagentReady: ActionHandler = async (params, ctx, runtime) => {
   try {
@@ -50,6 +51,17 @@ export const subagentReady: ActionHandler = async (params, ctx, runtime) => {
       );
     }
     const handoverId = typeof params.handover_id === "string" ? params.handover_id : "";
+    if (isTicketOwnerAgent(owner.agent)) {
+      const check = checkTicketOwnerBrief(params.checkpoint as string);
+      if (!check.ok) {
+        const lines = [
+          `Ticket-owner brief for handover ${handoverId} was refused.`,
+          ...check.faults.map((fault) => `${fault.kind} section: ${fault.section}`),
+          "The handover is still prepared; correct the brief and call subagent_ready again.",
+        ];
+        throw new CoordinationError("invalid", lines.join("\n"), { recoverable: true });
+      }
+    }
     const result = recordReadyAck({
       coordinationDir: runtime.coordinationDir,
       implementationId: state.implementationId,
