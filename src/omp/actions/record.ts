@@ -50,22 +50,34 @@ export const record: ActionHandler = async (params, ctx, runtime) => {
       throw new VerificationInputError("base applies only to check and review records.");
     }
 
-    // An acceptance record is its own kind: it never borrows check or review
-    // fields and always records result=passed. Supplying them is rejected.
-    if (kind === "acceptance") {
+    // Acceptance and completion records are their own kinds: they never borrow
+    // check or review fields and always record result=passed. Supplying them is rejected.
+    if (kind === "acceptance" || kind === "completion") {
+      const fixed = kind === "acceptance" ? "supervisor-acceptance" : "owner-completion";
       if (classificationParam !== undefined) {
         throw new VerificationInputError(
-          "classification is not accepted for kind=acceptance; an acceptance record is always classification supervisor-acceptance.",
+          `classification is not accepted for kind=${kind}; a ${kind} record is always classification ${fixed}.`,
         );
       }
       if (resultParam !== undefined) {
         throw new VerificationInputError(
-          "result is not accepted for kind=acceptance; an acceptance record is always result=passed.",
+          `result is not accepted for kind=${kind}; a ${kind} record is always result=passed.`,
         );
       }
-      if (checkCommand !== undefined) throw new VerificationInputError("check_command is not valid for kind=acceptance.");
+      if (checkCommand !== undefined) throw new VerificationInputError(`check_command is not valid for kind=${kind}.`);
       if (reviewKind !== undefined || reviewResult !== undefined) {
-        throw new VerificationInputError("review_kind/review_result are not valid for kind=acceptance.");
+        throw new VerificationInputError(`review_kind/review_result are not valid for kind=${kind}.`);
+      }
+    }
+    // A completion record cites one owner generation's Complete report, so the
+    // generation must be one this implementation has actually had.
+    const ownerGeneration = params.owner_generation as number | undefined;
+    if (kind === "completion" && Number.isInteger(ownerGeneration)) {
+      const known = [state.owner, ...state.previousOwners].some((owner) => owner?.generation === ownerGeneration);
+      if (!known) {
+        throw new VerificationInputError(
+          `owner_generation ${ownerGeneration} is not an owner generation of implementation "${implementationId}".`,
+        );
       }
     }
     // A review's classification follows its review_result; a check must state
@@ -75,6 +87,8 @@ export const record: ActionHandler = async (params, ctx, runtime) => {
         ? "unverified-claim"
         : kind === "acceptance"
           ? "supervisor-acceptance"
+          : kind === "completion"
+            ? "owner-completion"
           : kind === "review"
             ? reviewResult === "defect"
               ? "behavioral-red"
@@ -85,7 +99,13 @@ export const record: ActionHandler = async (params, ctx, runtime) => {
     }
     const result: VerificationResult | undefined =
       resultParam ??
-      (kind === "acceptance" ? "passed" : reviewResult === "defect" ? "failed" : reviewResult === "pass" ? "passed" : undefined);
+      (kind === "acceptance" || kind === "completion"
+        ? "passed"
+        : reviewResult === "defect"
+          ? "failed"
+          : reviewResult === "pass"
+            ? "passed"
+            : undefined);
     if (!result) {
       throw new VerificationInputError("result is required for check records (or review_result for reviews).");
     }
@@ -101,13 +121,13 @@ export const record: ActionHandler = async (params, ctx, runtime) => {
         { hint: "Resolve the worktree state (commit-or-dirty git worktree, no sensitive tracked/dirty paths) and retry." },
       );
     }
-    // Pre-pinned identity: a check/review/acceptance names the exact candidate
+    // Pre-pinned identity: a check/review/acceptance/completion names the exact candidate
     // observed before it ran, so an old suite can never re-bind to a newer one.
     if (kind !== "claim") {
       const pinned = optionalString(params.candidate_identity, "candidate_identity")?.trim();
       if (!pinned) {
         throw new VerificationInputError(
-          "candidate_identity is required for check/review/acceptance records: run status with the worktree first, then " +
+          "candidate_identity is required for check/review/acceptance/completion records: run status with the worktree first, then " +
             "record the exact candidate identity the evidence was produced against.",
         );
       }
@@ -151,6 +171,7 @@ export const record: ActionHandler = async (params, ctx, runtime) => {
       totals: (params.totals as VerificationTotals | undefined) ?? null,
       base: base ?? null,
       patchId,
+      ownerGeneration: ownerGeneration ?? null,
     };
     const ledgerState = mutateImplementation(
       coordinationDir,
@@ -193,7 +214,10 @@ export const record: ActionHandler = async (params, ctx, runtime) => {
               ? "This records the supervisor's acceptance claim for that exact candidate; the milestones view reports " +
                 "acceptance as established only while checks, Standards and Spec reviews stay applicable and passing and " +
                 "nothing is blocking.\n"
-              : "This records evidence only; it does not establish acceptance.\n") +
+              : recorded.kind === "completion"
+                ? `This records generation ${recorded.ownerGeneration}'s Complete report for that exact candidate; with no ` +
+                  "live owner, acceptance requires it.\n"
+                : "This records evidence only; it does not establish acceptance.\n") +
             verificationStatusText(verification),
         },
       ],

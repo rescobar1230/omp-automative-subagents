@@ -1177,7 +1177,7 @@ const MAX_COMMAND_CHARS = 1_000;
 const MAX_CLAIM_CHARS = 2_000;
 const MAX_EVIDENCE_REF_CHARS = 1_000;
 
-export type VerificationKind = "check" | "review" | "claim" | "acceptance";
+export type VerificationKind = "check" | "review" | "claim" | "acceptance" | "completion";
 
 export type VerificationClassification =
   | "behavioral-pass"
@@ -1186,7 +1186,9 @@ export type VerificationClassification =
   | "infrastructure-failure"
   | "unverified-claim"
   /** Supervisor acceptance of the exact recorded candidate; only for kind=acceptance. */
-  | "supervisor-acceptance";
+  | "supervisor-acceptance"
+  /** The supervisor's record of an owner's `Complete` report for the exact candidate; only for kind=completion. */
+  | "owner-completion";
 
 export type ReviewKind = "standards" | "spec";
 export type VerificationResult = "passed" | "failed";
@@ -1228,7 +1230,7 @@ export interface VerificationRecord {
   kind: VerificationKind;
   contract: VerificationContract;
   candidate: CandidateSnapshot;
-  /** Artifact binding; required for check/review/acceptance, optional for claims. */
+  /** Artifact binding; required for check/review/acceptance/completion, optional for claims. */
   snapshot: CandidateSnapshotRef | null;
   environment: SafeEnvironment;
   checkCommand: string | null;
@@ -1243,6 +1245,8 @@ export interface VerificationRecord {
   base: string | null;
   /** `git patch-id --stable` of the diff from merge-base(base, HEAD) to HEAD; null without base, dirty, or empty diff. */
   patchId: string | null;
+  /** The owner generation whose `Complete` report a completion record cites; null for every other kind. */
+  ownerGeneration: number | null;
 }
 
 export interface VerificationLedger {
@@ -1271,6 +1275,8 @@ export interface VerificationRecordInput {
   base: string | null;
   /** Precomputed `git patch-id --stable` for a clean candidate at `base`, or null. */
   patchId: string | null;
+  /** Required for kind=completion: the generation that reported `Complete`. Omitted or null for every other kind. */
+  ownerGeneration?: number | null;
 }
 
 export class VerificationInputError extends Error {
@@ -1282,7 +1288,7 @@ export class VerificationInputError extends Error {
   }
 }
 
-const KINDS: readonly VerificationKind[] = ["check", "review", "claim", "acceptance"];
+const KINDS: readonly VerificationKind[] = ["check", "review", "claim", "acceptance", "completion"];
 const CLASSIFICATIONS: readonly VerificationClassification[] = [
   "behavioral-pass",
   "behavioral-red",
@@ -1290,6 +1296,7 @@ const CLASSIFICATIONS: readonly VerificationClassification[] = [
   "infrastructure-failure",
   "unverified-claim",
   "supervisor-acceptance",
+  "owner-completion",
 ];
 const REVIEW_KINDS: readonly ReviewKind[] = ["standards", "spec"];
 const RESULTS: readonly VerificationResult[] = ["passed", "failed"];
@@ -1410,6 +1417,19 @@ function assertTotals(totals: VerificationTotals | null): VerificationTotals | n
   return { tests: totals.tests, passed: totals.passed, failed: totals.failed };
 }
 
+function normalizeOwnerGeneration(kind: VerificationKind, value: unknown): number | null {
+  if (kind !== "completion") {
+    if (value != null) throw new VerificationInputError("owner_generation is only valid for kind=completion.");
+    return null;
+  }
+  if (!Number.isInteger(value) || (value as number) < 1) {
+    throw new VerificationInputError(
+      "A completion record requires owner_generation: the positive integer generation that reported Complete.",
+    );
+  }
+  return value as number;
+}
+
 function assertClassification(
   kind: VerificationKind,
   classification: VerificationClassification,
@@ -1448,6 +1468,26 @@ function assertClassification(
   }
   if (classification === "supervisor-acceptance") {
     throw new VerificationInputError("supervisor-acceptance is only valid for kind=acceptance.");
+  }
+  // A completion record cites the owner's Complete report: like acceptance it
+  // is its own kind, always passed, and carries no check or review fields.
+  if (kind === "completion") {
+    if (classification !== "owner-completion") {
+      throw new VerificationInputError("A completion record is always classification owner-completion.");
+    }
+    if (result !== "passed") throw new VerificationInputError("A completion record is always result=passed.");
+    if (checkCommand) {
+      throw new VerificationInputError("A completion record is not a check; check_command is not valid for kind=completion.");
+    }
+    if (reviewKind != null || reviewResult != null) {
+      throw new VerificationInputError(
+        "A completion record is not a review; review_kind/review_result are not valid for kind=completion.",
+      );
+    }
+    return;
+  }
+  if (classification === "owner-completion") {
+    throw new VerificationInputError("owner-completion is only valid for kind=completion.");
   }
   if (kind === "claim" && classification !== "unverified-claim") {
     throw new VerificationInputError("A worker claim is unverified-claim evidence; it cannot be a passing check.");
@@ -1552,7 +1592,7 @@ function normalizeSnapshotRef(
   if (value == null) {
     if (kind !== "claim" && !allowMissing) {
       throw new VerificationInputError(
-        "A check/review/acceptance record requires a durable content-addressed snapshot artifact; capture it before recording.",
+        "A check/review/acceptance/completion record requires a durable content-addressed snapshot artifact; capture it before recording.",
       );
     }
     return null;
@@ -1607,6 +1647,7 @@ function normalizeInput(
     totals: assertTotals(input.totals),
     base: normalizeBase(input.base),
     patchId: normalizePatchId(input.patchId),
+    ownerGeneration: normalizeOwnerGeneration(input.kind, input.ownerGeneration),
   };
 }
 
@@ -1774,6 +1815,12 @@ export interface VerificationProjection {
    * Standards/Spec reviews and the absence of blocking evidence.
    */
   acceptance: EvidenceCategory & { authority: "supervisor-only"; established: false; note: string };
+  /**
+   * Supervisor records of an owner's `Complete` report for the exact current
+   * candidate. The milestones view requires one before acceptance whenever the
+   * implementation has no live owner.
+   */
+  completion: EvidenceCategory;
   limitations: string[];
   note: string;
 }
@@ -1839,6 +1886,8 @@ function category(records: ProjectedVerificationRecord[], fallbackUnverified: bo
       // Presence of an applicable supervisor acceptance claim; the milestone
       // still requires green checks and both reviews alongside it.
       passing = latestApplicable.classification === "supervisor-acceptance" && latestApplicable.result === "passed";
+    } else if (latestApplicable.kind === "completion") {
+      passing = latestApplicable.classification === "owner-completion" && latestApplicable.result === "passed";
     } else if (latestApplicable.classification === "behavioral-pass") {
       passing = latestApplicable.result === "passed";
     } else if (latestApplicable.classification === "behavioral-red") {
@@ -1919,6 +1968,7 @@ export function projectVerification(
   const spec = records.filter((record) => record.kind === "review" && record.reviewKind === "spec");
   const claims = records.filter((record) => record.kind === "claim");
   const acceptances = records.filter((record) => record.kind === "acceptance");
+  const completions = records.filter((record) => record.kind === "completion");
   const latest = records.reduce<ProjectedVerificationRecord | null>(
     (winner, record) => (winner == null || record.sequence > winner.sequence ? record : winner),
     null,
@@ -1983,6 +2033,7 @@ export function projectVerification(
         "milestones view reports acceptance as established only while an applicable acceptance record for the exact current " +
         "candidate co-exists with applicable passing checks, Standards and Spec reviews, and no blocking evidence.",
     },
+    completion: category(completions, false),
     limitations: limitations.slice(0, 8),
     note:
       "Registry verification ledger: each record names the exact candidate it observed. Records survive reload; edits make earlier " +

@@ -140,7 +140,7 @@ export function verificationStatusText(verification: VerificationProjection): st
     `Verification (candidate-bound evidence, never acceptance): ${candidateText}; binding ${verification.candidateBinding}. ` +
     `${category("Checks", verification.checks)}; ${category("Standards", verification.reviews.standards)}; ` +
     `${category("Spec", verification.reviews.spec)}; ${category("Claims", verification.claims)}; ` +
-    `${acceptanceText}. ` +
+    `${acceptanceText}; ${category("Completion", verification.completion)}. ` +
     `Records ${verification.ledger.records}` +
     (verification.ledger.omitted ? ` (${verification.ledger.omitted} older omitted)` : "") +
     `; ${acceptance}.`
