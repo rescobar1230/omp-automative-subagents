@@ -23,6 +23,7 @@ import {
   type ImplementationState,
 } from "../../src/core/coordination.ts";
 import { launchPath } from "../../src/omp/actions/commit.ts";
+import { isTicketOwnerAgent, TICKET_OWNER_AGENTS } from "../../src/omp/ticket-owner-brief.ts";
 import extension, {
   automaticHandoverAgentsFromEnv,
   DEFAULT_AUTOMATIC_HANDOVER_AGENTS,
@@ -281,8 +282,32 @@ describe("automatic handover allowlist", () => {
     assert.equal(commitNotices(supervisor).length, 1);
   });
 
+  for (const agent of TICKET_OWNER_AGENTS) {
+    test(`Story 1: a managed ${agent} owner hands over automatically at 127,000 tokens`, async () => {
+      const { h, supervisor, owner } = await start(agent);
+
+      await turnAt(owner, usage(126_999));
+      assert.equal(current(h).handover, null, "below the threshold nothing is prepared");
+
+      await turnAt(owner, usage(127_000));
+      const prepared = current(h);
+      assert.equal(prepared.handover?.phase, "prepared");
+      assert.equal(prepared.owner?.agent, agent);
+      assert.equal(requests(owner).length, 1, "the owner self-steers one checkpoint request");
+
+      acknowledge(h, prepared);
+      await owner.fire("agent_end", {});
+      supervisor.tick();
+
+      const committed = current(h);
+      assert.equal(committed.handover?.phase, "committed");
+      assert.equal(committed.owner?.generation, 2);
+      assert.equal(commitNotices(supervisor).length, 1);
+    });
+  }
+
   test("an owner absent from the allowlist never prepares an automatic handover at a large reading", async () => {
-    const { h, owner } = await start("mp-other");
+    const { h, supervisor, owner } = await start("mp-other");
 
     await turnAt(owner, usage(190_000));
     const state = current(h);
@@ -290,6 +315,10 @@ describe("automatic handover allowlist", () => {
     assert.equal(state.contextHandover, null, "no automatic intent is recorded");
     assert.equal(state.owner?.status, "active");
     assert.equal(requests(owner).length, 0);
+
+    supervisor.tick();
+    assert.equal(current(h).handover, null, "the poll never commits for a non-allowlisted owner");
+    assert.equal(commitNotices(supervisor).length, 0);
   });
 
   test("an allowlist that names an owner lets it take the automatic path", async () => {
@@ -388,8 +417,16 @@ describe("automatic handover production entry", () => {
 
 describe("automatic handover allowlist setting", () => {
   test("an unset environment keeps the default allowlist", () => {
-    assert.deepEqual([...DEFAULT_AUTOMATIC_HANDOVER_AGENTS], ["mp-orchestrator"]);
-    assert.deepEqual([...automaticHandoverAgentsFromEnv({})], ["mp-orchestrator"]);
+    assert.deepEqual([...DEFAULT_AUTOMATIC_HANDOVER_AGENTS], [
+      "mp-orchestrator",
+      "mp-ticket-opus",
+      "mp-ticket-sonnet",
+    ]);
+    assert.deepEqual([...automaticHandoverAgentsFromEnv({})], [
+      "mp-orchestrator",
+      "mp-ticket-opus",
+      "mp-ticket-sonnet",
+    ]);
   });
 
   test("the environment list is comma-separated, trimmed, and drops empty entries", () => {
@@ -406,6 +443,18 @@ describe("automatic handover allowlist setting", () => {
   test("an empty environment setting disables automatic handover for every agent", () => {
     assert.deepEqual([...automaticHandoverAgentsFromEnv({ OMP_AUTOMATIC_HANDOVER_AGENTS: "" })], []);
     assert.deepEqual([...automaticHandoverAgentsFromEnv({ OMP_AUTOMATIC_HANDOVER_AGENTS: " , " })], []);
+  });
+});
+
+describe("ticket-owner agent names", () => {
+  test("Story 1: only mp-ticket-opus and mp-ticket-sonnet are ticket owners", () => {
+    assert.deepEqual([...TICKET_OWNER_AGENTS], ["mp-ticket-opus", "mp-ticket-sonnet"]);
+    for (const agent of ["mp-ticket-opus", "mp-ticket-sonnet"]) {
+      assert.equal(isTicketOwnerAgent(agent), true, agent);
+    }
+    for (const agent of ["mp-orchestrator", null, undefined, ""]) {
+      assert.equal(isTicketOwnerAgent(agent), false, String(agent));
+    }
   });
 });
 

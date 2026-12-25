@@ -11,7 +11,8 @@
  * itself to checkpoint and call `subagent_ready`.
  *
  * The automatic path is allowlisted by the durable owner lease's `agent` field
- * against `runtime.automaticHandoverAgents` (default `["mp-orchestrator"]`).
+ * against `runtime.automaticHandoverAgents` (default
+ * `["mp-orchestrator", "mp-ticket-opus", "mp-ticket-sonnet"]`).
  * Both halves read that same durable value, so the owner and the supervisor
  * agree. An owner with no recorded agent fails closed. Owners not on the
  * allowlist never prepare and the poll never commits for them; manual
