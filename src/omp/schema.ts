@@ -94,7 +94,7 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
     base: string(
       "For action=record with kind=check or review: git ref name or sha (for example the integration branch) the " +
         "recorded patch-id is measured against, so a review can stay applicable after a pure rebase whose patch-id is " +
-        "unchanged. Refused for kind=claim and kind=acceptance; omit it to record without a patch-id.",
+        "unchanged. Refused for kind=claim, kind=acceptance and kind=completion; omit it to record without a patch-id.",
     ),
     classification: oneOf(
       ["behavioral-pass", "behavioral-red", "fixture-failure", "infrastructure-failure"],
@@ -116,7 +116,7 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
       required: ["tests", "passed", "failed"],
     },
     candidate_identity: string(
-      "For action=record with kind=check/review/acceptance: the exact candidate identity pinned before the check/review ran " +
+      "For action=record with kind=check/review/acceptance/completion: the exact candidate identity pinned before the check/review ran " +
         "(obtain it from a prior status worktree=... read). Recording is refused if the worktree no longer reproduces it. " +
         "Claims do not require this.",
     ),
