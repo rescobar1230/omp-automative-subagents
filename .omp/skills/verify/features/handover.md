@@ -5,6 +5,7 @@ The supervisor prepares a handover, the owner acknowledges with `subagent_ready`
 ## Sub-features
 
 - `prepare` fences generation 1 and returns the exact checkpoint request (`src/omp/actions/prepare.ts`)
+- a ticket owner's checkpoint request (automatic trigger, `prepare`, succession follow-up) lists the six brief sections in order, the `None.` rule, and uncommitted changes under `In progress` (`src/omp/ticket-owner-brief.ts`, `src/omp/actions/prepare.ts`, `src/omp/hooks/managed-trigger.ts`, `src/omp/succession-run.ts`)
 - the prepared fence refuses the outgoing owner's other mutating calls (`ownerFence` "prepared" in `src/omp/hooks/fence.ts`)
 - owner `subagent_ready` acknowledges with its checkpoint (`src/omp/tools/ready.ts`)
 - `commit` returns the `task` call carrying the fresh owner's single-use token (`src/omp/actions/commit.ts`)
@@ -50,4 +51,5 @@ As supervisor of an established implementation, call `subagent_handover` action 
 - The `subagent_adopt` result tells the fresh owner to reconcile the supervisor's mandate before dispatching workers (`src/omp/tools/adopt.ts`); with no mandate recorded, the adopted owner meets the mandate gate and stops. That is expected.
 - Commit's fresh-owner task appends the previous owner's brief, so Owner2 may also make the generation-1 owner's `status` call; no assertion depends on it.
 - The owners are the bundled `task` agent, a stand-in for `mp-orchestrator`.
+- A live drive of a ticket owner's brief needs the `mp-ticket-opus` / `mp-ticket-sonnet` agent definitions, which the Spec puts out of scope, so the harness tests carry that acceptance (register D8).
 - Registries stay in the real `~/.omp/agent/coordination/implementations/`; cleanup does not remove them.

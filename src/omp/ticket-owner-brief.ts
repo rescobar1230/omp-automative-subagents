@@ -23,6 +23,22 @@ export const TICKET_OWNER_BRIEF_SECTIONS: readonly string[] = [
 ];
 
 /**
+ * The request paragraph every route gives a ticket owner (Spec #108 stories 2,
+ * 3): the six `##` headings in order, the `None.` rule, and uncommitted
+ * worktree changes under `In progress`. The owner writes the brief itself; no
+ * scribe is used.
+ */
+export function ticketOwnerBriefRequest(): string {
+  const headings = TICKET_OWNER_BRIEF_SECTIONS.map((section) => `\`## ${section}\``).join(", ");
+  return (
+    `Write your brief with exactly these six \`##\` headings, in order: ${headings}. ` +
+    `A section with nothing to report holds \`None.\`; never leave a section empty. ` +
+    `Include any uncommitted worktree changes under \`In progress\`. ` +
+    `You write the brief yourself; no scribe is used.`
+  );
+}
+
+/**
  * One fault in a ticket owner's brief (D5). `extra` covers a non-required
  * level-two heading and each repeat of a required heading (the first occurrence
  * is the section); `missing` a required heading that is absent; `misplaced` a

@@ -43,6 +43,7 @@ import { commitPreparedHandover } from "../actions/commit.ts";
 import { ownerQuiescence } from "../quiescence.ts";
 import { findCallerImplementation } from "../registry.ts";
 import { errorMessage, SUBAGENT_HANDOVER_NOTICE } from "../results.ts";
+import { isTicketOwnerAgent, ticketOwnerBriefRequest } from "../ticket-owner-brief.ts";
 import type { Runtime } from "../extension.ts";
 import { checkpointWritesOpen } from "./fence.ts";
 import type { HookHandler } from "./index.ts";
@@ -127,6 +128,9 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
   const writesText = checkpointDir
     ? `(bash writes are refused now; the write and edit tools stay open only for files inside ${checkpointDir} until you call subagent_ready)`
     : "(file writes are refused now)";
+  const checkpointClause = isTicketOwnerAgent(owner.agent)
+    ? `${ticketOwnerBriefRequest()} Submit it as the checkpoint argument of subagent_ready; it is persisted at ${handover.checkpointPath} ${writesText}.`
+    : `Write a concise durable checkpoint (stage, decisions, evidence paths, remaining work, live workers) as the checkpoint argument of subagent_ready; the tool persists it at ${handover.checkpointPath} ${writesText}.`;
   try {
     runtime.sendMessage(
       {
@@ -135,9 +139,7 @@ export const managedTriggerTurnEnd: HookHandler<"turn_end"> = (_event, ctx, runt
           `HANDOVER PREPARE ${handover.id} · generation ${handover.fromGeneration} → ${handover.toGeneration}.\n\n` +
           `Automatic managed handover: your estimated current context reached ${tokens} tokens ` +
           `(threshold ${threshold}). Stop dispatching, resuming, integrating, or mutating implementation work. ` +
-          `Write a concise durable checkpoint (stage, decisions, evidence paths, remaining work, live workers) ` +
-          `as the checkpoint argument of subagent_ready; the tool persists it at ${handover.checkpointPath} ` +
-          `${writesText}. Acknowledge readiness by calling:\n` +
+          `${checkpointClause} Acknowledge readiness by calling:\n` +
           `subagent_ready({ handover_id: "${handover.id}", generation: ${handover.fromGeneration}, checkpoint: "…", summary: "…", pending_work: "…" })\n\n` +
           `After acknowledging, end your turn and wait. Do not poll. The supervisor commits a fresh-context ` +
           `generation ${handover.toGeneration} only after your acknowledgement, observed quiescence, and zero running workers.`,
