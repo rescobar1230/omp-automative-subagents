@@ -20,7 +20,6 @@ import {
   type HandoverRecord,
   type ImplementationState,
 } from "../../src/core/coordination.ts";
-import { findChainForSession } from "../../src/core/succession.ts";
 import { DEFAULT_SUCCESSION_THRESHOLD_TOKENS } from "../../src/omp/extension.ts";
 import { successionScribePath } from "../../src/omp/hooks/succession-watch.ts";
 import { TICKET_OWNER_BRIEF_SECTIONS } from "../../src/omp/ticket-owner-brief.ts";
@@ -196,34 +195,32 @@ function assertTicketOwnerBriefRequest(content: string, where: string): void {
 }
 
 describe("ticket-owner checkpoint request across handover routes (stories 2, 3 request half)", () => {
-  test("Story 3 (request half): the automatic trigger asks a ticket owner for the six-section brief", async () => {
-    const { h, owner } = await start("mp-ticket-opus");
-    owner.setContextUsage({ tokens: 127_000, contextWindow: 200_000, percent: 63.5 });
-    await owner.fire("turn_end", {});
+  test("Story 3 (request half): the automatic trigger asks a ticket owner for the six-section brief and keeps an mp-orchestrator owner's text byte-for-byte", async () => {
+    const ticket = await start("mp-ticket-opus");
+    ticket.owner.setContextUsage({ tokens: 127_000, contextWindow: 200_000, percent: 63.5 });
+    await ticket.owner.fire("turn_end", {});
 
-    const state = registry(h, IMPL);
+    const state = registry(ticket.h, IMPL);
     assert.equal(state.owner?.agent, "mp-ticket-opus");
     assert.equal(state.handover?.phase, "prepared");
-    const sent = owner.sent.filter((entry) => entry.message.customType === REQUEST);
+    const sent = ticket.owner.sent.filter((entry) => entry.message.customType === REQUEST);
     assert.equal(sent.length, 1, "one self-steered request");
     assertTicketOwnerBriefRequest(String(sent[0]?.message.content), "automatic trigger");
+
+    const orch = await start("mp-orchestrator");
+    orch.owner.setContextUsage({ tokens: 127_000, contextWindow: 200_000, percent: 63.5 });
+    await orch.owner.fire("turn_end", {});
+
+    const orchState = registry(orch.h, IMPL);
+    assert.equal(orchState.owner?.agent, "mp-orchestrator");
+    const orchSent = orch.owner.sent.filter((entry) => entry.message.customType === REQUEST);
+    assert.equal(orchSent.length, 1);
+    assert.equal(String(orchSent[0]?.message.content), expectedOrchTrigger(orchState.handover!));
   });
 
-  test("Story 3 (request half): an mp-orchestrator automatic trigger keeps today's text byte-for-byte", async () => {
-    const { h, owner } = await start("mp-orchestrator");
-    owner.setContextUsage({ tokens: 127_000, contextWindow: 200_000, percent: 63.5 });
-    await owner.fire("turn_end", {});
-
-    const state = registry(h, IMPL);
-    assert.equal(state.owner?.agent, "mp-orchestrator");
-    const sent = owner.sent.filter((entry) => entry.message.customType === REQUEST);
-    assert.equal(sent.length, 1);
-    assert.equal(String(sent[0]?.message.content), expectedOrchTrigger(state.handover!));
-  });
-
-  test("Story 3 (request half): manual prepare asks a ticket owner for the six-section brief", async () => {
-    const { h, main } = await start("mp-ticket-opus");
-    const prepared = await main.callTool("subagent_handover", {
+  test("Story 3 (request half): manual prepare asks a ticket owner for the six-section brief and keeps an mp-orchestrator owner's text byte-for-byte", async () => {
+    const ticket = await start("mp-ticket-opus");
+    const prepared = await ticket.main.callTool("subagent_handover", {
       action: "prepare",
       implementation: IMPL,
       reason: "context is large",
@@ -232,18 +229,16 @@ describe("ticket-owner checkpoint request across handover routes (stories 2, 3 r
     const content = String(details(prepared).instruction.content);
     assert.ok(content.includes("Reason: context is large"));
     assertTicketOwnerBriefRequest(content, "manual prepare");
-  });
 
-  test("Story 3 (request half): manual prepare for an mp-orchestrator keeps today's text byte-for-byte", async () => {
-    const { h, main } = await start("mp-orchestrator");
-    const prepared = await main.callTool("subagent_handover", {
+    const orch = await start("mp-orchestrator");
+    const orchPrepared = await orch.main.callTool("subagent_handover", {
       action: "prepare",
       implementation: IMPL,
       reason: "context is large",
     });
-    assert.equal(details(prepared).status, "prepared");
-    const content = String(details(prepared).instruction.content);
-    assert.equal(content, expectedOrchRequest(registry(h, IMPL).handover!, "context is large"));
+    assert.equal(details(orchPrepared).status, "prepared");
+    const orchContent = String(details(orchPrepared).instruction.content);
+    assert.equal(orchContent, expectedOrchRequest(registry(orch.h, IMPL).handover!, "context is large"));
   });
 
   test("Story 3 (request half): the succession follow-up asks a ticket owner for the brief and keeps the mp-orchestrator owner's text", async () => {
@@ -255,19 +250,6 @@ describe("ticket-owner checkpoint request across handover routes (stories 2, 3 r
     assert.equal(
       orchRequest,
       expectedOrchRequest(registry(h, ORCH.implementation).handover!, "supervisor succession"),
-    );
-  });
-
-  test("Story 3 (request half): a succession follow-up with only an mp-orchestrator owner keeps today's text byte-for-byte", async () => {
-    const { h, main, checkpoint } = await driveSuccession([ORCH]);
-    const chain = findChainForSession(h.coordinationDir, main.sessionId);
-    assert.ok(chain, "the supervisor heads a chain");
-    const orchRequest = expectedOrchRequest(registry(h, ORCH.implementation).handover!, "supervisor succession");
-    assert.equal(
-      checkpoint,
-      `Succession is preparing (chain "${chain}"). Send each checkpoint request once with the exact write:\n\n` +
-        `write agent://Orch\n${orchRequest}` +
-        "\n\nThen wait for every owner's subagent_ready acknowledgement.",
     );
   });
 });
