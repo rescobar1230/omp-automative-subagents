@@ -9,6 +9,7 @@
  */
 import { CoordinationError, beginHandover, isExecutionFenced, type HandoverRecord } from "../../core/coordination.ts";
 import { ownerAgentTarget } from "../caller.ts";
+import { isTicketOwnerAgent, ticketOwnerBriefRequest } from "../ticket-owner-brief.ts";
 import { coordinationErrorResult } from "./continuation.ts";
 import type { ActionHandler } from "./index.ts";
 import { assertSupervisorCaller, readAddressedImplementation } from "./mandate.ts";
@@ -20,11 +21,13 @@ export interface CheckpointInstruction {
   content: string;
 }
 
-export function checkpointRequest(handover: HandoverRecord): string {
+export function checkpointRequest(handover: HandoverRecord, ownerAgent: string | null): string {
+  const brief = isTicketOwnerAgent(ownerAgent)
+    ? `${ticketOwnerBriefRequest()} The checkpoint is persisted at ${handover.checkpointPath}.`
+    : `Write a concise durable checkpoint (stage, decisions, evidence paths, remaining work, live workers); it is persisted at ${handover.checkpointPath}.`;
   return (
     `HANDOVER PREPARE ${handover.id} · generation ${handover.fromGeneration} → ${handover.toGeneration}.\n\n` +
-    `Stop dispatching, resuming, integrating, or mutating implementation work. Write a concise durable checkpoint ` +
-    `(stage, decisions, evidence paths, remaining work, live workers); it is persisted at ${handover.checkpointPath}. ` +
+    `Stop dispatching, resuming, integrating, or mutating implementation work. ${brief} ` +
     `Acknowledge readiness by calling:\n` +
     `subagent_ready({ handover_id: "${handover.id}", generation: ${handover.fromGeneration}, checkpoint: "…", summary: "…", pending_work: "…" })\n\n` +
     `After acknowledging, end your turn and wait. Do not poll, and do not start new workers.` +
@@ -61,7 +64,7 @@ export const prepare: ActionHandler = async (params, ctx, runtime) => {
     const instruction: CheckpointInstruction = {
       tool: "write",
       path: ownerAgentTarget(owner),
-      content: checkpointRequest(handover),
+      content: checkpointRequest(handover, owner.agent),
     };
     return {
       content: [

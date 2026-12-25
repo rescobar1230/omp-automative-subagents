@@ -27,7 +27,9 @@ Load the extension once per process: either from `extensions:` in `config.yml` o
 
 omp's default compaction trigger sits far above the default 127,000-token handover threshold (690,000 tokens on 1M-context models), so the managed handover fires first without any per-agent compaction override. Leave `task.agentCompactionThresholdOverrides` unset for the owner agent: an override below the default only makes omp compact the owner earlier.
 
-Automatic handover applies only to the owner agents named in `OMP_AUTOMATIC_HANDOVER_AGENTS` (comma-separated). Unset means `mp-orchestrator`; empty turns it off for every agent.
+Automatic handover applies only to the owner agents named in `OMP_AUTOMATIC_HANDOVER_AGENTS` (comma-separated). Unset means `mp-orchestrator`, `mp-ticket-opus` and `mp-ticket-sonnet`; empty turns it off for every agent.
+
+A managed owner whose durable lease names `mp-ticket-opus` or `mp-ticket-sonnet` is a ticket owner. Every request that asks a ticket owner for a checkpoint — the automatic trigger, manual `prepare`, and the supervisor succession follow-up — lists the six `##` headings of its brief in order: `Done`, `In progress`, `Failed attempts and why`, `Decisions`, `Open review findings` and `Next step`. A section with nothing to report holds `None.`, never left empty, and uncommitted worktree changes go under `In progress`. The owner writes the brief itself; no scribe is used. `mp-orchestrator` and every other owner keep today's free-form checkpoint request.
 
 `OMP_HANDOVER_THRESHOLD_TOKENS` (a positive integer) lowers or raises the 127,000-token trigger, for example to force a handover in a rehearsal. Unset or invalid keeps 127,000.
 

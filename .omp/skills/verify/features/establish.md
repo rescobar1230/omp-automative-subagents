@@ -18,7 +18,7 @@ In a main omp session with this extension loaded, call `subagent_handover` with 
 - Preconditions:
   - Run launched with `omp-verify omp launch`; its run id is `<run-id>`.
   - The launched omp is a main session with a persisted session file, so `establish` can name the owner's artifacts dir.
-  - The implementation id `vf-est-<run-id>` is unused in the default coordination dir; the run id makes it unique.
+  - The implementation id `vf-est-<run-id>` is unused in the run profile's coordination dir; the run id makes it unique.
 - Step 1: Establish an implementation and spawn its owner from the returned task call
   - Command: `omp-verify omp prompt --run <run-id> --timeout 400 -- "Call the subagent_handover tool with action establish, implementation vf-est-<run-id>, agent task, and task: You are the managed owner of implementation vf-est-<run-id>. Call the subagent_handover tool with action status and implementation vf-est-<run-id> once, then reply OWNER-READY and end your turn. Then issue the task call the result returns, with name Owner, the agent and task text exactly as returned, and context Managed owner. Wait for Owner to finish, then reply done."`
   - Result: exit 0; `data.status` is `completed`
@@ -32,7 +32,7 @@ In a main omp session with this extension loaded, call `subagent_handover` with 
   - Command: `omp-verify omp tools --run <run-id> --subagent Owner --expect-called subagent_handover --expect-args '{"action":"status","implementation":"vf-est-<run-id>"}'`
   - Result: exit 0; assertion `tools: called subagent_handover with {"action":"status","implementation":"vf-est-<run-id>"}` passed
 - Step 5: Assert the registry records generation 1 owned by Owner
-  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs registry vf-est-<run-id> owner.generation=1 owner.status=active owner.name=Owner owner.agent=task execution.state=running`
+  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs registry <run-id> vf-est-<run-id> owner.generation=1 owner.status=active owner.name=Owner owner.agent=task execution.state=running`
   - Result: exit 0 with `--expect-exit 0` met; the probe exits 0 only when every named registry field matches
 
 ## Gotchas
@@ -40,6 +40,6 @@ In a main omp session with this extension loaded, call `subagent_handover` with 
 - `establish` refuses in a session without a persisted session file ("Managed establishment needs a persisted supervisor session"); `omp-verify omp launch` keeps sessions, so this holds by default.
 - The owner is the first spawn of the named agent after `establish`. The journey uses the bundled `task` agent: the isolated profile disables user agents (`skills.enableAgentsUser: false`), so `mp-orchestrator` from the L1 rehearsal is not available. This is a stand-in for the real owner agent.
 - The driving model may run `subagent_handover` as a bash tool command (`subagent_handover -j '<json>'`); `omp tools` reports those as `subagent_handover` calls with `via: "bash"`, so the assertions hold either way.
-- The registry lives in the real `~/.omp/agent/coordination/implementations/vf-est-<run-id>/`, not in the run scratch dir. The extension has no option to relocate it. `omp-verify cleanup` does not remove it; each run id makes a fresh implementation, and the leftover registry is harmless.
-- `cli run` sets `HOME` to its scratch dir; `probe.mjs` reads the real home from the passwd entry for that reason.
+- The registry lives in the run profile's `<profile>/agent/coordination/implementations/vf-est-<run-id>/` (omp sets `PI_CODING_AGENT_DIR` for `--profile`), not in the real `~/.omp/agent/coordination/` and not in the run scratch dir. `probe.mjs` reads the profile path from the omp run's `state.json`, so its probe step names the omp `<run-id>`. Cleanup removes the profile, so every registry check runs before cleanup.
+- `cli run` sets `HOME` to its scratch dir; `probe.mjs` reads the real home from the passwd entry to find `$OMP_VERIFY_HOME`'s default.
 - A model that issues the `task` call without `context` gets a "Missing `context`" error and retries, and an owner may first try a malformed `subagent_handover` bash form; the journey asserts no `--expect-no-error` for that reason and checks the outcome from the registry instead.

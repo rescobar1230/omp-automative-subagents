@@ -38,15 +38,20 @@ import {
 } from "./schema.ts";
 import { awaitTool } from "./tools/await.ts";
 import { claimSuccessionTool } from "./tools/claim-succession.ts";
+import { TICKET_OWNER_AGENTS } from "./ticket-owner-brief.ts";
 
 /**
  * Owner agents whose own `turn_end` may prepare an automatic context handover
  * and whose prepared automatic handover the supervisor poll may commit. Only
  * the durable owner lease's `agent` value and this allowlist decide; any other
  * owner never takes the automatic path. Manual `prepare`/`commit` stays
- * available to the supervisor for every agent.
+ * available to the supervisor for every agent. Besides `mp-orchestrator`, it
+ * includes the ticket-owner agents `mp-ticket-opus` and `mp-ticket-sonnet`.
  */
-export const DEFAULT_AUTOMATIC_HANDOVER_AGENTS: readonly string[] = ["mp-orchestrator"];
+export const DEFAULT_AUTOMATIC_HANDOVER_AGENTS: readonly string[] = [
+  "mp-orchestrator",
+  ...TICKET_OWNER_AGENTS,
+];
 
 /**
  * Parse the automatic-handover allowlist from the environment:

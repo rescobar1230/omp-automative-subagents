@@ -5,6 +5,7 @@ The supervisor prepares a handover, the owner acknowledges with `subagent_ready`
 ## Sub-features
 
 - `prepare` fences generation 1 and returns the exact checkpoint request (`src/omp/actions/prepare.ts`)
+- a ticket owner's checkpoint request (automatic trigger, `prepare`, succession follow-up) lists the six brief sections in order, the `None.` rule, and uncommitted changes under `In progress` (`src/omp/ticket-owner-brief.ts`, `src/omp/actions/prepare.ts`, `src/omp/hooks/managed-trigger.ts`, `src/omp/succession-run.ts`)
 - the prepared fence refuses the outgoing owner's other mutating calls (`ownerFence` "prepared" in `src/omp/hooks/fence.ts`)
 - owner `subagent_ready` acknowledges with its checkpoint (`src/omp/tools/ready.ts`)
 - `commit` returns the `task` call carrying the fresh owner's single-use token (`src/omp/actions/commit.ts`)
@@ -39,7 +40,7 @@ As supervisor of an established implementation, call `subagent_handover` action 
   - Command: `omp-verify omp tools --run <run-id> --subagent Owner2 --expect-called subagent_adopt`
   - Result: exit 0; assertion `tools: called subagent_adopt` passed
 - Step 7: Assert the registry records generation 2 adopted by Owner2 and generation 1 retired
-  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs registry vf-ho-<run-id> owner.generation=2 owner.status=active owner.name=Owner2 handover.phase=adopted handover.fromGeneration=1 handover.toGeneration=2 previousOwners.0.generation=1 --wait 30`
+  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs registry <run-id> vf-ho-<run-id> owner.generation=2 owner.status=active owner.name=Owner2 handover.phase=adopted handover.fromGeneration=1 handover.toGeneration=2 previousOwners.0.generation=1 --wait 30`
   - Result: exit 0 with `--expect-exit 0` met; the probe exits 0 only when every named registry field matches within 30 s
 
 ## Gotchas
@@ -50,4 +51,5 @@ As supervisor of an established implementation, call `subagent_handover` action 
 - The `subagent_adopt` result tells the fresh owner to reconcile the supervisor's mandate before dispatching workers (`src/omp/tools/adopt.ts`); with no mandate recorded, the adopted owner meets the mandate gate and stops. That is expected.
 - Commit's fresh-owner task appends the previous owner's brief, so Owner2 may also make the generation-1 owner's `status` call; no assertion depends on it.
 - The owners are the bundled `task` agent, a stand-in for `mp-orchestrator`.
-- Registries stay in the real `~/.omp/agent/coordination/implementations/`; cleanup does not remove them.
+- A live drive of a ticket owner's brief needs the `mp-ticket-opus` / `mp-ticket-sonnet` agent definitions, which the Spec puts out of scope, so the harness tests carry that acceptance (register D8).
+- Registries live in the run profile's `<profile>/agent/coordination/implementations/`; cleanup removes them with the profile, so the registry check runs before cleanup.

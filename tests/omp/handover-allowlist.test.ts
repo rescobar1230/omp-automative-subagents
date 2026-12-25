@@ -23,6 +23,7 @@ import {
   type ImplementationState,
 } from "../../src/core/coordination.ts";
 import { launchPath } from "../../src/omp/actions/commit.ts";
+import { isTicketOwnerAgent, TICKET_OWNER_AGENTS } from "../../src/omp/ticket-owner-brief.ts";
 import extension, {
   automaticHandoverAgentsFromEnv,
   DEFAULT_AUTOMATIC_HANDOVER_AGENTS,
@@ -34,6 +35,7 @@ import type {
   ExtensionContext,
   ExtensionEventName,
   ExtensionEvents,
+  ToolResult,
 } from "../../src/omp/host.ts";
 import {
   createHarness,
@@ -48,6 +50,17 @@ const WINDOW = 200_000;
 const REQUEST = "subagent_handover_request";
 const NOTICE = "subagent_handover";
 const NOW = 1_700_000_000_000;
+
+/** The six headings Spec #108 fixes, in order; pinned literal, not the production export. */
+const TICKET_BRIEF_HEADINGS = [
+  "Done",
+  "In progress",
+  "Failed attempts and why",
+  "Decisions",
+  "Open review findings",
+  "Next step",
+] as const;
+const TICKET_BRIEF = TICKET_BRIEF_HEADINGS.map((section) => `## ${section}\n\nNone.`).join("\n\n");
 
 const harnesses: Harness[] = [];
 
@@ -108,6 +121,10 @@ function current(h: Harness): ImplementationState {
   const state = readImplementation(h.coordinationDir, IMPL);
   assert.ok(state);
   return state;
+}
+
+function text(result: ToolResult): string {
+  return result.content.map((part) => part.text).join("\n");
 }
 
 const requests = (session: FakeSession) => session.sent.filter((entry) => entry.message.customType === REQUEST);
@@ -281,6 +298,54 @@ describe("automatic handover allowlist", () => {
     assert.equal(commitNotices(supervisor).length, 1);
   });
 
+  for (const agent of TICKET_OWNER_AGENTS) {
+    test(`Story 1: a managed ${agent} owner hands over automatically at 127,000 tokens`, async () => {
+      const { h, supervisor, owner } = await start(agent);
+
+      await turnAt(owner, usage(126_999));
+      assert.equal(current(h).handover, null, "below the threshold nothing is prepared");
+
+      await turnAt(owner, usage(127_000));
+      const prepared = current(h);
+      assert.equal(prepared.handover?.phase, "prepared");
+      assert.equal(prepared.owner?.agent, agent);
+      assert.equal(requests(owner).length, 1, "the owner self-steers one checkpoint request");
+
+      const ready = await owner.callTool("subagent_ready", {
+        handover_id: prepared.handover!.id,
+        generation: prepared.owner!.generation,
+        checkpoint: TICKET_BRIEF,
+      });
+      assert.ok(!ready.isError, text(ready));
+      assert.equal(ready.details?.status, "acknowledged", text(ready));
+
+      await owner.fire("agent_end", {});
+      supervisor.tick();
+
+      const committed = current(h);
+      assert.equal(committed.handover?.phase, "committed");
+      assert.equal(committed.owner?.generation, 2);
+      const notices = commitNotices(supervisor);
+      assert.equal(notices.length, 1);
+
+      const details = notices[0]!.message.details as { taskCall?: { task?: string } };
+      const token = /subagent_adopt \{"token":"([^"]+)"\}/.exec(details.taskCall?.task ?? "")?.[1];
+      assert.ok(token, `the commit notice embeds a launch token: ${JSON.stringify(notices[0]!.message)}`);
+      assert.equal(await supervisor.fire("before_subagent_spawn", { agent }), undefined);
+      const fresh = await h.addSession({ id: "Fresh", kind: "sub", parent: supervisor, agentName: agent });
+      const adopted = await fresh.callTool("subagent_adopt", { token });
+      assert.ok(!adopted.isError, text(adopted));
+      assert.equal(adopted.details?.status, "adopted", text(adopted));
+
+      const afterAdopt = current(h);
+      assert.equal(afterAdopt.owner?.generation, 2);
+      const checkpointPath = afterAdopt.handover?.checkpointPath;
+      assert.ok(checkpointPath, "the handover names its checkpoint path");
+      assert.ok(text(adopted).includes(checkpointPath), `the fresh owner receives the checkpoint path: ${text(adopted)}`);
+      assert.equal(readFileSync(checkpointPath, "utf8"), `${TICKET_BRIEF}\n`);
+    });
+  }
+
   test("an owner absent from the allowlist never prepares an automatic handover at a large reading", async () => {
     const { h, owner } = await start("mp-other");
 
@@ -329,6 +394,42 @@ describe("automatic handover allowlist", () => {
     assert.equal(state.owner?.generation, 2);
     assert.equal(launchExists(h), true);
     assert.equal(commitNotices(supervisor).length, 1);
+  });
+
+  test("Story 1: with the default list the poll commits a prepared automatic intent for a ticket owner and never for an owner outside the list", async () => {
+    const pollAutomaticIntent = async (agent: string) => {
+      const { h, supervisor, owner } = await start(agent);
+      const prepared = beginHandover({
+        coordinationDir: h.coordinationDir,
+        implementationId: IMPL,
+        supervisorSessionId: supervisor.sessionId,
+        isSubagentProcess: false,
+        expectedOwner: { generation: 1, sessionFile: owner.sessionFile, runtimeId: owner.agentId },
+        contextTrigger: { tokens: 131_000, contextWindow: WINDOW, observedAt: NOW, sessionId: owner.sessionId },
+      });
+      assert.equal(prepared.handover?.phase, "prepared");
+      assert.equal(prepared.contextHandover?.handoverId, prepared.handover?.id);
+
+      acknowledge(h, prepared);
+      await owner.fire("agent_end", {});
+      supervisor.tick();
+      supervisor.tick();
+      return { h, state: current(h), notices: commitNotices(supervisor) };
+    };
+
+    for (const agent of TICKET_OWNER_AGENTS) {
+      const { h, state, notices } = await pollAutomaticIntent(agent);
+      assert.equal(state.handover?.phase, "committed", `${agent} is allowlisted by the default list`);
+      assert.equal(state.owner?.generation, 2);
+      assert.equal(launchExists(h), true);
+      assert.equal(notices.length, 1);
+    }
+
+    const { h, state, notices } = await pollAutomaticIntent("mp-other");
+    assert.equal(state.handover?.phase, "prepared", "the poll refuses an owner outside the default list");
+    assert.equal(state.owner?.generation, 1);
+    assert.equal(launchExists(h), false);
+    assert.equal(notices.length, 0);
   });
 
   test("an allowlist without mp-orchestrator stops an mp-orchestrator owner triggering", async () => {
@@ -388,8 +489,16 @@ describe("automatic handover production entry", () => {
 
 describe("automatic handover allowlist setting", () => {
   test("an unset environment keeps the default allowlist", () => {
-    assert.deepEqual([...DEFAULT_AUTOMATIC_HANDOVER_AGENTS], ["mp-orchestrator"]);
-    assert.deepEqual([...automaticHandoverAgentsFromEnv({})], ["mp-orchestrator"]);
+    assert.deepEqual([...DEFAULT_AUTOMATIC_HANDOVER_AGENTS], [
+      "mp-orchestrator",
+      "mp-ticket-opus",
+      "mp-ticket-sonnet",
+    ]);
+    assert.deepEqual([...automaticHandoverAgentsFromEnv({})], [
+      "mp-orchestrator",
+      "mp-ticket-opus",
+      "mp-ticket-sonnet",
+    ]);
   });
 
   test("the environment list is comma-separated, trimmed, and drops empty entries", () => {
@@ -406,6 +515,18 @@ describe("automatic handover allowlist setting", () => {
   test("an empty environment setting disables automatic handover for every agent", () => {
     assert.deepEqual([...automaticHandoverAgentsFromEnv({ OMP_AUTOMATIC_HANDOVER_AGENTS: "" })], []);
     assert.deepEqual([...automaticHandoverAgentsFromEnv({ OMP_AUTOMATIC_HANDOVER_AGENTS: " , " })], []);
+  });
+});
+
+describe("ticket-owner agent names", () => {
+  test("Story 1: only mp-ticket-opus and mp-ticket-sonnet are ticket owners", () => {
+    assert.deepEqual([...TICKET_OWNER_AGENTS], ["mp-ticket-opus", "mp-ticket-sonnet"]);
+    for (const agent of ["mp-ticket-opus", "mp-ticket-sonnet"]) {
+      assert.equal(isTicketOwnerAgent(agent), true, agent);
+    }
+    for (const agent of ["mp-orchestrator", null, undefined, ""]) {
+      assert.equal(isTicketOwnerAgent(agent), false, String(agent));
+    }
   });
 });
 

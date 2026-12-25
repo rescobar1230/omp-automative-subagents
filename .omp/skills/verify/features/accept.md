@@ -6,7 +6,7 @@ The supervisor pins one exact candidate, records a passing check, Standards and 
 
 - `status` with `worktree` reports the exact candidate identity for pre-pinning (`src/omp/actions/status.ts` through `buildContinuation` in `src/omp/actions/continuation.ts`, `captureCandidate` in `src/core/verification.ts`)
 - `record` kind `check`, `review` (standards, spec) and `acceptance`, each bound to the pinned identity (`src/omp/actions/record.ts`)
-- the `accepted` milestone derives from applicable passing check, both reviews and the acceptance record (`projectMilestones` in `src/core/projection.ts`)
+- the `accepted` milestone derives from an applicable passing check, both reviews and the acceptance record, with no blocking records and, when the owner is no longer active or retiring, an applicable completion record (`projectMilestones` in `src/core/projection.ts`)
 - the `milestone accepted` await condition holds (`src/omp/await-probe.ts`, `src/cli/await.ts`, `bin/omp-await.mjs`)
 
 ## How to get to it (user POV)
@@ -29,13 +29,13 @@ As supervisor of an established implementation, read `status` with the candidate
   - Command: `omp-verify omp tools --run <run-id> --expect-called subagent_handover --expect-args '{"action":"record","implementation":"vf-acc-<run-id>","kind":"acceptance"}'`
   - Result: exit 0; assertion `tools: called subagent_handover with {"action":"record","implementation":"vf-acc-<run-id>","kind":"acceptance"}` passed
 - Step 4: Assert the accepted milestone holds through the product's await CLI
-  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs await 0 milestone vf-acc-<run-id> accepted --deadline 10s --poll 1s`
+  - Command: `omp-verify cli run --expect-exit 0 -- node <repo>/.omp/skills/verify/probe.mjs await 0 <run-id> milestone vf-acc-<run-id> accepted --deadline 10s --poll 1s`
   - Result: exit 0 with `--expect-exit 0` met; `omp-await` exits 0 only when the condition held
 
 ## Gotchas
 
-- A `check`, `review` or `acceptance` record without `candidate_identity` is refused ("candidate_identity is required for check/review/acceptance records"), and one whose identity the worktree no longer reproduces is refused ("The candidate changed since it was pinned"); the journey pins it from `status` first.
+- A `check`, `review` or `acceptance` record without `candidate_identity` is refused ("candidate_identity is required for check/review/acceptance/completion records"), and one whose identity the worktree no longer reproduces is refused ("The candidate changed since it was pinned"); the journey pins it from `status` first.
 - The candidate repository lives in the run scratch dir. Step 4 must run before cleanup: after cleanup the worktree is gone, the candidate is no longer exact and `accepted` reads as not established. `proof run` and `maintain run` run every drive step before cleanup.
 - Recording the candidate's own run logs inside the candidate worktree makes it dirty and changes its identity (L1 run 1 step 12); the journey writes nothing there after pinning.
-- The owner plays no part in acceptance; it only establishes the implementation. It is the bundled `task` agent, a stand-in for `mp-orchestrator`.
-- Registries and candidate snapshots stay in the real `~/.omp/agent/coordination/implementations/`; cleanup does not remove them.
+- The owner plays no part in acceptance; it only establishes the implementation. It is the bundled `task` agent, a stand-in for `mp-orchestrator`. It finishes normally, so it stays live and no completion record is needed; a failed or aborted owner would leave `accepted` not established until a completion record exists.
+- Registries and candidate snapshots live in the run profile's `<profile>/agent/coordination/implementations/`; cleanup removes them with the profile.

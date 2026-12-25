@@ -572,11 +572,12 @@ function recordHandovers(
 function checkpointFollowUp(chain: string, attempt: SuccessionAttempt, states: ImplementationState[]): string {
   const byId = new Map(states.map((state) => [state.implementationId, state]));
   const writes = attempt.handovers.map((entry) => {
-    const handover = byId.get(entry.implementationId)?.handover;
+    const state = byId.get(entry.implementationId);
+    const handover = state?.handover;
     if (!handover || handover.id !== entry.handoverId) {
       throw new Error(`handover ${entry.handoverId} is no longer the prepared handover of "${entry.implementationId}"`);
     }
-    return `write ${entry.owner}\n${checkpointRequest(handover)}`;
+    return `write ${entry.owner}\n${checkpointRequest(handover, state?.owner?.agent ?? null)}`;
   });
   return (
     `Succession is preparing (chain "${chain}"). Send each checkpoint request once with the exact write:\n\n` +
