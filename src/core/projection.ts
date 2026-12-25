@@ -1546,7 +1546,10 @@ export function projectContinuation(
  * acceptance record for the exact current candidate, alongside applicable
  * passing checks and both passing reviews, and no blocking evidence. Green
  * output alone never establishes it, and an acceptance bound to an older
- * candidate stays stale (listed under `superseded`).
+ * candidate stays stale (listed under `superseded`). Owner lifecycle can only
+ * withhold acceptance: with no live owner (none, or exited, paused or pending
+ * adoption), acceptance also needs an applicable completion record citing the
+ * owner's `Complete` report for that candidate.
  */
 export interface MilestoneState {
   established: boolean;
@@ -1740,7 +1743,7 @@ export function projectMilestones(
   // superseded: it stays unverified evidence about the current candidate.
   const supersededMatches = (record: ProjectedVerificationRecord): boolean => {
     if (record.carried) return false;
-    if (record.kind !== "check" && record.kind !== "review" && record.kind !== "acceptance") return false;
+    if (record.kind === "claim") return false;
     if (current?.exact && current.identity != null) return record.candidate.identity !== current.identity;
     return record.status === "stale";
   };
@@ -1780,8 +1783,19 @@ export function projectMilestones(
   const acceptanceCategory = verification.acceptance;
   const acceptanceRecord = recordById(verification, acceptanceCategory.latestApplicableId);
   const acceptanceApplicable = acceptanceCategory.status === "applicable";
+  // An owner that is gone can no longer report Complete, so its last report
+  // must be on record for this exact candidate before the ticket is accepted.
+  const ownerLive = state.owner?.status === "active" || state.owner?.status === "retiring";
+  const completionCategory = verification.completion;
+  const completionEstablished = completionCategory.status === "applicable" && completionCategory.passing === true;
+  const completionGap = !ownerLive && !completionEstablished;
   const accepted =
-    acceptanceApplicable && checkEstablished && standards.established && spec.established && blocking.length === 0;
+    acceptanceApplicable &&
+    checkEstablished &&
+    standards.established &&
+    spec.established &&
+    blocking.length === 0 &&
+    !completionGap;
 
   const missing: string[] = [];
   if (!acceptanceApplicable) {
@@ -1806,6 +1820,12 @@ export function projectMilestones(
   if (blocking.length > 0) {
     missing.push(
       `a resolved blocking record (blocked by ${blocking.map((entry) => milestoneText(entry.id)).join(", ")})`,
+    );
+  }
+  if (completionGap) {
+    missing.push(
+      `an applicable completion record citing the owner's Complete report (owner ${state.owner?.status ?? "absent"}; ` +
+        `completion ${completionCategory.status})`,
     );
   }
   const acceptedDetail = accepted

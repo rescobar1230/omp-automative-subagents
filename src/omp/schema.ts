@@ -80,9 +80,13 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
     check_gaps: strings("For action=stop: supervisor-supplied, unverified outstanding check/verification gaps."),
     review_gaps: strings("For action=stop: supervisor-supplied, unverified outstanding review gaps."),
     kind: oneOf(
-      ["check", "review", "claim", "acceptance"],
+      ["check", "review", "claim", "acceptance", "completion"],
       "For action=record: check (command+result), review (standards|spec), claim (worker-reported, always unverified), " +
-        "or acceptance (the supervisor's explicit acceptance of the exact pinned candidate).",
+        "acceptance (the supervisor's explicit acceptance of the exact pinned candidate), or completion (the owner's " +
+        "Complete report for the exact pinned candidate; acceptance requires one when no owner is live).",
+    ),
+    owner_generation: number(
+      "For kind=completion: the owner generation whose Complete report this records. Refused for every other kind.",
     ),
     contract_ref: string("For action=record: exact contract/ticket reference this evidence is evaluated against."),
     contract_revision: string("For action=record: exact contract revision/identity, if applicable."),
@@ -90,7 +94,7 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
     base: string(
       "For action=record with kind=check or review: git ref name or sha (for example the integration branch) the " +
         "recorded patch-id is measured against, so a review can stay applicable after a pure rebase whose patch-id is " +
-        "unchanged. Refused for kind=claim and kind=acceptance; omit it to record without a patch-id.",
+        "unchanged. Refused for kind=claim, kind=acceptance and kind=completion; omit it to record without a patch-id.",
     ),
     classification: oneOf(
       ["behavioral-pass", "behavioral-red", "fixture-failure", "infrastructure-failure"],
@@ -112,7 +116,7 @@ export const SUBAGENT_HANDOVER_PARAMETERS: JsonSchema = {
       required: ["tests", "passed", "failed"],
     },
     candidate_identity: string(
-      "For action=record with kind=check/review/acceptance: the exact candidate identity pinned before the check/review ran " +
+      "For action=record with kind=check/review/acceptance/completion: the exact candidate identity pinned before the check/review ran " +
         "(obtain it from a prior status worktree=... read). Recording is refused if the worktree no longer reproduces it. " +
         "Claims do not require this.",
     ),

@@ -1229,6 +1229,24 @@ describe("candidate-bound verification through the managed tool (#7)", () => {
       });
       assert.equal(details(acceptanceWithResult).code, "invalid");
       assert.equal(recordsNow(), before);
+      // A completion cites a real owner generation of this implementation.
+      const completion = {
+        kind: "completion",
+        contract_ref: "issue-7",
+        behavioral_claim: "owner reported Complete",
+        evidence_ref: "history://Orch",
+        candidate_identity: identity,
+        worktree,
+      };
+      for (const params of [completion, { ...completion, owner_generation: 9 }, { ...completion, owner_generation: 1, result: "passed" }]) {
+        const refused = await handover(f.supervisor, "record", params);
+        assert.equal(details(refused).code, "invalid", JSON.stringify(params));
+      }
+      assert.equal(recordsNow(), before, "a rejected completion writes nothing");
+      const recorded = await handover(f.supervisor, "record", { ...completion, owner_generation: 1 });
+      assert.equal(details(recorded).record?.kind, "completion", text(recorded));
+      assert.equal(details(recorded).record?.ownerGeneration, 1);
+      assert.match(text(recorded), /Complete report/);
     } finally {
       for (const [key, value] of Object.entries(previous)) {
         if (value === undefined) delete process.env[key];

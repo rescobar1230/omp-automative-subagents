@@ -11,6 +11,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import {
   establishImplementation,
@@ -187,6 +188,29 @@ function recordCheck(f: Fixture, worktree: string, identity: string, base?: stri
   });
 }
 
+function recordCompletion(f: Fixture, worktree: string, identity: string): Promise<ToolResult> {
+  return handover(f.supervisor, "record", {
+    kind: "completion",
+    contract_ref: CONTRACT,
+    owner_generation: 1,
+    behavioral_claim: "owner reported Complete",
+    evidence_ref: "history://Orch",
+    candidate_identity: identity,
+    worktree,
+  });
+}
+
+function recordAcceptance(f: Fixture, worktree: string, identity: string): Promise<ToolResult> {
+  return handover(f.supervisor, "record", {
+    kind: "acceptance",
+    contract_ref: CONTRACT,
+    behavioral_claim: "supervisor accepts",
+    evidence_ref: "acceptance",
+    candidate_identity: identity,
+    worktree,
+  });
+}
+
 async function statusOf(f: Fixture, worktree: string) {
   const result = await handover(f.supervisor, "status", { worktree });
   const info = details(result);
@@ -263,6 +287,35 @@ describe("patch-id review carry across rebase (story 19)", () => {
     const supersededIds = after.milestones.outcomes.superseded.records.map((entry) => entry.id);
     assert.equal(supersededIds.includes(checkRecord.id), true, "the check is superseded after the rebase");
     assert.equal(supersededIds.includes(standardsRecord.id), false, "a carried review is not listed as superseded");
+  });
+
+  test("a pure rebase carries reviews but never the owner's completion: an exited owner's ticket needs it again", async () => {
+    const f = await fixture();
+    const worktree = initTicketRepo(f.h.root);
+    const identity = await pin(f, worktree);
+    await recordReview(f, worktree, identity, "standards", "main");
+    await recordReview(f, worktree, identity, "spec", "main");
+    await recordCompletion(f, worktree, identity);
+
+    f.h.emitLifecycle(f.owner, "aborted");
+    await setImmediate();
+    assert.equal(readImplementation(f.h.coordinationDir, IMPL)?.owner?.status, "exited");
+
+    advanceBase(worktree, "moved");
+    rebaseOntoMain(worktree);
+    const rebased = await pin(f, worktree);
+    assert.notEqual(rebased, identity);
+    assert.ok(!details(await recordCheck(f, worktree, rebased, "main")).error);
+    assert.ok(!details(await recordAcceptance(f, worktree, rebased)).error);
+
+    const withheld = await statusOf(f, worktree);
+    assert.equal(withheld.milestones.reviewed.established, true, "both reviews carried by patch-id");
+    assert.equal(withheld.verification.completion.status, "stale");
+    assert.equal(withheld.milestones.accepted.established, false);
+    assert.ok(withheld.milestones.accepted.missing.some((entry) => /completion record/.test(entry)));
+
+    assert.ok(!details(await recordCompletion(f, worktree, rebased)).error);
+    assert.equal((await statusOf(f, worktree)).milestones.accepted.established, true);
   });
 
   test("a changed patch makes both the review and the check stale", async () => {
@@ -447,11 +500,13 @@ describe("verification ledger patch-id fields (story 19)", () => {
     const legacy = JSON.parse(JSON.stringify(ledger)) as { records: Array<Record<string, unknown>> };
     delete legacy.records[0]!.base;
     delete legacy.records[0]!.patchId;
+    delete legacy.records[0]!.ownerGeneration;
     const loaded = validateVerificationLedger(legacy);
     assert.equal(loaded.ok, true);
     if (loaded.ok) {
       assert.equal(loaded.ledger.records[0]!.base, null);
       assert.equal(loaded.ledger.records[0]!.patchId, null);
+      assert.equal(loaded.ledger.records[0]!.ownerGeneration, null);
     }
 
     for (const patchId of ["a".repeat(40), "b".repeat(64)]) {

@@ -25,6 +25,7 @@ import {
   commitHandover,
   coordinationPaths,
   establishImplementation,
+  failHandover,
   markOwnerExited,
   mutateImplementation,
   nodeCoordinationIo,
@@ -572,6 +573,7 @@ interface EvidenceFields {
   checkCommand?: string;
   behavioralClaim?: string;
   evidenceRef?: string;
+  ownerGeneration?: number;
 }
 
 /**
@@ -604,6 +606,7 @@ function recordEvidence(f: Fixture, candidate: Pick<Candidate, "worktree">, fiel
           totals: null,
           base: null,
           patchId: null,
+          ownerGeneration: fields.ownerGeneration ?? null,
         },
         { now: Date.now, sessionId: f.supervisor.sessionId },
       );
@@ -633,6 +636,22 @@ const recordReview = (f: Fixture, c: Candidate, reviewKind: ReviewKind, reviewRe
   });
 const recordAcceptance = (f: Fixture, c: Candidate) =>
   recordEvidence(f, c, { kind: "acceptance", classification: "supervisor-acceptance", result: "passed" });
+const recordCompletion = (f: Fixture, c: Candidate, ownerGeneration: number) =>
+  recordEvidence(f, c, {
+    kind: "completion",
+    classification: "owner-completion",
+    result: "passed",
+    ownerGeneration,
+    evidenceRef: "history://Orch",
+  });
+
+/** Check, both passing reviews and acceptance for one candidate: everything a live owner's ticket needs. */
+function recordFullAcceptance(f: Fixture, c: Candidate) {
+  recordCheck(f, c);
+  recordReview(f, c, "standards", "pass");
+  recordReview(f, c, "spec", "pass");
+  recordAcceptance(f, c);
+}
 
 /** pi `managedWithReconciledOwner`: mandate baseline plus the owner's reconciliation, through core. */
 async function reconciledOwner(integrated: string[] = ["candidate-integrated-1"]): Promise<Fixture> {
@@ -911,6 +930,143 @@ describe("milestone and acceptance reporting through the continuation view (#8)"
     assert.equal(afterExit.details.owner?.status, "exited");
     assert.equal(afterExit.milestones.reviewed.established, false);
     assert.equal(afterExit.milestones.accepted.established, false, "an owner exit is not acceptance");
+  });
+
+  test("withholds acceptance from an exited owner's candidate until its Complete report is recorded", async () => {
+    const f = await reconciledOwner([]);
+    const candidate = await pinCandidate(f);
+    await lifecycle(f.h, f.owner, "aborted");
+    assert.equal(read(f.h).owner?.status, "exited");
+    recordFullAcceptance(f, candidate);
+
+    const withheld = milestones(f);
+    assert.equal(withheld.milestones.accepted.established, false, "an exited owner without Complete never merges");
+    assert.ok(
+      withheld.milestones.accepted.missing.some((entry) => /completion record .*owner exited/.test(entry)),
+      withheld.milestones.accepted.missing.join(", "),
+    );
+    assert.match(withheld.text, /accepted: NOT established/);
+
+    const completion = recordCompletion(f, candidate, 1);
+    assert.equal(completion.ownerGeneration, 1);
+    const after = milestones(f);
+    assert.equal(after.verification.completion.status, "applicable");
+    assert.equal(after.milestones.accepted.established, true);
+    assert.match(after.text, /accepted: established/);
+  });
+
+  test("needs the Complete report for the exact candidate: a completion for an older candidate is superseded", async () => {
+    const f = await reconciledOwner([]);
+    const candidate = await pinCandidate(f);
+    recordCompletion(f, candidate, 1);
+    await lifecycle(f.h, f.owner, "failed");
+    writeFileSync(join(candidate.worktree, "src.txt"), "edited-after-complete\n");
+    const edited = await pinCandidate(f, candidate.worktree);
+    recordFullAcceptance(f, edited);
+
+    const { milestones: m } = milestones(f);
+    assert.equal(m.accepted.established, false);
+    assert.ok(m.outcomes.superseded.records.some((entry) => entry.kind === "completion"));
+  });
+
+  test("requires the Complete report when an abandoned handover leaves no owner", async () => {
+    const f = await reconciledOwner([]);
+    const candidate = await pinCandidate(f);
+    const prepared = beginHandover({
+      coordinationDir: f.h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: f.supervisor.sessionId,
+      isSubagentProcess: false,
+      reason: "fresh context",
+    });
+    const handoverId = prepared.handover!.id;
+    recordReadyAck({ coordinationDir: f.h.coordinationDir, implementationId: IMPL, generation: 1, handoverId, checkpoint: "cp" });
+    const fresh = await f.h.addSession({ id: "Orch2", kind: "sub", parent: f.supervisor, agentName: OWNER_AGENT });
+    commitHandover({
+      coordinationDir: f.h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: f.supervisor.sessionId,
+      isSubagentProcess: false,
+      handoverId,
+      expectedFromGeneration: 1,
+      toOwner: lease(fresh, 2),
+    });
+    failHandover({
+      coordinationDir: f.h.coordinationDir,
+      implementationId: IMPL,
+      supervisorSessionId: f.supervisor.sessionId,
+      isSubagentProcess: false,
+      handoverId,
+      reason: "generation 2 launch refused",
+      abandon: true,
+    });
+    assert.equal(read(f.h).owner, null);
+    recordFullAcceptance(f, candidate);
+    const ownerless = milestones(f);
+    assert.equal(ownerless.milestones.accepted.established, false);
+    assert.ok(ownerless.milestones.accepted.missing.some((entry) => /owner absent/.test(entry)));
+
+    recordCompletion(f, candidate, 1);
+    assert.equal(milestones(f).milestones.accepted.established, true);
+  });
+
+  test("validates completion records in the core ledger: owner generation required, no check/review fields", async () => {
+    const f = await reconciledOwner();
+    const candidate = await pinCandidate(f);
+    const capture = captureCandidate({ worktree: candidate.worktree });
+    const snapshot = persistCandidateSnapshot({ capture, coordinationDir: f.h.coordinationDir, implementationId: IMPL });
+    const completion: VerificationRecordInput = {
+      kind: "completion",
+      contract: { ref: CONTRACT, revision: null },
+      candidate: capture.snapshot,
+      snapshot,
+      checkCommand: null,
+      classification: "owner-completion",
+      result: "passed",
+      behavioralClaim: "the owner reported Complete",
+      evidenceRef: "history://Orch",
+      reviewKind: null,
+      reviewResult: null,
+      totals: null,
+      base: null,
+      patchId: null,
+      ownerGeneration: 1,
+    };
+    const meta = { now: Date.now, sessionId: f.supervisor.sessionId };
+    for (const extra of [
+      { ownerGeneration: null },
+      { ownerGeneration: 0 },
+      { checkCommand: "npm test" },
+      { reviewKind: "spec", reviewResult: "pass" },
+      { classification: "supervisor-acceptance" },
+      { result: "failed" },
+    ] as const) {
+      assert.throws(
+        () => appendVerificationRecord(null, { ...completion, ...extra }, meta),
+        VerificationInputError,
+        JSON.stringify(extra),
+      );
+    }
+    assert.throws(
+      () =>
+        appendVerificationRecord(
+          null,
+          { ...completion, kind: "check", checkCommand: "npm test", ownerGeneration: null },
+          meta,
+        ),
+      VerificationInputError,
+      "owner-completion is only valid for kind=completion",
+    );
+    assert.throws(
+      () =>
+        appendVerificationRecord(
+          null,
+          { ...completion, kind: "acceptance", classification: "supervisor-acceptance" },
+          meta,
+        ),
+      VerificationInputError,
+      "owner_generation is only valid for kind=completion",
+    );
   });
 
   test("validates acceptance records in the core ledger: no check/review fields, always passed, bound to the exact candidate", async () => {
