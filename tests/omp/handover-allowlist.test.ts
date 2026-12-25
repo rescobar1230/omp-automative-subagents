@@ -35,6 +35,7 @@ import type {
   ExtensionContext,
   ExtensionEventName,
   ExtensionEvents,
+  ToolResult,
 } from "../../src/omp/host.ts";
 import {
   createHarness,
@@ -49,6 +50,17 @@ const WINDOW = 200_000;
 const REQUEST = "subagent_handover_request";
 const NOTICE = "subagent_handover";
 const NOW = 1_700_000_000_000;
+
+/** The six headings Spec #108 fixes, in order; pinned literal, not the production export. */
+const TICKET_BRIEF_HEADINGS = [
+  "Done",
+  "In progress",
+  "Failed attempts and why",
+  "Decisions",
+  "Open review findings",
+  "Next step",
+] as const;
+const TICKET_BRIEF = TICKET_BRIEF_HEADINGS.map((section) => `## ${section}\n\nNone.`).join("\n\n");
 
 const harnesses: Harness[] = [];
 
@@ -109,6 +121,10 @@ function current(h: Harness): ImplementationState {
   const state = readImplementation(h.coordinationDir, IMPL);
   assert.ok(state);
   return state;
+}
+
+function text(result: ToolResult): string {
+  return result.content.map((part) => part.text).join("\n");
 }
 
 const requests = (session: FakeSession) => session.sent.filter((entry) => entry.message.customType === REQUEST);
@@ -295,14 +311,38 @@ describe("automatic handover allowlist", () => {
       assert.equal(prepared.owner?.agent, agent);
       assert.equal(requests(owner).length, 1, "the owner self-steers one checkpoint request");
 
-      acknowledge(h, prepared);
+      const ready = await owner.callTool("subagent_ready", {
+        handover_id: prepared.handover!.id,
+        generation: prepared.owner!.generation,
+        checkpoint: TICKET_BRIEF,
+      });
+      assert.ok(!ready.isError, text(ready));
+      assert.equal(ready.details?.status, "acknowledged", text(ready));
+
       await owner.fire("agent_end", {});
       supervisor.tick();
 
       const committed = current(h);
       assert.equal(committed.handover?.phase, "committed");
       assert.equal(committed.owner?.generation, 2);
-      assert.equal(commitNotices(supervisor).length, 1);
+      const notices = commitNotices(supervisor);
+      assert.equal(notices.length, 1);
+
+      const details = notices[0]!.message.details as { taskCall?: { task?: string } };
+      const token = /subagent_adopt \{"token":"([^"]+)"\}/.exec(details.taskCall?.task ?? "")?.[1];
+      assert.ok(token, `the commit notice embeds a launch token: ${JSON.stringify(notices[0]!.message)}`);
+      assert.equal(await supervisor.fire("before_subagent_spawn", { agent }), undefined);
+      const fresh = await h.addSession({ id: "Fresh", kind: "sub", parent: supervisor, agentName: agent });
+      const adopted = await fresh.callTool("subagent_adopt", { token });
+      assert.ok(!adopted.isError, text(adopted));
+      assert.equal(adopted.details?.status, "adopted", text(adopted));
+
+      const afterAdopt = current(h);
+      assert.equal(afterAdopt.owner?.generation, 2);
+      const checkpointPath = afterAdopt.handover?.checkpointPath;
+      assert.ok(checkpointPath, "the handover names its checkpoint path");
+      assert.ok(text(adopted).includes(checkpointPath), `the fresh owner receives the checkpoint path: ${text(adopted)}`);
+      assert.equal(readFileSync(checkpointPath, "utf8"), `${TICKET_BRIEF}\n`);
     });
   }
 

@@ -22,7 +22,6 @@ import {
 } from "../../src/core/coordination.ts";
 import { DEFAULT_SUCCESSION_THRESHOLD_TOKENS } from "../../src/omp/extension.ts";
 import { successionScribePath } from "../../src/omp/hooks/succession-watch.ts";
-import { TICKET_OWNER_BRIEF_SECTIONS } from "../../src/omp/ticket-owner-brief.ts";
 import { createHarness, type FakeSession, type Harness, type SentMessage } from "./harness.ts";
 
 const IMPL = "impl-1";
@@ -41,6 +40,16 @@ interface OwnerSpec {
 
 const TICKET: OwnerSpec = { implementation: "impl-ticket", agent: "mp-ticket-opus", session: "TicketOwner" };
 const ORCH: OwnerSpec = { implementation: "impl-orch", agent: "mp-orchestrator", session: "Orch" };
+
+/** The six headings Spec #108 fixes, in order; pinned literal, not the production export. */
+const TICKET_HEADINGS = [
+  "Done",
+  "In progress",
+  "Failed attempts and why",
+  "Decisions",
+  "Open review findings",
+  "Next step",
+] as const;
 
 function establish(h: Harness, supervisor: FakeSession, owner: FakeSession, spec: OwnerSpec): void {
   establishImplementation({
@@ -68,13 +77,18 @@ function establish(h: Harness, supervisor: FakeSession, owner: FakeSession, spec
   });
 }
 
-async function start(agent: string): Promise<{ h: Harness; main: FakeSession; owner: FakeSession }> {
+async function start(agent: string): Promise<{ h: Harness; supervisor: FakeSession; owner: FakeSession }> {
   const h = await createHarness();
   harnesses.push(h);
-  const main = await h.addSession({ id: "Main", kind: "main" });
-  const owner = await h.addSession({ id: "Owner", kind: "sub", parent: main, agentName: agent });
-  establish(h, main, owner, { implementation: IMPL, agent, session: "Owner" });
-  return { h, main, owner };
+  const supervisor = await h.addSession({ id: "Main", kind: "main" });
+  const owner = await h.addSession({
+    id: "Owner",
+    kind: "sub",
+    parent: supervisor,
+    agentName: agent === "mp-orchestrator" ? "mp-ticket-opus" : "mp-orchestrator",
+  });
+  establish(h, supervisor, owner, { implementation: IMPL, agent, session: "Owner" });
+  return { h, supervisor, owner };
 }
 
 function installScribe(h: Harness): void {
@@ -84,19 +98,24 @@ function installScribe(h: Harness): void {
 
 async function setupSuccession(
   specs: readonly OwnerSpec[],
-): Promise<{ h: Harness; main: FakeSession; owners: Map<string, FakeSession> }> {
+): Promise<{ h: Harness; supervisor: FakeSession; owners: Map<string, FakeSession> }> {
   const h = await createHarness();
   harnesses.push(h);
   installScribe(h);
-  const main = await h.addSession({ id: "main", kind: "main" });
-  main.setContextUsage({ tokens: DEFAULT_SUCCESSION_THRESHOLD_TOKENS, contextWindow: 200_000, percent: 63.5 });
+  const supervisor = await h.addSession({ id: "main", kind: "main" });
+  supervisor.setContextUsage({ tokens: DEFAULT_SUCCESSION_THRESHOLD_TOKENS, contextWindow: 200_000, percent: 63.5 });
   const owners = new Map<string, FakeSession>();
   for (const spec of specs) {
-    const owner = await h.addSession({ id: spec.session, kind: "sub", parent: main, agentName: spec.agent });
-    establish(h, main, owner, spec);
+    const owner = await h.addSession({
+      id: spec.session,
+      kind: "sub",
+      parent: supervisor,
+      agentName: spec.agent === "mp-orchestrator" ? "mp-ticket-opus" : "mp-orchestrator",
+    });
+    establish(h, supervisor, owner, spec);
     owners.set(spec.implementation, owner);
   }
-  return { h, main, owners };
+  return { h, supervisor, owners };
 }
 
 function registry(h: Harness, implementation: string): ImplementationState {
@@ -118,23 +137,23 @@ function followUps(session: FakeSession): SentMessage[] {
 /** Drives a succession to the checkpoint follow-up for `specs`. */
 async function driveSuccession(
   specs: readonly OwnerSpec[],
-): Promise<{ h: Harness; main: FakeSession; checkpoint: string }> {
-  const { h, main } = await setupSuccession(specs);
-  await main.runCommand("succession");
-  await main.fire("agent_end", {});
-  main.tick();
+): Promise<{ h: Harness; supervisor: FakeSession; owners: Map<string, FakeSession>; checkpoint: string }> {
+  const { h, supervisor, owners } = await setupSuccession(specs);
+  await supervisor.runCommand("succession");
+  await supervisor.fire("agent_end", {});
+  supervisor.tick();
   for (const spec of specs) {
-    const prepared = await main.callTool("subagent_handover", {
+    const prepared = await supervisor.callTool("subagent_handover", {
       action: "prepare",
       implementation: spec.implementation,
       reason: "supervisor succession",
     });
     assert.equal(details(prepared).status, "prepared", JSON.stringify(prepared));
   }
-  main.tick();
-  const sends = followUps(main);
+  supervisor.tick();
+  const sends = followUps(supervisor);
   assert.equal(sends.length, 2, "one prepare follow-up and one checkpoint follow-up");
-  return { h, main, checkpoint: String(sends[1]?.message.content) };
+  return { h, supervisor, owners, checkpoint: String(sends[1]?.message.content) };
 }
 
 /** One `write agent://…` checkpoint request chunk in a succession follow-up. */
@@ -178,20 +197,15 @@ function expectedOrchTrigger(handover: HandoverRecord): string {
   );
 }
 
-/** Six headings in order, the `None.` rule, and uncommitted changes under `In progress`. */
+/** The request lists the six headings in order, the `None.` rule, uncommitted changes under `In progress`, and no scribe. */
 function assertTicketOwnerBriefRequest(content: string, where: string): void {
-  const positions = TICKET_OWNER_BRIEF_SECTIONS.map((section) => content.indexOf(`## ${section}`));
-  assert.ok(positions.every((position) => position >= 0), `${where}: all six headings present:\n${content}`);
-  for (let index = 1; index < positions.length; index += 1) {
-    assert.ok(
-      positions[index - 1]! < positions[index]!,
-      `${where}: "${TICKET_OWNER_BRIEF_SECTIONS[index]}" follows "${TICKET_OWNER_BRIEF_SECTIONS[index - 1]}"`,
-    );
-  }
+  const headings = [...content.matchAll(/`## ([^`]+)`/g)].map((match) => match[1]!);
+  assert.deepEqual(headings, [...TICKET_HEADINGS], `${where}: lists exactly the six headings in order:\n${content}`);
   assert.ok(content.includes("`None.`"), `${where}: states the None. rule:\n${content}`);
   assert.match(content, /nothing to report[^.]*None\./i, `${where}: says an empty section holds None.`);
   assert.match(content, /never leave a section empty|never left empty/i, `${where}: forbids empty sections`);
   assert.match(content, /uncommitted[^.]*\bIn progress\b/i, `${where}: asks for uncommitted changes under In progress`);
+  assert.match(content, /you write the brief yourself; no scribe is used\./i, `${where}: says no scribe is used`);
 }
 
 describe("ticket-owner checkpoint request across handover routes (stories 2, 3 request half)", () => {
@@ -202,6 +216,7 @@ describe("ticket-owner checkpoint request across handover routes (stories 2, 3 r
 
     const state = registry(ticket.h, IMPL);
     assert.equal(state.owner?.agent, "mp-ticket-opus");
+    assert.notEqual(ticket.owner.agentName, state.owner?.agent, "the lease decides, not the session agent name");
     assert.equal(state.handover?.phase, "prepared");
     const sent = ticket.owner.sent.filter((entry) => entry.message.customType === REQUEST);
     assert.equal(sent.length, 1, "one self-steered request");
@@ -213,6 +228,7 @@ describe("ticket-owner checkpoint request across handover routes (stories 2, 3 r
 
     const orchState = registry(orch.h, IMPL);
     assert.equal(orchState.owner?.agent, "mp-orchestrator");
+    assert.notEqual(orch.owner.agentName, orchState.owner?.agent, "the lease decides, not the session agent name");
     const orchSent = orch.owner.sent.filter((entry) => entry.message.customType === REQUEST);
     assert.equal(orchSent.length, 1);
     assert.equal(String(orchSent[0]?.message.content), expectedOrchTrigger(orchState.handover!));
@@ -220,7 +236,9 @@ describe("ticket-owner checkpoint request across handover routes (stories 2, 3 r
 
   test("Story 3 (request half): manual prepare asks a ticket owner for the six-section brief and keeps an mp-orchestrator owner's text byte-for-byte", async () => {
     const ticket = await start("mp-ticket-opus");
-    const prepared = await ticket.main.callTool("subagent_handover", {
+    const ticketState = registry(ticket.h, IMPL);
+    assert.notEqual(ticket.owner.agentName, ticketState.owner?.agent, "the lease decides, not the session agent name");
+    const prepared = await ticket.supervisor.callTool("subagent_handover", {
       action: "prepare",
       implementation: IMPL,
       reason: "context is large",
@@ -231,7 +249,9 @@ describe("ticket-owner checkpoint request across handover routes (stories 2, 3 r
     assertTicketOwnerBriefRequest(content, "manual prepare");
 
     const orch = await start("mp-orchestrator");
-    const orchPrepared = await orch.main.callTool("subagent_handover", {
+    const orchState = registry(orch.h, IMPL);
+    assert.notEqual(orch.owner.agentName, orchState.owner?.agent, "the lease decides, not the session agent name");
+    const orchPrepared = await orch.supervisor.callTool("subagent_handover", {
       action: "prepare",
       implementation: IMPL,
       reason: "context is large",
@@ -242,7 +262,18 @@ describe("ticket-owner checkpoint request across handover routes (stories 2, 3 r
   });
 
   test("Story 3 (request half): the succession follow-up asks a ticket owner for the brief and keeps the mp-orchestrator owner's text", async () => {
-    const { h, checkpoint } = await driveSuccession([TICKET, ORCH]);
+    const { h, owners, checkpoint } = await driveSuccession([TICKET, ORCH]);
+
+    assert.notEqual(
+      owners.get(TICKET.implementation)?.agentName,
+      registry(h, TICKET.implementation).owner?.agent,
+      "the lease decides, not the session agent name",
+    );
+    assert.notEqual(
+      owners.get(ORCH.implementation)?.agentName,
+      registry(h, ORCH.implementation).owner?.agent,
+      "the lease decides, not the session agent name",
+    );
 
     const ticketRequest = requestChunk(checkpoint, "write agent://TicketOwner\n");
     assertTicketOwnerBriefRequest(ticketRequest, "succession follow-up");

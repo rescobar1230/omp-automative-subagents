@@ -39,14 +39,16 @@ export function ticketOwnerBriefRequest(): string {
 }
 
 /**
- * One fault in a ticket owner's brief (D5). `extra` covers a non-required
+ * One fault in a ticket owner's brief (D5, D12). `extra` covers a non-required
  * level-two heading and each repeat of a required heading (the first occurrence
  * is the section); `missing` a required heading that is absent; `misplaced` a
- * present required heading outside the longest in-order run of first
- * occurrences by required-list index; `empty` a first-occurrence section whose
- * body has no non-whitespace text (`None.` is non-empty). `section` carries the
- * required section's canonical text for `missing`, `misplaced` and `empty`, and
- * the normalized heading for `extra`.
+ * required heading present exactly once outside the longest in-order run of
+ * singly present required headings by required-list index; `empty` any parsed
+ * level-two section whose body has no non-whitespace text (`None.` is
+ * non-empty), including a non-required or repeated heading. `section` carries
+ * the required section's canonical text for `missing`, `misplaced` and a
+ * required section's `empty`, and the normalized heading for `extra` and an
+ * extra or repeated section's `empty`.
  */
 export type TicketOwnerBriefFault =
   | { kind: "missing"; section: string }
@@ -59,8 +61,9 @@ export type TicketOwnerBriefFault =
  * Matching uses the shared heading rules; preamble text before the first
  * level-two heading is allowed, and `###` or deeper headings are body text.
  * Every fault is returned in one result, ordered missing, extra, misplaced,
- * empty; missing, misplaced and empty follow required-list order and extra
- * follows document order.
+ * empty. Missing and misplaced follow required-list order, extra follows
+ * document order, and empty lists required-section empties in required-list
+ * order before extra or repeated section empties in document order.
  */
 export function checkTicketOwnerBrief(
   markdown: string,
@@ -69,12 +72,18 @@ export function checkTicketOwnerBrief(
   const required = TICKET_OWNER_BRIEF_SECTIONS.map(normalizeHeading);
   const requiredSet = new Set(required);
   const extra: TicketOwnerBriefFault[] = [];
+  const extraEmpty: TicketOwnerBriefFault[] = [];
   const first = new Map<string, BriefSection>();
   const firstOrder: string[] = [];
+  const counts = new Map<string, number>();
   const seen = new Set<string>();
   for (const section of sections) {
+    counts.set(section.heading, (counts.get(section.heading) ?? 0) + 1);
     if (!requiredSet.has(section.heading) || seen.has(section.heading)) {
       extra.push({ kind: "extra", section: section.heading });
+      if (section.body.trim() === "") {
+        extraEmpty.push({ kind: "empty", section: section.heading });
+      }
       continue;
     }
     seen.add(section.heading);
@@ -86,8 +95,9 @@ export function checkTicketOwnerBrief(
     (section) => !first.has(normalizeHeading(section)),
   ).map((section): TicketOwnerBriefFault => ({ kind: "missing", section }));
 
-  // Longest in-order run of the first occurrences, by required-list index.
-  const sequence = firstOrder.map((heading) => required.indexOf(heading));
+  // Longest in-order run of singly present required headings, by required-list index.
+  const singletons = firstOrder.filter((heading) => counts.get(heading) === 1);
+  const sequence = singletons.map((heading) => required.indexOf(heading));
   const lengths = sequence.map(() => 1);
   const previous = sequence.map(() => -1);
   let bestEnd = -1;
@@ -102,17 +112,20 @@ export function checkTicketOwnerBrief(
   }
   const inOrder = new Set<string>();
   for (let index = bestEnd; index !== -1; index = previous[index]!) {
-    inOrder.add(firstOrder[index]!);
+    inOrder.add(singletons[index]!);
   }
   const misplaced = TICKET_OWNER_BRIEF_SECTIONS.filter((section) => {
     const heading = normalizeHeading(section);
-    return first.has(heading) && !inOrder.has(heading);
+    return first.has(heading) && counts.get(heading) === 1 && !inOrder.has(heading);
   }).map((section): TicketOwnerBriefFault => ({ kind: "misplaced", section }));
 
-  const empty = TICKET_OWNER_BRIEF_SECTIONS.filter((section) => {
-    const found = first.get(normalizeHeading(section));
-    return found !== undefined && found.body.trim() === "";
-  }).map((section): TicketOwnerBriefFault => ({ kind: "empty", section }));
+  const empty = [
+    ...TICKET_OWNER_BRIEF_SECTIONS.filter((section) => {
+      const found = first.get(normalizeHeading(section));
+      return found !== undefined && found.body.trim() === "";
+    }).map((section): TicketOwnerBriefFault => ({ kind: "empty", section })),
+    ...extraEmpty,
+  ];
 
   const faults = [...missing, ...extra, ...misplaced, ...empty];
   return faults.length === 0 ? { ok: true } : { ok: false, faults };
