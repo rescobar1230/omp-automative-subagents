@@ -356,32 +356,40 @@ describe("automatic handover allowlist", () => {
     assert.equal(commitNotices(supervisor).length, 1);
   });
 
-  test("Story 1: with the default list the poll never commits a prepared automatic intent for an owner outside it", async () => {
-    const { h, supervisor, owner } = await start("mp-other");
+  test("Story 1: with the default list the poll commits a prepared automatic intent for a ticket owner and never for an owner outside the list", async () => {
+    const pollAutomaticIntent = async (agent: string) => {
+      const { h, supervisor, owner } = await start(agent);
+      const prepared = beginHandover({
+        coordinationDir: h.coordinationDir,
+        implementationId: IMPL,
+        supervisorSessionId: supervisor.sessionId,
+        isSubagentProcess: false,
+        expectedOwner: { generation: 1, sessionFile: owner.sessionFile, runtimeId: owner.agentId },
+        contextTrigger: { tokens: 131_000, contextWindow: WINDOW, observedAt: NOW, sessionId: owner.sessionId },
+      });
+      assert.equal(prepared.handover?.phase, "prepared");
+      assert.equal(prepared.contextHandover?.handoverId, prepared.handover?.id);
 
-    // A prepared intent whose durable owner lease agent is outside the
-    // default list: the poll's own allowlist check must refuse it.
-    const prepared = beginHandover({
-      coordinationDir: h.coordinationDir,
-      implementationId: IMPL,
-      supervisorSessionId: supervisor.sessionId,
-      isSubagentProcess: false,
-      expectedOwner: { generation: 1, sessionFile: owner.sessionFile, runtimeId: owner.agentId },
-      contextTrigger: { tokens: 131_000, contextWindow: WINDOW, observedAt: NOW, sessionId: owner.sessionId },
-    });
-    assert.equal(prepared.handover?.phase, "prepared");
-    assert.equal(prepared.contextHandover?.handoverId, prepared.handover?.id);
+      acknowledge(h, prepared);
+      await owner.fire("agent_end", {});
+      supervisor.tick();
+      supervisor.tick();
+      return { h, state: current(h), notices: commitNotices(supervisor) };
+    };
 
-    acknowledge(h, prepared);
-    await owner.fire("agent_end", {});
-    supervisor.tick();
-    supervisor.tick();
+    for (const agent of TICKET_OWNER_AGENTS) {
+      const { h, state, notices } = await pollAutomaticIntent(agent);
+      assert.equal(state.handover?.phase, "committed", `${agent} is allowlisted by the default list`);
+      assert.equal(state.owner?.generation, 2);
+      assert.equal(launchExists(h), true);
+      assert.equal(notices.length, 1);
+    }
 
-    const state = current(h);
+    const { h, state, notices } = await pollAutomaticIntent("mp-other");
     assert.equal(state.handover?.phase, "prepared", "the poll refuses an owner outside the default list");
     assert.equal(state.owner?.generation, 1);
     assert.equal(launchExists(h), false);
-    assert.equal(commitNotices(supervisor).length, 0);
+    assert.equal(notices.length, 0);
   });
 
   test("an allowlist without mp-orchestrator stops an mp-orchestrator owner triggering", async () => {
