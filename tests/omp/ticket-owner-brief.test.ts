@@ -20,7 +20,6 @@ import type { ToolResult } from "../../src/omp/host.ts";
 import { sectionsOf } from "../../src/omp/succession-brief.ts";
 import {
   TICKET_OWNER_AGENTS,
-  TICKET_OWNER_BRIEF_SECTIONS,
   checkTicketOwnerBrief,
 } from "../../src/omp/ticket-owner-brief.ts";
 import { createHarness, type FakeSession, type Harness, type HarnessOptions } from "./harness.ts";
@@ -28,13 +27,23 @@ import { createHarness, type FakeSession, type Harness, type HarnessOptions } fr
 const IMPL = "impl-1";
 const harnesses: Harness[] = [];
 
+/** The six headings Spec #108 fixes, in order; pinned literal, not the production export. */
+const TICKET_HEADINGS = [
+  "Done",
+  "In progress",
+  "Failed attempts and why",
+  "Decisions",
+  "Open review findings",
+  "Next step",
+] as const;
+
 afterEach(() => {
   for (const h of harnesses.splice(0)) h.dispose();
 });
 
 interface Fixture {
   h: Harness;
-  main: FakeSession;
+  supervisor: FakeSession;
   owner: FakeSession;
 }
 
@@ -42,17 +51,22 @@ interface Fixture {
 async function start(agent: string, options: HarnessOptions = {}): Promise<Fixture> {
   const h = await createHarness(options);
   harnesses.push(h);
-  const main = await h.addSession({ id: "main", kind: "main" });
-  const owner = await h.addSession({ id: "Orch", kind: "sub", parent: main, agentName: agent });
+  const supervisor = await h.addSession({ id: "main", kind: "main" });
+  const owner = await h.addSession({
+    id: "Orch",
+    kind: "sub",
+    parent: supervisor,
+    agentName: agent === "mp-orchestrator" ? "mp-ticket-opus" : "mp-orchestrator",
+  });
   establishImplementation({
     coordinationDir: h.coordinationDir,
     implementationId: IMPL,
-    supervisorSessionId: main.sessionId,
-    supervisorSessionFile: main.sessionFile,
+    supervisorSessionId: supervisor.sessionId,
+    supervisorSessionFile: supervisor.sessionFile,
     owner: ownerFromInput(
       {
         generation: 1,
-        name: agent,
+        name: owner.agentName,
         agent,
         runtimeId: owner.agentId,
         surface: owner.agentId,
@@ -67,7 +81,7 @@ async function start(agent: string, options: HarnessOptions = {}): Promise<Fixtu
       Date.now(),
     ),
   });
-  return { h, main, owner };
+  return { h, supervisor, owner };
 }
 
 function registry(f: Fixture): ImplementationState {
@@ -89,7 +103,7 @@ function details(result: ToolResult): Record<string, any> {
 }
 
 function prepare(f: Fixture): Promise<ToolResult> {
-  return f.main.callTool("subagent_handover", {
+  return f.supervisor.callTool("subagent_handover", {
     action: "prepare",
     implementation: IMPL,
     reason: "context is large",
@@ -105,7 +119,7 @@ function ready(f: Fixture, checkpoint: string): Promise<ToolResult> {
 }
 
 function commit(f: Fixture): Promise<ToolResult> {
-  return f.main.callTool("subagent_handover", { action: "commit", implementation: IMPL });
+  return f.supervisor.callTool("subagent_handover", { action: "commit", implementation: IMPL });
 }
 
 /** Owner telemetry as the real extension writes it; `settled` means agent_end. */
@@ -127,11 +141,11 @@ function writeActivity(owner: FakeSession, settled: boolean): void {
 }
 
 /** One `## <section>` block per given section, in order, each with a body. */
-function sectionMarkdown(sections: readonly string[], body = "content"): string {
-  return sections.map((section) => `## ${section}\n\n${body}.`).join("\n\n");
+function sectionMarkdown(sections: readonly string[], body = "content."): string {
+  return sections.map((section) => `## ${section}\n\n${body}`).join("\n\n");
 }
 
-const VALID_BRIEF = sectionMarkdown(TICKET_OWNER_BRIEF_SECTIONS);
+const VALID_BRIEF = sectionMarkdown(TICKET_HEADINGS);
 
 describe("succession brief sections (story 2)", () => {
   test("sectionsOf returns normalized headings with body text, ignoring deeper headings (story 2)", () => {
@@ -173,8 +187,8 @@ describe("ticket-owner brief check (stories 2, 3)", () => {
   });
 
   test("None. is accepted and a whitespace-only section is empty (story 3)", () => {
-    assert.deepEqual(checkTicketOwnerBrief(sectionMarkdown(TICKET_OWNER_BRIEF_SECTIONS, "None.")), { ok: true });
-    const empty = `## Done\n\nNone.\n\n## In progress\n\n   \n\n${sectionMarkdown(TICKET_OWNER_BRIEF_SECTIONS.slice(2))}`;
+    assert.deepEqual(checkTicketOwnerBrief(sectionMarkdown(TICKET_HEADINGS, "None.")), { ok: true });
+    const empty = `## Done\n\nNone.\n\n## In progress\n\n   \n\n${sectionMarkdown(TICKET_HEADINGS.slice(2))}`;
     assert.deepEqual(checkTicketOwnerBrief(empty), {
       ok: false,
       faults: [{ kind: "empty", section: "In progress" }],
@@ -198,7 +212,7 @@ describe("ticket-owner brief check (stories 2, 3)", () => {
       "#### deeper note",
     ].join("\n\n");
     assert.deepEqual(checkTicketOwnerBrief(brief), { ok: true });
-    const missingDone = `### Done\n\nnot a section.\n\n${sectionMarkdown(TICKET_OWNER_BRIEF_SECTIONS.slice(1))}`;
+    const missingDone = `### Done\n\nnot a section.\n\n${sectionMarkdown(TICKET_HEADINGS.slice(1))}`;
     assert.deepEqual(checkTicketOwnerBrief(missingDone), {
       ok: false,
       faults: [{ kind: "missing", section: "Done" }],
@@ -214,7 +228,7 @@ describe("ticket-owner brief check (stories 2, 3)", () => {
   });
 
   test("a missing section is named (story 3)", () => {
-    const withoutDecisions = TICKET_OWNER_BRIEF_SECTIONS.filter((section) => section !== "Decisions");
+    const withoutDecisions = TICKET_HEADINGS.filter((section) => section !== "Decisions");
     assert.deepEqual(checkTicketOwnerBrief(sectionMarkdown(withoutDecisions)), {
       ok: false,
       faults: [{ kind: "missing", section: "Decisions" }],
@@ -281,7 +295,7 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
       const prepared = await prepare(f);
       assert.equal(details(prepared).status, "prepared", text(prepared));
 
-      const withoutDecisions = TICKET_OWNER_BRIEF_SECTIONS.filter((section) => section !== "Decisions");
+      const withoutDecisions = TICKET_HEADINGS.filter((section) => section !== "Decisions");
       const refused = await ready(f, sectionMarkdown(withoutDecisions));
       assert.equal(refused.isError, true, `${agent}: ${text(refused)}`);
       assert.equal(details(refused).code, "invalid");
@@ -299,7 +313,7 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
   });
 
   test("a brief missing a section is refused by name (story 3; crit. 3)", async () => {
-    const withoutDecisions = TICKET_OWNER_BRIEF_SECTIONS.filter((section) => section !== "Decisions");
+    const withoutDecisions = TICKET_HEADINGS.filter((section) => section !== "Decisions");
     for (const agent of TICKET_OWNER_AGENTS) {
       const f = await start(agent);
       await prepare(f);
@@ -348,7 +362,7 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
   });
 
   test("an empty section is refused by name (story 3; crit. 6)", async () => {
-    const brief = `## Done\n\nNone.\n\n## In progress\n\n   \n\n${sectionMarkdown(TICKET_OWNER_BRIEF_SECTIONS.slice(2))}`;
+    const brief = `## Done\n\nNone.\n\n## In progress\n\n   \n\n${sectionMarkdown(TICKET_HEADINGS.slice(2))}`;
     for (const agent of TICKET_OWNER_AGENTS) {
       const f = await start(agent);
       await prepare(f);
@@ -431,6 +445,11 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
   test("an mp-orchestrator free-form checkpoint is acknowledged while a ticket-owner lease with the same checkpoint is refused (story 2, story 3; crit. 10)", async () => {
     const freeForm = "# Checkpoint\n\n- stage: test";
     const orchestrator = await start("mp-orchestrator");
+    assert.notEqual(
+      orchestrator.owner.agentName,
+      registry(orchestrator).owner?.agent,
+      "the lease decides, not the session agent name",
+    );
     const prepared = await prepare(orchestrator);
     assert.equal(details(prepared).status, "prepared", text(prepared));
     const result = await ready(orchestrator, freeForm);
@@ -459,6 +478,67 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
     }
   });
 
+  test("Story 2, Story 3: mixed-case, extra-spaced headings with a bare None. in every section are acknowledged (crit. 1, 2)", async () => {
+    const brief = [
+      "##   DONE  ",
+      "None.",
+      "##   in   PROGRESS  ",
+      "None.",
+      "## failed   ATTEMPTS and why",
+      "None.",
+      "## DECISIONS",
+      "None.",
+      "## open   REVIEW findings",
+      "None.",
+      "##   NEXT   step  ",
+      "None.",
+    ].join("\n\n");
+    for (const agent of TICKET_OWNER_AGENTS) {
+      const f = await start(agent);
+      assert.notEqual(f.owner.agentName, registry(f).owner?.agent, "the lease decides, not the session agent name");
+      await prepare(f);
+      const result = await ready(f, brief);
+      assert.ok(!result.isError, `${agent}: ${text(result)}`);
+      assert.equal(details(result).status, "acknowledged");
+      assert.equal(readFileSync(registry(f).handover!.checkpointPath!, "utf8"), `${brief}\n`);
+    }
+  });
+
+  test("Story 3: an empty non-required heading and an empty repeat of a required heading are each refused as empty (crit. 4, 6)", async () => {
+    const brief = `${sectionMarkdown(TICKET_HEADINGS, "None.")}\n\n## Notes\n\n## Done`;
+    for (const agent of TICKET_OWNER_AGENTS) {
+      const f = await start(agent);
+      await prepare(f);
+      const result = await ready(f, brief);
+      assert.equal(result.isError, true, text(result));
+      assert.equal(details(result).code, "invalid");
+      const output = text(result);
+      for (const line of [
+        "extra section: notes",
+        "extra section: done",
+        "empty section: notes",
+        "empty section: done",
+      ]) {
+        assert.ok(output.includes(line), `${agent} missing "${line}": ${output}`);
+      }
+      assert.doesNotMatch(output, /misplaced section/, output);
+    }
+  });
+
+  test("Story 3: a stray duplicate required heading is refused only as extra, never misplaced (crit. 4, 5)", async () => {
+    const brief = `## Decisions\n\nStray copy.\n\n${VALID_BRIEF}`;
+    for (const agent of TICKET_OWNER_AGENTS) {
+      const f = await start(agent);
+      await prepare(f);
+      const result = await ready(f, brief);
+      assert.equal(result.isError, true, text(result));
+      assert.equal(details(result).code, "invalid");
+      const output = text(result);
+      assert.ok(output.includes("extra section: decisions"), `${agent}: ${output}`);
+      assert.doesNotMatch(output, /misplaced section/, `${agent}: ${output}`);
+    }
+  });
+
   test("an invalid brief with an unknown handover id reports not-found, not a brief refusal (story 3)", async () => {
     for (const agent of TICKET_OWNER_AGENTS) {
       const f = await start(agent);
@@ -478,7 +558,7 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
     for (const agent of TICKET_OWNER_AGENTS) {
       const f = await start(agent);
       await prepare(f);
-      const cancelled = await f.main.callTool("subagent_handover", {
+      const cancelled = await f.supervisor.callTool("subagent_handover", {
         action: "cancel",
         implementation: IMPL,
       });
