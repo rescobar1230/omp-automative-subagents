@@ -22,12 +22,30 @@ export const TICKET_OWNER_BRIEF_SECTIONS: readonly string[] = [
   "Next step",
 ];
 
+/**
+ * One fault in a ticket owner's brief (D5). `extra` covers a non-required
+ * level-two heading and each repeat of a required heading (the first occurrence
+ * is the section); `missing` a required heading that is absent; `misplaced` a
+ * present required heading outside the longest in-order run of first
+ * occurrences by required-list index; `empty` a first-occurrence section whose
+ * body has no non-whitespace text (`None.` is non-empty). `section` carries the
+ * required section's canonical text for `missing`, `misplaced` and `empty`, and
+ * the normalized heading for `extra`.
+ */
 export type TicketOwnerBriefFault =
   | { kind: "missing"; section: string }
   | { kind: "extra"; section: string }
   | { kind: "misplaced"; section: string }
   | { kind: "empty"; section: string };
 
+/**
+ * Check a ticket owner's brief against the six `##` sections in order (D5).
+ * Matching uses the shared heading rules; preamble text before the first
+ * level-two heading is allowed, and `###` or deeper headings are body text.
+ * Every fault is returned in one result, ordered missing, extra, misplaced,
+ * empty; missing, misplaced and empty follow required-list order and extra
+ * follows document order.
+ */
 export function checkTicketOwnerBrief(
   markdown: string,
 ): { ok: true } | { ok: false; faults: TicketOwnerBriefFault[] } {

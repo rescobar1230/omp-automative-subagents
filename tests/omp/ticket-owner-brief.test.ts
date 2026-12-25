@@ -134,7 +134,7 @@ function sectionMarkdown(sections: readonly string[], body = "content"): string 
 const VALID_BRIEF = sectionMarkdown(TICKET_OWNER_BRIEF_SECTIONS);
 
 describe("succession brief sections (story 2)", () => {
-  test("sectionsOf returns normalized headings with raw bodies, ignoring deeper headings", () => {
+  test("sectionsOf returns normalized headings with body text, ignoring deeper headings (story 2)", () => {
     const markdown =
       "Preamble text.\n\n" +
       "##   DONE  \n\nDone body.\n### Detail\nmore done.\n\n" +
@@ -147,7 +147,7 @@ describe("succession brief sections (story 2)", () => {
 });
 
 describe("ticket-owner brief check (stories 2, 3)", () => {
-  test("matching ignores case and extra spaces (story 2)", () => {
+  test("matching ignores case and extra spaces, while a near-miss heading is extra and its required section missing (story 2)", () => {
     const brief = [
       "##   DONE  ",
       "done.",
@@ -163,6 +163,13 @@ describe("ticket-owner brief check (stories 2, 3)", () => {
       "next.",
     ].join("\n\n");
     assert.deepEqual(checkTicketOwnerBrief(brief), { ok: true });
+    assert.deepEqual(checkTicketOwnerBrief(brief.replace("##   DONE  ", "##   DONE!  ")), {
+      ok: false,
+      faults: [
+        { kind: "missing", section: "Done" },
+        { kind: "extra", section: "done!" },
+      ],
+    });
   });
 
   test("None. is accepted and a whitespace-only section is empty (story 3)", () => {
@@ -198,8 +205,12 @@ describe("ticket-owner brief check (stories 2, 3)", () => {
     });
   });
 
-  test("preamble text before the first level-two heading is allowed (story 2)", () => {
+  test("plain preamble text is allowed while a level-two heading before Done is extra (story 2)", () => {
     assert.deepEqual(checkTicketOwnerBrief(`# Brief\n\nPreamble.\n\n${VALID_BRIEF}`), { ok: true });
+    assert.deepEqual(checkTicketOwnerBrief(`## Notes\n\nextra.\n\n${VALID_BRIEF}`), {
+      ok: false,
+      faults: [{ kind: "extra", section: "notes" }],
+    });
   });
 
   test("a missing section is named (story 3)", () => {
@@ -264,11 +275,17 @@ describe("ticket-owner brief check (stories 2, 3)", () => {
 });
 
 describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
-  test("a valid six-section brief is acknowledged and its checkpoint persisted by both ticket-owner agents (crit. 1)", async () => {
+  test("a valid six-section brief is acknowledged after an invalid one is refused, and its checkpoint persisted by both ticket-owner agents (story 2; crit. 1)", async () => {
     for (const agent of TICKET_OWNER_AGENTS) {
       const f = await start(agent);
       const prepared = await prepare(f);
       assert.equal(details(prepared).status, "prepared", text(prepared));
+
+      const withoutDecisions = TICKET_OWNER_BRIEF_SECTIONS.filter((section) => section !== "Decisions");
+      const refused = await ready(f, sectionMarkdown(withoutDecisions));
+      assert.equal(refused.isError, true, `${agent}: ${text(refused)}`);
+      assert.equal(details(refused).code, "invalid");
+      assert.ok(text(refused).includes("missing section: Decisions"), `${agent}: ${text(refused)}`);
 
       const result = await ready(f, VALID_BRIEF);
       assert.ok(!result.isError, `${agent}: ${text(result)}`);
@@ -281,7 +298,7 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
     }
   });
 
-  test("a brief missing a section is refused by name (crit. 3)", async () => {
+  test("a brief missing a section is refused by name (story 3; crit. 3)", async () => {
     const withoutDecisions = TICKET_OWNER_BRIEF_SECTIONS.filter((section) => section !== "Decisions");
     for (const agent of TICKET_OWNER_AGENTS) {
       const f = await start(agent);
@@ -294,7 +311,7 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
     }
   });
 
-  test("an extra or repeated level-two heading is refused by name (crit. 4)", async () => {
+  test("an extra or repeated level-two heading is refused by name (story 3; crit. 4)", async () => {
     const briefs = [
       [`${VALID_BRIEF}\n\n## Notes\n\nsomething extra.`, "extra section: notes"],
       [`${VALID_BRIEF}\n\n## Done\n\nrepeated.`, "extra section: done"],
@@ -311,7 +328,7 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
     }
   });
 
-  test("a section out of order is refused naming the misplaced section (crit. 5)", async () => {
+  test("a section out of order is refused naming the misplaced section (story 3; crit. 5)", async () => {
     const reordered = [
       "Decisions",
       "Done",
@@ -330,7 +347,7 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
     }
   });
 
-  test("an empty section is refused by name (crit. 6)", async () => {
+  test("an empty section is refused by name (story 3; crit. 6)", async () => {
     const brief = `## Done\n\nNone.\n\n## In progress\n\n   \n\n${sectionMarkdown(TICKET_OWNER_BRIEF_SECTIONS.slice(2))}`;
     for (const agent of TICKET_OWNER_AGENTS) {
       const f = await start(agent);
@@ -342,7 +359,7 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
     }
   });
 
-  test("a brief with several faults is refused once, naming every fault (crit. 7)", async () => {
+  test("a brief with several faults is refused once, naming every fault (story 3; crit. 7)", async () => {
     const brief = [
       "## Decisions",
       "decided.",
@@ -380,7 +397,7 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
     }
   });
 
-  test("after a refusal nothing is recorded and a corrected brief commits the handover (crit. 8, 9)", async () => {
+  test("after a refusal nothing is recorded and a corrected brief commits the handover (story 2, story 3; crit. 8, 9)", async () => {
     for (const agent of TICKET_OWNER_AGENTS) {
       const f = await start(agent);
       const prepared = await prepare(f);
@@ -411,17 +428,27 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
     }
   });
 
-  test("an mp-orchestrator owner's free-form checkpoint is still acknowledged (crit. 10)", async () => {
-    const f = await start("mp-orchestrator");
-    const prepared = await prepare(f);
+  test("an mp-orchestrator free-form checkpoint is acknowledged while a ticket-owner lease with the same checkpoint is refused (story 2, story 3; crit. 10)", async () => {
+    const freeForm = "# Checkpoint\n\n- stage: test";
+    const orchestrator = await start("mp-orchestrator");
+    const prepared = await prepare(orchestrator);
     assert.equal(details(prepared).status, "prepared", text(prepared));
-    const result = await ready(f, "# Checkpoint\n\n- stage: test");
+    const result = await ready(orchestrator, freeForm);
     assert.ok(!result.isError, text(result));
     assert.equal(details(result).status, "acknowledged");
-    assert.equal(registry(f).handover?.readyAck?.generation, 1);
+    assert.equal(registry(orchestrator).handover?.readyAck?.generation, 1);
+
+    for (const agent of TICKET_OWNER_AGENTS) {
+      const ticketOwner = await start(agent);
+      await prepare(ticketOwner);
+      const refused = await ready(ticketOwner, freeForm);
+      assert.equal(refused.isError, true, `${agent}: ${text(refused)}`);
+      assert.equal(details(refused).code, "invalid");
+      assert.ok(text(refused).includes("missing section: Done"), `${agent}: ${text(refused)}`);
+    }
   });
 
-  test("ticket-owner status follows the lease when the automatic-handover list excludes them (crit. 11)", async () => {
+  test("ticket-owner status follows the lease when the automatic-handover list excludes them (story 2; crit. 11)", async () => {
     for (const agent of TICKET_OWNER_AGENTS) {
       const f = await start(agent, { automaticHandoverAgents: ["mp-orchestrator"] });
       await prepare(f);
@@ -429,6 +456,37 @@ describe("subagent_ready ticket-owner brief check (stories 2, 3)", () => {
       assert.equal(result.isError, true, text(result));
       assert.equal(details(result).code, "invalid");
       assert.ok(text(result).includes("missing section: In progress"), `${agent}: ${text(result)}`);
+    }
+  });
+
+  test("an invalid brief with an unknown handover id reports not-found, not a brief refusal (story 3)", async () => {
+    for (const agent of TICKET_OWNER_AGENTS) {
+      const f = await start(agent);
+      await prepare(f);
+      const result = await f.owner.callTool("subagent_ready", {
+        handover_id: "h-unknown",
+        generation: 1,
+        checkpoint: `## Done\n\nx`,
+      });
+      assert.equal(result.isError, true, text(result));
+      assert.equal(details(result).code, "not-found", text(result));
+      assert.doesNotMatch(text(result), /still prepared/i, text(result));
+    }
+  });
+
+  test("an invalid brief on a cancelled handover reports not-ready, not a brief refusal (story 3)", async () => {
+    for (const agent of TICKET_OWNER_AGENTS) {
+      const f = await start(agent);
+      await prepare(f);
+      const cancelled = await f.main.callTool("subagent_handover", {
+        action: "cancel",
+        implementation: IMPL,
+      });
+      assert.equal(details(cancelled).status, "cancelled", text(cancelled));
+      const result = await ready(f, `## Done\n\nx`);
+      assert.equal(result.isError, true, text(result));
+      assert.equal(details(result).code, "not-ready", text(result));
+      assert.doesNotMatch(text(result), /still prepared/i, text(result));
     }
   });
 });

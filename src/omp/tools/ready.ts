@@ -51,7 +51,14 @@ export const subagentReady: ActionHandler = async (params, ctx, runtime) => {
       );
     }
     const handoverId = typeof params.handover_id === "string" ? params.handover_id : "";
-    if (isTicketOwnerAgent(owner.agent)) {
+    const handover = state.handover;
+    if (
+      isTicketOwnerAgent(owner.agent) &&
+      handover != null &&
+      handover.id === handoverId &&
+      handover.phase === "prepared" &&
+      handover.fromGeneration === owner.generation
+    ) {
       const check = checkTicketOwnerBrief(params.checkpoint as string);
       if (!check.ok) {
         const lines = [

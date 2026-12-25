@@ -58,17 +58,24 @@ export function snapshotDir(coordinationDir: string, chain: string, term: number
   return join(successionTermDir(coordinationDir, chain, term), "implementations");
 }
 
+/** Normalize a heading for comparison: strip trailing `#`s, collapse whitespace, lowercase. */
 export function normalizeHeading(text: string): string {
   return text.replace(/\s+#+\s*$/, "").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-/** One level-two (`##`) section: normalized heading and raw body text. */
+/** One level-two (`##`) section: its normalized heading and body text. */
 export interface BriefSection {
   heading: string;
+  /** Lines after the heading line up to the next level-two heading, joined with `\n`. */
   body: string;
 }
 
-/** Level-two (`##`) sections in document order. */
+/**
+ * Level-two (`##`) sections in document order. A body is the lines after its
+ * heading line up to the next level-two heading, joined with `\n` (line endings
+ * are normalized, so CRLF becomes LF). Preamble text and `###` or deeper
+ * headings are not sections; deeper headings remain in the body.
+ */
 export function sectionsOf(markdown: string): BriefSection[] {
   const sections: BriefSection[] = [];
   let current: { heading: string; lines: string[] } | null = null;
