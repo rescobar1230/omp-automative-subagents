@@ -309,24 +309,33 @@ function moveToBriefing(coordinationDir: string, chain: string, now: number): vo
 
 /**
  * `launchModel` over the session branch. An unreadable branch must not block a
- * succession: it launches on the current model, with one diagnostic that never
- * quotes the branch.
+ * succession. The guard covers `getBranch()` throwing or returning a non-array,
+ * and `launchModel` throwing on a malformed entry: the launch then uses the
+ * current model and writes one diagnostic. Its reason is the thrown error's
+ * message, or a fixed text for a thrown value with no string form. No branch
+ * entry is serialized into it, but what a host error message contains is not
+ * checked.
  */
 function successorLaunchModel(
   ctx: ExtensionContext,
   current: { provider: string; id: string },
 ): { provider: string; id: string } {
-  let branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
   try {
-    branch = ctx.sessionManager.getBranch();
+    const branch = ctx.sessionManager.getBranch();
     if (!Array.isArray(branch)) throw new Error("getBranch() returned a non-array");
+    return launchModel(current, branch);
   } catch (error) {
+    let reason: string;
+    try {
+      reason = String(errorMessage(error)).replace(/[\r\n]+/g, " ");
+    } catch {
+      reason = "the thrown value has no string form";
+    }
     console.error(
-      `[omp-automative-subagents] succession launch could not read the session branch (${errorMessage(error).replace(/[\r\n]+/g, " ")}); launching on the current model`,
+      `[omp-automative-subagents] succession launch could not read the session branch (${reason}); launching on the current model`,
     );
     return current;
   }
-  return launchModel(current, branch);
 }
 
 /**

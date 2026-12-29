@@ -112,8 +112,8 @@ export interface FakeSession {
   setCurrentModel(model: { provider: string; id: string } | undefined): void;
   /** Set what `ctx.sessionManager.getBranch()` returns (empty by default). */
   setBranch(entries: readonly { type: string; [key: string]: unknown }[]): void;
-  /** Make `getBranch()` throw or return a non-array, as a broken host would; `undefined` clears it. */
-  setBranchFailure(failure: { throws: string } | { returns: unknown } | undefined): void;
+  /** Make `getBranch()` throw or return a non-array, as a broken host would; `undefined` clears it. A string is thrown as an `Error` message, any other value as it is. */
+  setBranchFailure(failure: { throws: unknown } | { returns: unknown } | undefined): void;
   fire<K extends ExtensionEventName>(event: K, payload: ExtensionEvents[K]): Promise<ExtensionEventResults[K]>;
   /** Register an extra handler on this session, as another extension would. */
   addHandler<K extends ExtensionEventName>(event: K, handler: ExtensionHandler<K>): void;
@@ -233,7 +233,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let thinkingLevel: string | undefined;
     let currentModel: { provider: string; id: string } | undefined;
     let branch: readonly { type: string; [key: string]: unknown }[] = [];
-    let branchFailure: { throws: string } | { returns: unknown } | undefined;
+    let branchFailure: { throws: unknown } | { returns: unknown } | undefined;
     let contextUsage: ContextUsage | undefined;
     let contextUsageError: string | null = null;
     // Default streaming (`isIdle()` false): existing tests never backdate an
@@ -258,7 +258,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         getSessionFile: () => sessionFile,
         getBranch() {
           if (!branchFailure) return branch;
-          if ("throws" in branchFailure) throw new Error(branchFailure.throws);
+          if ("throws" in branchFailure) {
+            throw typeof branchFailure.throws === "string" ? new Error(branchFailure.throws) : branchFailure.throws;
+          }
           return branchFailure.returns as typeof branch;
         },
       },
