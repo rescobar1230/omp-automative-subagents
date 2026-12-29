@@ -13,6 +13,7 @@
  */
 import { resolve } from "node:path";
 
+import { type BranchEntry, refusalFallback } from "../core/refusal-state.ts";
 import type { SuccessionForm } from "../core/succession.ts";
 
 /**
@@ -38,6 +39,21 @@ export function launchThinking(thinking: string | undefined, versionOutput: stri
   const [major, minor] = [Number(match[1]), Number(match[2])];
   const [needMajor, needMinor] = PERSISTENT_THINKING_SINCE;
   return major > needMajor || (major === needMajor && minor >= needMinor) ? thinking : "high";
+}
+
+/**
+ * The model the successor starts on. A session on its 5.5 model because a 5.6
+ * model refused hands back to that 5.6 model; every other session keeps the
+ * current model. The current-model check covers a model change the branch does
+ * not show yet.
+ */
+export function launchModel(
+  current: { provider: string; id: string },
+  branch: readonly BranchEntry[],
+): { provider: string; id: string } {
+  const fallback = refusalFallback(branch);
+  if (!fallback || current.provider !== "claude-code" || current.id !== fallback.to) return current;
+  return { provider: "claude-code", id: fallback.from };
 }
 
 /**

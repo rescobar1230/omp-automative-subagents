@@ -67,7 +67,7 @@ import type { ExtensionContext } from "./host.ts";
 import { supervisedImplementations, successionOwedOutcome } from "./registry.ts";
 import { errorMessage } from "./results.ts";
 import { evaluateQuietPoint, QUIET_REASON_TURN_NOT_ENDED } from "./succession-quiet.ts";
-import { cliExtensionPaths, firstPrompt, launchThinking, splitWindowArgs } from "./succession-launch.ts";
+import { cliExtensionPaths, firstPrompt, launchModel, launchThinking, splitWindowArgs } from "./succession-launch.ts";
 import {
   briefPath,
   checkBrief,
@@ -308,6 +308,28 @@ function moveToBriefing(coordinationDir: string, chain: string, now: number): vo
 }
 
 /**
+ * `launchModel` over the session branch. An unreadable branch must not block a
+ * succession: it launches on the current model, with one diagnostic that never
+ * quotes the branch.
+ */
+function successorLaunchModel(
+  ctx: ExtensionContext,
+  current: { provider: string; id: string },
+): { provider: string; id: string } {
+  let branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
+  try {
+    branch = ctx.sessionManager.getBranch();
+    if (!Array.isArray(branch)) throw new Error("getBranch() returned a non-array");
+  } catch (error) {
+    console.error(
+      `[omp-automative-subagents] succession launch could not read the session branch (${errorMessage(error).replace(/[\r\n]+/g, " ")}); launching on the current model`,
+    );
+    return current;
+  }
+  return launchModel(current, branch);
+}
+
+/**
  * Briefing → launching: check the launch preconditions, issue the token and
  * open the fresh supervisor's tmux pane. The order is load-bearing: no token is
  * issued unless tmux and a model exist, and the token, `launchedAt` and the
@@ -345,6 +367,7 @@ function launchSuccessor(
     );
     return;
   }
+  const successorModel = successorLaunchModel(ctx, model);
   const issued = issueSuccessionToken({
     coordinationDir: runtime.coordinationDir,
     chain,
@@ -360,7 +383,7 @@ function launchSuccessor(
       pane,
       cwd: ctx.cwd,
       env: process.env,
-      model,
+      model: successorModel,
       thinking,
       extensions: cliExtensionPaths(process.argv, ctx.cwd),
       firstPrompt: firstPrompt({

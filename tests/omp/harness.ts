@@ -110,6 +110,10 @@ export interface FakeSession {
   setThinkingLevel(level: string | undefined): void;
   /** Set what `ctx.models.current()` returns (undefined by default). */
   setCurrentModel(model: { provider: string; id: string } | undefined): void;
+  /** Set what `ctx.sessionManager.getBranch()` returns (empty by default). */
+  setBranch(entries: readonly { type: string; [key: string]: unknown }[]): void;
+  /** Make `getBranch()` throw or return a non-array, as a broken host would; `undefined` clears it. */
+  setBranchFailure(failure: { throws: string } | { returns: unknown } | undefined): void;
   fire<K extends ExtensionEventName>(event: K, payload: ExtensionEvents[K]): Promise<ExtensionEventResults[K]>;
   /** Register an extra handler on this session, as another extension would. */
   addHandler<K extends ExtensionEventName>(event: K, handler: ExtensionHandler<K>): void;
@@ -228,6 +232,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const commands = new Map<string, CommandSpec>();
     let thinkingLevel: string | undefined;
     let currentModel: { provider: string; id: string } | undefined;
+    let branch: readonly { type: string; [key: string]: unknown }[] = [];
+    let branchFailure: { throws: string } | { returns: unknown } | undefined;
     let contextUsage: ContextUsage | undefined;
     let contextUsageError: string | null = null;
     // Default streaming (`isIdle()` false): existing tests never backdate an
@@ -250,6 +256,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       sessionManager: {
         getSessionId: () => options.id,
         getSessionFile: () => sessionFile,
+        getBranch() {
+          if (!branchFailure) return branch;
+          if ("throws" in branchFailure) throw new Error(branchFailure.throws);
+          return branchFailure.returns as typeof branch;
+        },
       },
       models: { current: () => currentModel },
       ui: {
@@ -362,6 +373,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       },
       setCurrentModel(model) {
         currentModel = model;
+      },
+      setBranch(entries) {
+        branch = entries;
+      },
+      setBranchFailure(failure) {
+        branchFailure = failure;
       },
       fire,
       addHandler: (event, handler) => pi.on(event, handler),

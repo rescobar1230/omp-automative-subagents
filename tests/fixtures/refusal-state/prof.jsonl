@@ -1,0 +1,8 @@
+{"type":"model_change","id":"a6034c7b","parentId":null,"model":"claude-code/claude-opus-5-6"}
+{"type":"thinking_level_change","id":"9bd678b6","parentId":"a6034c7b"}
+{"type":"custom","id":"de25486f","parentId":"9bd678b6","customType":"session_activation"}
+{"type":"custom","id":"11f42627","parentId":"de25486f","customType":"date-cwd-reminder"}
+{"type":"custom","id":"ed6fda8d","parentId":"11f42627","customType":"committed-head"}
+{"type":"message","id":"436612f2","parentId":"ed6fda8d","message":{"role":"user"}}
+{"type":"message","id":"ccc49bb0","parentId":"436612f2","message":{"role":"assistant","model":"claude-opus-5-6","stopReason":"stop"}}
+{"type":"custom","id":"161c12bb","parentId":"ccc49bb0","customType":"session_exit"}

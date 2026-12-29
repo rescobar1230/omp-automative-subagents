@@ -41,6 +41,11 @@ export interface SessionManagerView {
   getSessionId(): string;
   /** Absent for sessions that are not persisted (e.g. `--no-session`). */
   getSessionFile(): string | undefined;
+  /**
+   * Entries of the current session branch, root to leaf (omp://session.md, "Context
+   * Reconstruction"; omp://extensions.md "Handler context").
+   */
+  getBranch(): readonly { type: string; [key: string]: unknown }[];
 }
 
 /** Opaque managed-timer handle (`ctx.setInterval` result). */
