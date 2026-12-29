@@ -214,7 +214,7 @@ async function productionTurn(
   const ctx: ExtensionContext = {
     cwd: root,
     agent: { kind: "sub", id: "Orch", name: agentName, depth: 1 },
-    sessionManager: { getSessionId: () => "Orch", getSessionFile: () => sessionFile },
+    sessionManager: { getSessionId: () => "Orch", getSessionFile: () => sessionFile, getBranch: () => [] },
     models: { current: () => undefined },
     ui: { notify() {} },
     getContextUsage: () => usage(tokens),

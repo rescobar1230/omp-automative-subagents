@@ -1,0 +1,7 @@
+{"type":"model_change","model":"claude-code/claude-opus-5-6"}
+{"type":"thinking_level_change"}
+{"type":"custom","customType":"session_activation"}
+{"type":"custom","customType":"date-cwd-reminder"}
+{"type":"custom","customType":"committed-head"}
+{"type":"message","message":{"role":"user"}}
+{"type":"custom","customType":"provider_refusal","data":{"stopType":"refusal","model":"claude-opus-5-6"}}

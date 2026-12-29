@@ -1,0 +1,13 @@
+{"type":"model_change","id":"fe72a1d5","parentId":null,"model":"claude-code/claude-sonnet-5-6"}
+{"type":"thinking_level_change","id":"79f28df2","parentId":"fe72a1d5"}
+{"type":"custom","id":"44efc0b8","parentId":"79f28df2","customType":"session_activation"}
+{"type":"custom","id":"6921bff2","parentId":"44efc0b8","customType":"date-cwd-reminder","data":{}}
+{"type":"custom","id":"94279c6c","parentId":"6921bff2","customType":"committed-head","data":{}}
+{"type":"message","id":"3817ee57","parentId":"94279c6c","message":{"role":"user"}}
+{"type":"custom","id":"ead7fbf8","parentId":"3817ee57","customType":"provider_refusal","data":{"stopType":"refusal","model":"claude-sonnet-5-6","provider":"claude-code"}}
+{"type":"model_change","id":"0632f0f3","parentId":"ead7fbf8","model":"claude-code/claude-sonnet-5-5","role":"fallback","fallback":{"from":"claude-code/claude-sonnet-5-6:medium"}}
+{"type":"message","id":"384e10c0","parentId":"0632f0f3","message":{"role":"assistant","model":"claude-sonnet-5-6","provider":"claude-code","stopReason":"error","stopDetails":{"type":"refusal"}}}
+{"type":"custom","id":"e36c9b2d","parentId":"384e10c0","customType":"committed-head","data":{}}
+{"type":"custom","id":"8a5dc79a","parentId":"e36c9b2d","customType":"provider_refusal","data":{"stopType":"refusal","model":"claude-sonnet-5-5","provider":"claude-code"}}
+{"type":"message","id":"a714fa12","parentId":"8a5dc79a","message":{"role":"assistant","model":"claude-sonnet-5-5","provider":"claude-code","stopReason":"error","stopDetails":{"type":"refusal"}}}
+{"type":"custom","id":"4c97b67f","parentId":"a714fa12","customType":"session_exit","data":{}}

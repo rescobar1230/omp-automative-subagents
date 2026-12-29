@@ -1,0 +1,8 @@
+{"type":"custom","id":"b65746fe","parentId":null,"customType":"session_activation"}
+{"type":"thinking_level_change","id":"8d93cfb6","parentId":"b65746fe"}
+{"type":"service_tier_change","id":"cb5355db","parentId":"8d93cfb6"}
+{"type":"custom","id":"62ea1452","parentId":"cb5355db","customType":"date-cwd-reminder"}
+{"type":"custom","id":"c0cfa596","parentId":"62ea1452","customType":"committed-head"}
+{"type":"message","id":"d67583d1","parentId":"c0cfa596","message":{"role":"user"}}
+{"type":"message","id":"bd29a416","parentId":"d67583d1","message":{"role":"assistant","model":"claude-opus-5-5","stopReason":"stop"}}
+{"type":"custom","id":"2939278a","parentId":"bd29a416","customType":"session_exit"}
