@@ -322,7 +322,7 @@ function successorLaunchModel(
     if (!Array.isArray(branch)) throw new Error("getBranch() returned a non-array");
   } catch (error) {
     console.error(
-      `[omp-automative-subagents] succession launch could not read the session branch (${errorMessage(error)}); launching on the current model`,
+      `[omp-automative-subagents] succession launch could not read the session branch (${errorMessage(error).replace(/[\r\n]+/g, " ")}); launching on the current model`,
     );
     return current;
   }

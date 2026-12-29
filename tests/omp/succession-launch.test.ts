@@ -1267,6 +1267,11 @@ describe("the successor launch model after a refusal fallback", () => {
 
   for (const { name, failure, reason } of [
     { name: "a throwing getBranch", failure: { throws: "branch unavailable" }, reason: "branch unavailable" },
+    {
+      name: "a getBranch error spanning lines",
+      failure: { throws: "branch unavailable\r\nretry later" },
+      reason: "branch unavailable retry later",
+    },
     { name: "a non-array getBranch", failure: { returns: { entries: [] } }, reason: "getBranch() returned a non-array" },
   ]) {
     test(`${name} launches on the current model with one diagnostic (story 8)`, async (t) => {
