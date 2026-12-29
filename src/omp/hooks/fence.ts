@@ -13,14 +13,14 @@ import {
 import { findChainForSession, readSuccessionRecord, type SuccessionState } from "../../core/succession.ts";
 import { hasOpenUnspawnedReservation } from "../actions/establish.ts";
 import type { Runtime } from "../extension.ts";
-import type { BlockResult, ExtensionContext, JsonSchema, ToolCallEvent } from "../host.ts";
+import type { BlockResult, ExtensionContext, ToolCallEvent } from "../host.ts";
 import { findCallerImplementation, findCommittedLaunch, supervisedImplementations } from "../registry.ts";
 import { block, errorMessage } from "../results.ts";
 import { pendingStopDelivery } from "../stop-message.ts";
-import { SUBAGENT_ADOPT_PARAMETERS, SUBAGENT_HANDOVER_PARAMETERS, SUBAGENT_READY_PARAMETERS } from "../schema.ts";
 import { briefPath, findBoundScribe, type BriefingRecord } from "../succession-brief.ts";
 import type { HookHandler } from "./index.ts";
 import { noteRelayClaim } from "./relay-result.ts";
+import { bashToolCommand } from "./tool-command.ts";
 
 /** omp read-only tools, mapped onto the core's pi name `read` (invariant 5). */
 const OMP_READ_ONLY_TOOLS: Record<string, true> = { read: true, grep: true, glob: true, wait: true };
@@ -37,36 +37,10 @@ const AGENT_TARGET = /^agent:\/\/([^/?#]+)$/;
 const PROC_KILL_TARGET = /^proc:\/\/([^/?#]+)\/kill$/;
 
 /**
- * Extension tools omp also runs as bash tool commands, either as
- * `<tool> -j '<json>'` or with positionals and `--kebab-case value` flags.
- * `positionals` lists the parameters in the order of the tool's `--help` Usage
- * line.
- */
-const BASH_TOOL_COMMANDS: Record<string, { parameters: JsonSchema; positionals: readonly string[] }> = {
-  subagent_handover: { parameters: SUBAGENT_HANDOVER_PARAMETERS, positionals: ["action"] },
-  subagent_ready: { parameters: SUBAGENT_READY_PARAMETERS, positionals: ["handover_id", "generation", "checkpoint"] },
-  subagent_adopt: { parameters: SUBAGENT_ADOPT_PARAMETERS, positionals: ["token"] },
-};
-
-/**
- * Exactly one bash tool command with one single-quoted JSON argument, so the
- * shell expands nothing. Chaining, redirects, substitutions, newlines and extra
- * words fail to match.
- */
-const BASH_TOOL_COMMAND = /^\s*([a-z_]+)\s+(?:-j|--json)\s+'([^']*)'\s*$/;
-
-/**
- * One word of the flag form: single-quoted, or bare from characters the shell
- * never expands. A word must end at a blank or at the end, so anything else
- * (double quotes, `$`, operators, globs, an unquoted newline) stops the scan.
- */
-const BASH_WORD = /[ \t]*(?:'([^']*)'|([A-Za-z0-9._:/@%+=,-]+))(?=[ \t]|$)[ \t]*/y;
-
-/**
  * The call the fence decides on. A bash command that is exactly one extension
- * tool command, in JSON or flag form, is a call of that tool with its
- * arguments as input; any other call, including a command that mixes `-j` with
- * flags, is itself. (`write xd://<tool>` devices ended in omp 19.1.0, so
+ * tool command (`bashToolCommand`) is a call of that tool with the arguments
+ * omp would bind as input; any other call is itself, as is a `bash` call with
+ * `pty: true` or a service `name`, where omp refuses tool commands. (`write xd://<tool>` devices ended in omp 19.1.0, so
  * neither supported omp has them.)
  */
 interface EffectiveCall {
@@ -74,74 +48,11 @@ interface EffectiveCall {
   input: Record<string, unknown>;
 }
 
-function parseObject(text: string): Record<string, unknown> | null {
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
-  } catch {}
-  return null;
-}
-
-/** The words of `command` as the shell would pass them, or null when it could do anything more than that. */
-function bashWords(command: string): { text: string; quoted: boolean }[] | null {
-  const words: { text: string; quoted: boolean }[] = [];
-  BASH_WORD.lastIndex = 0;
-  while (BASH_WORD.lastIndex < command.length) {
-    const match = BASH_WORD.exec(command);
-    if (!match) return null;
-    words.push({ text: match[1] ?? match[2], quoted: match[1] !== undefined });
-  }
-  return words;
-}
-
-/**
- * The flag form. Positionals lead and are either all of the tool's or none;
- * flags name string or number parameters, each with one value, none twice.
- * Values omp could read as something else (`@FILE`, `-`, `--…`) are refused.
- */
-function flagCommand(command: string): EffectiveCall | undefined {
-  const words = bashWords(command);
-  const name = words?.[0];
-  if (!words || !name || name.quoted || !Object.hasOwn(BASH_TOOL_COMMANDS, name.text)) return undefined;
-  const { parameters, positionals } = BASH_TOOL_COMMANDS[name.text];
-  const properties = parameters.properties as Record<string, JsonSchema>;
-  const input: Record<string, unknown> = {};
-  const assign = (key: string, value: string): boolean => {
-    if (!Object.hasOwn(properties, key) || Object.hasOwn(input, key)) return false;
-    const { type } = properties[key];
-    if (type !== "string" && type !== "number") return false;
-    if (value === "-" || value.startsWith("--") || value.startsWith("@")) return false;
-    input[key] = type === "number" && /^\d+$/.test(value) ? Number(value) : value;
-    return true;
-  };
-  let next = 1;
-  for (; next < words.length && !words[next].text.startsWith("-"); next += 1) {
-    const key = positionals[next - 1];
-    if (key === undefined || !assign(key, words[next].text)) return undefined;
-  }
-  if (next !== 1 && next !== positionals.length + 1) return undefined;
-  for (; next < words.length; next += 2) {
-    const flag = words[next];
-    const value = words[next + 1];
-    if (flag.quoted || !/^--[a-z]+(-[a-z]+)*$/.test(flag.text) || !value) return undefined;
-    if (!value.quoted && value.text.startsWith("-")) return undefined;
-    if (!assign(flag.text.slice(2).replaceAll("-", "_"), value.text)) return undefined;
-  }
-  return { toolName: name.text, input };
-}
-
-function bashToolCommand(command: unknown): EffectiveCall | undefined {
-  if (typeof command !== "string") return undefined;
-  const match = BASH_TOOL_COMMAND.exec(command);
-  if (!match) return flagCommand(command);
-  if (!Object.hasOwn(BASH_TOOL_COMMANDS, match[1])) return undefined;
-  const input = parseObject(match[2]);
-  return input ? { toolName: match[1], input } : undefined;
-}
-
 function effectiveCall(event: ToolCallEvent): EffectiveCall {
-  if (event.toolName === "bash") {
-    return bashToolCommand(event.input.command) ?? { toolName: "bash", input: event.input };
+  const { command, pty, name } = event.input;
+  // omp's condition: `pty === true`, or a `name` that is not blank.
+  if (event.toolName === "bash" && pty !== true && !(typeof name === "string" && name.trim())) {
+    return bashToolCommand(command) ?? { toolName: "bash", input: event.input };
   }
   return { toolName: event.toolName, input: event.input };
 }
