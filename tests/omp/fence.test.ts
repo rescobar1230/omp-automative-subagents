@@ -265,6 +265,107 @@ describe("owner fence without a stop", () => {
   });
 });
 
+describe("flag-form bash tool commands (issue 121)", () => {
+  let h: Harness;
+  let main: FakeSession;
+  let owner: FakeSession;
+  const ready = "subagent_ready --handover-id h --generation 1 --checkpoint '# state\nnext: `x` $y; done' --summary s --pending-work none";
+  const status = `subagent_handover status --implementation ${IMPL}`;
+
+  beforeEach(async () => {
+    h = await createHarness();
+    main = await h.addSession({ id: "main", kind: "main" });
+    owner = await h.addSession({ id: "Orch", kind: "sub", parent: main });
+    establish(h, main, owner);
+  });
+  afterEach(() => h.dispose());
+
+  const fences: Array<[string, () => void]> = [
+    ["under a durable stop", () => stop(h, main)],
+    [
+      "under a prepared handover",
+      () =>
+        beginHandover({
+          coordinationDir: h.coordinationDir,
+          implementationId: IMPL,
+          supervisorSessionId: main.sessionId,
+          isSubagentProcess: false,
+        }),
+    ],
+  ];
+
+  for (const [label, fenceOwner] of fences) {
+    test(`${label}, subagent_ready and exact-owner status pass`, async () => {
+      fenceOwner();
+      for (const command of [
+        ready,
+        "subagent_ready h 1 '# state'",
+        "subagent_ready h 1 x --summary s",
+        status,
+        `subagent_handover --action status --implementation '${IMPL}'`,
+      ]) {
+        assert.equal(await call(owner, "bash", { command }), undefined, command);
+      }
+    });
+
+    test(`${label}, too many or too few positionals stay a bash call`, async () => {
+      fenceOwner();
+      for (const command of [
+        "subagent_ready h 1 x extra",
+        "subagent_ready h 1",
+        "subagent_ready h --generation 1 --checkpoint x",
+        "subagent_adopt abc-123 extra",
+        `subagent_handover status ${IMPL}`,
+        "subagent_adopt @token.json",
+        "subagent_adopt '@token.json'",
+      ]) {
+        assert.equal((await call(owner, "bash", { command }))?.block, true, command);
+      }
+    });
+
+    test(`${label}, a mutating or unrecognised flag-form command stays blocked`, async () => {
+      fenceOwner();
+      for (const command of [
+        `subagent_handover record --implementation ${IMPL}`,
+        `subagent_handover --action record --implementation ${IMPL}`,
+        `subagent_handover status --action record --implementation ${IMPL}`,
+        `${status} --implementation ${IMPL}`,
+        `${status}; touch x`,
+        `${status} && touch x`,
+        `${status} | tee x`,
+        `${status} > x`,
+        `${status} < x`,
+        `${status} &`,
+        `${status}\ntouch x`,
+        `touch x; ${status}`,
+        `(${status})`,
+        `subagent_handover status --implementation "${IMPL}"`,
+        `subagent_handover status --implementation $IMPL`,
+        `${status} --reason $(touch x)`,
+        `${status} --reason \`touch x\``,
+        `${status} --reason a\\ b`,
+        `${status} --reason *`,
+        `${status} --reason ~`,
+        `${status} --reason {a,b}`,
+        `${status} --reason 'a'$HOME`,
+        `${status} --reason @notes.json`,
+        `${status} --reason '--action=record'`,
+        `${status} @args.json`,
+        `${status} -`,
+        `${status} --reason`,
+        `${status} --confirm record`,
+        `${status} extra`,
+        `${status} -j '{"action":"record"}'`,
+        `subagent_ready --handover-id h --generation 1 --checkpoint x > x`,
+        `subagent_ready --handover-id h --generation 1 --checkpoint "$(touch x)"`,
+      ]) {
+        const result = await call(owner, "bash", { command });
+        assert.equal(result?.block, true, command);
+      }
+    });
+  }
+});
+
 describe("owner fence before mandate reconciliation", () => {
   let h: Harness;
   let main: FakeSession;
@@ -303,6 +404,19 @@ describe("owner fence before mandate reconciliation", () => {
     const reconcile = { action: "reconcile", implementation: IMPL, expected_revision: 1, expected_digest: digest };
     assert.equal(await call(owner, "bash", bashCommand("subagent_handover", reconcile)), undefined);
     assert.equal(await call(owner, "bash", { command: `subagent_handover --json '${JSON.stringify(reconcile)}'` }), undefined);
+  });
+
+  test("the exact owner can reconcile with flags", async () => {
+    for (const command of [
+      `subagent_handover reconcile --implementation ${IMPL} --expected-revision 1 --expected-digest ${digest}`,
+      `subagent_handover --action reconcile --implementation ${IMPL} --expected-revision 1 --expected-digest '${digest}'`,
+    ]) {
+      assert.equal(await call(owner, "bash", { command }), undefined, command);
+    }
+    const widened = await call(owner, "bash", {
+      command: `subagent_handover reconcile --implementation ${IMPL} --expected-revision 1 --expected-digest ${digest} --scope widen`,
+    });
+    assert.equal(widened?.block, true);
   });
 
   test("ordinary bash stays fenced until reconciliation", async () => {
