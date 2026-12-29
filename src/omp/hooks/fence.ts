@@ -39,7 +39,8 @@ const PROC_KILL_TARGET = /^proc:\/\/([^/?#]+)\/kill$/;
 /**
  * The call the fence decides on. A bash command that is exactly one extension
  * tool command (`bashToolCommand`) is a call of that tool with the arguments
- * omp would bind as input; any other call is itself. (`write xd://<tool>` devices ended in omp 19.1.0, so
+ * omp would bind as input; any other call is itself, as is a `bash` call with
+ * `pty: true` or a service `name`, where omp refuses tool commands. (`write xd://<tool>` devices ended in omp 19.1.0, so
  * neither supported omp has them.)
  */
 interface EffectiveCall {
@@ -48,8 +49,10 @@ interface EffectiveCall {
 }
 
 function effectiveCall(event: ToolCallEvent): EffectiveCall {
-  if (event.toolName === "bash") {
-    return bashToolCommand(event.input.command) ?? { toolName: "bash", input: event.input };
+  const { command, pty, name } = event.input;
+  // omp's condition: `pty === true`, or a `name` that is not blank.
+  if (event.toolName === "bash" && pty !== true && !(typeof name === "string" && name.trim())) {
+    return bashToolCommand(command) ?? { toolName: "bash", input: event.input };
   }
   return { toolName: event.toolName, input: event.input };
 }

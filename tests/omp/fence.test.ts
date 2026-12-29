@@ -128,6 +128,18 @@ function disposition(h: Harness, workerId: string, runId: string) {
   return current(h).shutdown?.workers.find((entry) => entry.workerId === workerId && entry.runId === runId);
 }
 
+/** `command` chained, redirected, grouped or widened by something bash would expand. */
+function shellActiveTwins(command: string): string[] {
+  return [
+    ...["; touch x", " && touch x", " | tee x", " > x", " < x", " &", "\ntouch x", " # x"].map((tail) => command + tail),
+    ...["$HOME", "$(touch x)", "`touch x`", "a\\ b", "*", "~", "{a,b}", "'a'$HOME", '"$(touch x)"', '"$HOME"', '"a!b"', '"a'].map(
+      (value) => `${command} --reason ${value}`,
+    ),
+    `touch x; ${command}`,
+    `(${command})`,
+  ];
+}
+
 /** omp runs extension tools as bash tool commands: `<tool> -j '<json>'`. */
 function bashCommand(tool: string, args: unknown) {
   return { command: `${tool} -j '${JSON.stringify(args)}'` };
@@ -192,19 +204,9 @@ describe("owner fence under a durable stop (hand 3992, tool_call part)", () => {
   });
 
   test("a bash command that chains anything onto a tool command stays a bash call", async () => {
-    const status = bashCommand("subagent_handover", { action: "status", implementation: IMPL }).command;
-    const control = `subagent_handover status --implementation ${IMPL}`;
-    assert.equal(await call(owner, "bash", { command: control }), undefined, control);
-    for (const command of [
-      `${status}; touch x`,
-      `${status} && touch x`,
-      `${status} | tee x`,
-      `${status} > x`,
-      `${status}\ntouch x`,
-      `touch x; ${status}`,
-      `subagent_handover -j "$(touch x)"`,
-      `subagent_handover -j '{"action":"status","implementation":"${IMPL}"}' extra`,
-    ]) {
+    const mixed = `subagent_handover status -j "{}" --implementation=${IMPL}`;
+    assert.equal(await call(owner, "bash", { command: mixed }), undefined, mixed);
+    for (const command of [...shellActiveTwins(mixed), `subagent_handover -j "$(touch x)" status --implementation=${IMPL}`]) {
       const result = await call(owner, "bash", { command });
       assert.equal(result?.block, true, command);
     }
@@ -348,23 +350,54 @@ describe("flag-form bash tool commands (issue 121)", () => {
         `subagent_handover "status" --implementation="${IMPL}" --reason "a; b | c > d * ~ {e,f}\nnext"`,
       ]);
       await blocked([
-        `${status} --reason "$(touch x)"`,
-        `${status} --reason "$HOME"`,
-        `${status} --reason "\`touch x\`"`,
-        `${status} --reason "a\\"; touch x; "`,
-        `${status} --reason "a!b"`,
-        `${status} --reason "a`,
-        `${status}\r`,
-        `\n${status}`,
-        `${status}\n`,
-        `"subagent_handover" status --implementation ${IMPL}`,
-        `subagent_handover -j\n'{"action":"status","implementation":"${IMPL}"}'`,
+        `subagent_handover status --implementation "${IMPL}" --reason "\`touch x\`"`,
+        `subagent_handover status --implementation "${IMPL}" --reason "a\\"; touch x; "`,
+        `subagent_handover status --implementation "${IMPL}"\r`,
+        `\nsubagent_handover status --implementation "${IMPL}"`,
+        `subagent_handover status --implementation "${IMPL}"\n`,
+        `"subagent_handover" status --implementation "${IMPL}"`,
+        `subagent_handover -j\n'{"action":"status"}' --implementation "${IMPL}"`,
       ]);
+    });
+
+    test(`${label}, shell-active twins of accepted commands stay bash calls`, async () => {
+      fenceOwner();
+      for (const command of [
+        `subagent_handover status --implementation "${IMPL}"`,
+        `subagent_handover status --implementation=${IMPL}`,
+        `subagent_handover status -j '{"reason":"r"}' --implementation ${IMPL}`,
+        "subagent_ready h --generation=1 --checkpoint x",
+      ]) {
+        await passes([command]);
+        await blocked(shellActiveTwins(command));
+      }
+    });
+
+    test(`${label}, a root __parseError marker takes no exception`, async () => {
+      fenceOwner();
+      const mixed = `subagent_handover status --implementation ${IMPL} -j`;
+      await passes([`${mixed} '{"reason":"x"}'`]);
+      await blocked([
+        `${mixed} '{"__parseError":"x"}'`,
+        `${mixed} '{"__parseError":null}'`,
+        `subagent_ready h 1 x -j '{"__parseError":""}'`,
+      ]);
+    });
+
+    test(`${label}, a bash call in pty or service mode stays a bash call`, async () => {
+      fenceOwner();
+      const command = `subagent_handover status --implementation=${IMPL}`;
+      for (const input of [{ command }, { command, pty: false }, { command, name: "" }, { command, name: "  " }]) {
+        assert.equal(await call(owner, "bash", input), undefined, JSON.stringify(input));
+      }
+      for (const input of [{ command, pty: true }, { command, name: "svc" }]) {
+        assert.equal((await call(owner, "bash", input))?.block, true, JSON.stringify(input));
+      }
     });
 
     test(`${label}, a command omp would not dispatch takes no exception`, async () => {
       fenceOwner();
-      await passes([ready, status]);
+      await passes(["subagent_ready h --generation=1 --checkpoint x", `subagent_handover status --implementation="${IMPL}"`]);
       await blocked([
         "subagent_ready",
         "subagent_ready h 1",
@@ -403,7 +436,7 @@ describe("flag-form bash tool commands (issue 121)", () => {
 
     test(`${label}, a mutating or shell-active flag-form command stays blocked`, async () => {
       fenceOwner();
-      await passes([ready, status]);
+      await passes(["subagent_ready h --generation=1 --checkpoint x", `subagent_handover status --implementation="${IMPL}"`]);
       await blocked([
         `subagent_handover record --implementation ${IMPL}`,
         `subagent_handover --action record --implementation ${IMPL}`,
@@ -480,6 +513,9 @@ describe("owner fence before mandate reconciliation", () => {
     ]) {
       assert.equal(await call(owner, "bash", { command }), undefined, command);
     }
+    const inline = `subagent_handover reconcile --implementation=${IMPL} --expected-revision=1 --expected-digest=${digest}`;
+    assert.equal(await call(owner, "bash", { command: inline }), undefined, inline);
+    assert.equal((await call(owner, "bash", { command: `${inline} --scope=widen` }))?.block, true);
     const widened = await call(owner, "bash", {
       command: `subagent_handover reconcile --implementation ${IMPL} --expected-revision 1 --expected-digest ${digest} --scope widen`,
     });
@@ -512,7 +548,8 @@ describe("owner fence before mandate reconciliation", () => {
 
   test("a -j key omp would rename or rebuild takes no exception", async () => {
     const status = `subagent_handover status --implementation ${IMPL}`;
-    assert.equal(await call(owner, "bash", { command: status }), undefined);
+    const mixed = `${status} -j '{"reason":"x"}'`;
+    assert.equal(await call(owner, "bash", { command: mixed }), undefined, mixed);
     for (const json of ['{"\\"action\\"":"record"}', '{"candidates[0].ref":"r"}']) {
       const command = `${status} -j '${json}'`;
       assert.equal((await call(owner, "bash", { command }))?.block, true, command);
@@ -541,6 +578,9 @@ describe("owner fence before mandate reconciliation", () => {
   });
 
   test("reconcile with extra scope keys through bash does not take the exception", async () => {
+    const mixed = `subagent_handover reconcile --implementation ${IMPL} -j '{"expected_revision":1,"expected_digest":"${digest}"}'`;
+    assert.equal(await call(owner, "bash", { command: mixed }), undefined, mixed);
+    assert.equal((await call(owner, "bash", { command: `${mixed} -j '{"scope":"widen"}'` }))?.block, true);
     const result = await call(
       owner,
       "bash",

@@ -9,7 +9,8 @@
  * not in the command), any expansion, escape or `!` inside double quotes, an
  * unquoted newline or carriage return, a quoted command name, arguments omp
  * would rewrite by key (see `rewrittenByKey`), and values it would have to
- * repair to fit the schema, other than the two repairs in `settle`.
+ * repair to fit the schema, other than the two repairs in `settle`. Enum values
+ * are matched exactly, although omp trims whitespace around them.
  */
 import type { JsonSchema } from "../host.ts";
 import { SUBAGENT_ADOPT_PARAMETERS, SUBAGENT_HANDOVER_PARAMETERS, SUBAGENT_READY_PARAMETERS } from "../schema.ts";
@@ -296,11 +297,13 @@ export function bashToolCommand(command: unknown): { toolName: string; input: Js
   if (typeof command !== "string") return undefined;
   const words = bashWords(command);
   const name = words?.[0];
-  // The name must be written bare: the words alone do not show quoting.
+  // The words no longer show quoting, so the command text must begin with the
+  // name: a quote opening or splitting it is refused.
   if (!words || !name || !Object.hasOwn(TOOL_COMMANDS, name) || !command.trimStart().startsWith(name)) return undefined;
   const parameters = TOOL_COMMANDS[name];
   const input = bindArguments(parameters, words.slice(1));
-  if (!input || rewrittenByKey(input)) return undefined;
+  // omp rejects a payload carrying its own parse-failure marker before the schema check.
+  if (!input || Object.hasOwn(input, "__parseError") || rewrittenByKey(input)) return undefined;
   const settled = settle(parameters, input) as JsonObject | undefined;
   return settled && { toolName: name, input: settled };
 }
