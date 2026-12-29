@@ -10,7 +10,7 @@
  * command and the poll ticks, as the brief tests do.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 
@@ -248,6 +248,12 @@ async function plainReadyToLaunch(): Promise<PlainLaunchSetup> {
   await h.addSession({ id: "plain-main.Scribe", kind: "sub", parent: main, agentName: SCRIBE_AGENT });
   writeFileSync(briefPath(h.coordinationDir, chain, 1), sectionMarkdown(CHECKPOINT_BRIEF_SECTIONS));
   return { h, main, chain };
+}
+
+/** A branch real omp wrote, trimmed to the fields the refusal predicates read. */
+function fixtureBranch(path: string): { type: string; [key: string]: unknown }[] {
+  const url = new URL(`../fixtures/${path}.jsonl`, import.meta.url);
+  return readFileSync(url, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { type: string });
 }
 
 describe("the tmux environment gate (stories 29, 34)", () => {
@@ -1124,4 +1130,179 @@ describe("the plain-succession launch (stories 6, 11, 13)", () => {
     assert.equal(main.execCalls.length, 0);
     assert.equal(main.notifies.filter((notice) => notice.type === "error").length, 1);
   });
+});
+
+describe("the successor launch model after a refusal fallback", () => {
+  const OPUS_56 = "claude-code/claude-opus-5-6";
+  const OPUS_55 = "claude-code/claude-opus-5-5";
+  const SONNET_56 = "claude-code/claude-sonnet-5-6";
+  const opus55 = { provider: "claude-code", id: "claude-opus-5-5" };
+  const sonnet55 = { provider: "claude-code", id: "claude-sonnet-5-5" };
+
+  const refused = () => fixtureBranch("sessions/print-refusal-opus");
+
+  /** Drive the managed form to the launch and return the split-window argv. */
+  async function launchedArgs(
+    model: { provider: string; id: string },
+    arrange: (main: FakeSession) => void,
+    thinking?: string,
+  ): Promise<string[]> {
+    setTmuxEnv();
+    const { h, main, chain } = await readyToLaunch();
+    arrange(main);
+    launch(main, { model, thinking });
+    await flush();
+    assert.equal(recordOf(h, chain).succession?.state, "launching");
+    return main.execCalls[0]!.args;
+  }
+
+  const modelOf = (args: string[]) => args[args.indexOf("--model") + 1];
+
+  test("a successor of an omp fallback starts on the 5.6 model with the supervisor's thinking level (stories 1, 3, 7)", async () => {
+    const args = await launchedArgs(opus55, (main) => main.setBranch(refused()), "high");
+
+    assert.equal(modelOf(args), OPUS_56);
+    assert.equal(args[args.indexOf("--thinking") + 1], "high", "not the fallback's :medium suffix");
+  });
+
+  const cases: {
+    name: string;
+    branch: () => { type: string; [key: string]: unknown }[];
+    current: { provider: string; id: string };
+    expected: string;
+  }[] = [
+    {
+      name: "the Sonnet pair returns to 5.6 (story 4)",
+      branch: () => fixtureBranch("sessions/print-refusal-sonnet"),
+      current: sonnet55,
+      expected: SONNET_56,
+    },
+    {
+      name: "a provider extension switch on Opus returns to 5.6 (story 3)",
+      branch: () => fixtureBranch("sessions/rpc-visible-text-opus"),
+      current: opus55,
+      expected: OPUS_56,
+    },
+    {
+      name: "a provider extension switch on Sonnet returns to 5.6 (story 3)",
+      branch: () => fixtureBranch("sessions/rpc-visible-text-sonnet"),
+      current: sonnet55,
+      expected: SONNET_56,
+    },
+    {
+      name: "a double refusal on Opus launches on 5.6 (story 6)",
+      branch: () => fixtureBranch("sessions/print-double-refusal-opus"),
+      current: opus55,
+      expected: OPUS_56,
+    },
+    {
+      name: "a double refusal on Sonnet launches on 5.6 (story 6)",
+      branch: () => fixtureBranch("sessions/print-double-refusal-sonnet"),
+      current: sonnet55,
+      expected: SONNET_56,
+    },
+    {
+      name: "an outage switch to 5.5 is kept (story 5)",
+      branch: () => fixtureBranch("refusal-state/print-opus-529"),
+      current: opus55,
+      expected: OPUS_55,
+    },
+    {
+      name: "a session with no fallback keeps its model (story 5)",
+      branch: () => fixtureBranch("refusal-state/prof"),
+      current: { provider: "claude-code", id: "claude-opus-5-6" },
+      expected: OPUS_56,
+    },
+    {
+      name: "another claude-code model the branch does not show yet is kept (story 5)",
+      branch: refused,
+      current: { provider: "claude-code", id: "claude-fable-5" },
+      expected: "claude-code/claude-fable-5",
+    },
+    {
+      name: "another provider's model the branch does not show yet is kept (story 5)",
+      branch: refused,
+      current: { provider: "deepseek", id: "flash" },
+      expected: "deepseek/flash",
+    },
+    {
+      name: "the same model id on another provider is kept (story 5)",
+      branch: refused,
+      current: { provider: "anthropic", id: "claude-opus-5-5" },
+      expected: "anthropic/claude-opus-5-5",
+    },
+    {
+      name: "a 5.5 model the user chose is kept after it refuses (story 5)",
+      branch: () => [
+        { type: "model_change", id: "a", parentId: null, model: OPUS_55, role: "default" },
+        { type: "message", id: "b", parentId: "a", message: { role: "user" } },
+        {
+          type: "custom",
+          id: "c",
+          parentId: "b",
+          customType: "provider_refusal",
+          data: { stopType: "refusal", model: "claude-opus-5-5", provider: "claude-code" },
+        },
+      ],
+      current: opus55,
+      expected: OPUS_55,
+    },
+    {
+      name: "a model chosen after the fallback is kept (story 5)",
+      branch: () => [
+        ...fixtureBranch("sessions/rpc-visible-text-opus"),
+        { type: "model_change", id: "later", model: OPUS_55 },
+      ],
+      current: opus55,
+      expected: OPUS_55,
+    },
+  ];
+  for (const { name, branch, current, expected } of cases) {
+    test(name, async () => {
+      const args = await launchedArgs(current, (main) => main.setBranch(branch()));
+
+      assert.equal(modelOf(args), expected);
+    });
+  }
+
+  for (const { name, arrange, reason } of [
+    {
+      name: "a throwing getBranch",
+      arrange: (main: FakeSession) => main.setBranchFailure({ throws: "branch unavailable" }),
+      reason: "branch unavailable",
+    },
+    {
+      name: "a getBranch error spanning lines",
+      arrange: (main: FakeSession) => main.setBranchFailure({ throws: "branch unavailable\r\nretry later" }),
+      reason: "branch unavailable retry later",
+    },
+    {
+      name: "a non-array getBranch",
+      arrange: (main: FakeSession) => main.setBranchFailure({ returns: { entries: [] } }),
+      reason: "getBranch() returned a non-array",
+    },
+    {
+      name: "a getBranch throwing a value with no string form",
+      arrange: (main: FakeSession) => main.setBranchFailure({ throws: Object.create(null) }),
+      reason: "the thrown value has no string form",
+    },
+    {
+      name: "a branch with a malformed entry",
+      arrange: (main: FakeSession) => main.setBranch([null as never]),
+      reason: "Cannot read properties of null (reading 'type')",
+    },
+  ]) {
+    test(`${name} launches on the current model with one diagnostic (story 8)`, async (t) => {
+      const errors = t.mock.method(console, "error", () => {});
+      const args = await launchedArgs(opus55, arrange);
+
+      assert.equal(modelOf(args), OPUS_55);
+      assert.deepEqual(
+        errors.mock.calls.map((call) => call.arguments),
+        [[
+          `[omp-automative-subagents] succession launch could not read the session branch (${reason}); launching on the current model`,
+        ]],
+      );
+    });
+  }
 });

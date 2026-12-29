@@ -22,6 +22,11 @@
 //     Passes when a tool call made inside that subagent of the omp-verify run
 //     ended with isError true and a result text containing <text>. Reads the
 //     run's evidence log.
+//   flag-form <omp-run-id> <subagent-id> <command-prefix> <text>
+//     Passes when a bash call made inside that subagent has a command that
+//     starts with <command-prefix> and has no -j or --json word, and it ended
+//     without error with a result text containing <text>. Reads the run's
+//     evidence log.
 //   await <expected-exit> <omp-run-id> <omp-await arguments>...
 //     Runs this repo's `bin/omp-await.mjs` with PI_CODING_AGENT_DIR set to the
 //     run's profile agent dir and passes when it exits <expected-exit>
@@ -90,20 +95,46 @@ async function registry(args) {
   return { check: "registry", implementation, ...outcome };
 }
 
-function refused(args) {
-  const [runId, subagent, text] = args;
-  if (!runId || !subagent || !text || args.length !== 3) usage("refused needs <omp-run-id> <subagent-id> <text>");
+/** The tool events of one subagent in a run's evidence log, each with its result text. */
+function toolEvents(runId, subagent) {
   const log = join(verifyHome, "runs", runId, "evidence", "events.jsonl");
-  const refusals = [];
+  const events = [];
   for (const line of readFileSync(log, "utf8").split("\n")) {
     if (!line) continue;
     const payload = JSON.parse(line).frame?.payload;
     const event = payload?.event;
-    if (payload?.id !== subagent || event?.type !== "tool_execution_end" || event.isError !== true) continue;
-    const body = (event.result?.content ?? []).map((part) => part?.text ?? "").join("\n");
-    if (body.includes(text)) refusals.push({ toolName: event.toolName, toolCallId: event.toolCallId, text: body.slice(0, 400) });
+    if (payload?.id !== subagent || !event?.type?.startsWith("tool_execution_")) continue;
+    events.push({ ...event, text: (event.result?.content ?? []).map((part) => part?.text ?? "").join("\n") });
   }
+  return events;
+}
+
+function refused(args) {
+  const [runId, subagent, text] = args;
+  if (!runId || !subagent || !text || args.length !== 3) usage("refused needs <omp-run-id> <subagent-id> <text>");
+  const refusals = toolEvents(runId, subagent)
+    .filter((event) => event.type === "tool_execution_end" && event.isError === true && event.text.includes(text))
+    .map((event) => ({ toolName: event.toolName, toolCallId: event.toolCallId, text: event.text.slice(0, 400) }));
   return { check: "refused", runId, subagent, text, ok: refusals.length > 0, refusals };
+}
+
+function flagForm(args) {
+  const [runId, subagent, prefix, text] = args;
+  if (!runId || !subagent || !prefix || !text || args.length !== 4) {
+    usage("flag-form needs <omp-run-id> <subagent-id> <command-prefix> <text>");
+  }
+  const events = toolEvents(runId, subagent);
+  const commands = new Map();
+  for (const event of events) {
+    const command = event.args?.command;
+    if (event.type !== "tool_execution_start" || event.toolName !== "bash" || typeof command !== "string") continue;
+    if (command.startsWith(prefix) && !/\s(-j|--json)(\s|=|$)/.test(command)) commands.set(event.toolCallId, command);
+  }
+  const calls = events
+    .filter((event) => event.type === "tool_execution_end" && commands.has(event.toolCallId))
+    .filter((event) => event.isError !== true && event.text.includes(text))
+    .map((event) => ({ toolCallId: event.toolCallId, command: commands.get(event.toolCallId).slice(0, 400) }));
+  return { check: "flag-form", runId, subagent, prefix, text, ok: calls.length > 0, calls };
 }
 
 function awaitCheck(args) {
@@ -132,6 +163,7 @@ for (const [mode, ...args] of groups) {
   let outcome;
   if (mode === "registry") outcome = await registry(args);
   else if (mode === "refused") outcome = refused(args);
+  else if (mode === "flag-form") outcome = flagForm(args);
   else if (mode === "await") outcome = awaitCheck(args);
   else usage(`unknown check ${JSON.stringify(mode)}`);
   console.log(JSON.stringify(outcome));

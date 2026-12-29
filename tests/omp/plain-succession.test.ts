@@ -12,7 +12,7 @@
  * the successor's own pane is a new one.
  */
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 
@@ -166,9 +166,10 @@ async function launchAt(
   chain: string,
   pane: string,
   newPane: string,
+  model: { provider: string; id: string } = { provider: "deepseek", id: "flash" },
 ): Promise<ExecCall> {
   setTmuxEnv(pane);
-  session.setCurrentModel({ provider: "deepseek", id: "flash" });
+  session.setCurrentModel(model);
   session.queueExecResult({ stdout: `${newPane}\n`, stderr: "", code: 0, killed: false });
   session.tick();
   await flush();
@@ -389,4 +390,23 @@ describe("the plain chain across two terms (stories 1, 7, 8, 11, 12, 13, 14)", (
     const kills = main.execCalls.filter((entry) => entry.args[0] === "kill-pane");
     assert.equal(kills.length, 1, "the pane kill stays at one exec");
   });
+});
+
+describe("the plain successor's launch model after a refusal fallback", () => {
+  for (const { fixture, current, expected } of [
+    { fixture: "sessions/print-refusal-opus", current: "claude-opus-5-5", expected: "claude-code/claude-opus-5-6" },
+    { fixture: "sessions/rpc-visible-text-sonnet", current: "claude-sonnet-5-5", expected: "claude-code/claude-sonnet-5-6" },
+    { fixture: "refusal-state/print-opus-529", current: "claude-opus-5-5", expected: "claude-code/claude-opus-5-5" },
+  ]) {
+    test(`${fixture} on ${current} launches ${expected} (stories 1, 2, 5)`, async () => {
+      const { h, main } = await plainHarness();
+      const chain = await armToBriefing(h, main);
+      await prepareLaunch(h, main, chain, 1, "main.Scribe");
+      const url = new URL(`../fixtures/${fixture}.jsonl`, import.meta.url);
+      main.setBranch(readFileSync(url, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { type: string }));
+      const call = await launchAt(h, main, chain, PANE, "%9", { provider: "claude-code", id: current });
+
+      assert.equal(call.args[call.args.indexOf("--model") + 1], expected);
+    });
+  }
 });

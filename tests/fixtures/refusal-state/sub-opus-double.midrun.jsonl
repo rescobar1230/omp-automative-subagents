@@ -1,0 +1,9 @@
+{"type":"model_change","model":"claude-code/claude-sonnet-5-6"}
+{"type":"thinking_level_change"}
+{"type":"session_init"}
+{"type":"custom","customType":"date-cwd-reminder"}
+{"type":"custom","customType":"committed-head"}
+{"type":"message","message":{"role":"user"}}
+{"type":"custom","customType":"provider_refusal","data":{"stopType":"refusal","model":"claude-sonnet-5-6"}}
+{"type":"model_change","model":"claude-code/claude-sonnet-5-5","role":"fallback","fallback":{"from":"claude-code/claude-sonnet-5-6:low"}}
+{"type":"message","message":{"role":"assistant","model":"claude-sonnet-5-6","stopReason":"error","stopDetails":{"type":"refusal"}}}

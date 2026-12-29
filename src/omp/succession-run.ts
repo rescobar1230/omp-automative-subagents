@@ -67,7 +67,7 @@ import type { ExtensionContext } from "./host.ts";
 import { supervisedImplementations, successionOwedOutcome } from "./registry.ts";
 import { errorMessage } from "./results.ts";
 import { evaluateQuietPoint, QUIET_REASON_TURN_NOT_ENDED } from "./succession-quiet.ts";
-import { cliExtensionPaths, firstPrompt, launchThinking, splitWindowArgs } from "./succession-launch.ts";
+import { cliExtensionPaths, firstPrompt, launchModel, launchThinking, splitWindowArgs } from "./succession-launch.ts";
 import {
   briefPath,
   checkBrief,
@@ -308,6 +308,37 @@ function moveToBriefing(coordinationDir: string, chain: string, now: number): vo
 }
 
 /**
+ * `launchModel` over the session branch. An unreadable branch must not block a
+ * succession. The guard covers `getBranch()` throwing or returning a non-array,
+ * and `launchModel` throwing on a malformed entry: the launch then uses the
+ * current model and writes one diagnostic. Its reason is the thrown error's
+ * message, or a fixed text for a thrown value with no string form. No branch
+ * entry is serialized into it, but what a host error message contains is not
+ * checked.
+ */
+function successorLaunchModel(
+  ctx: ExtensionContext,
+  current: { provider: string; id: string },
+): { provider: string; id: string } {
+  try {
+    const branch = ctx.sessionManager.getBranch();
+    if (!Array.isArray(branch)) throw new Error("getBranch() returned a non-array");
+    return launchModel(current, branch);
+  } catch (error) {
+    let reason: string;
+    try {
+      reason = String(errorMessage(error)).replace(/[\r\n]+/g, " ");
+    } catch {
+      reason = "the thrown value has no string form";
+    }
+    console.error(
+      `[omp-automative-subagents] succession launch could not read the session branch (${reason}); launching on the current model`,
+    );
+    return current;
+  }
+}
+
+/**
  * Briefing → launching: check the launch preconditions, issue the token and
  * open the fresh supervisor's tmux pane. The order is load-bearing: no token is
  * issued unless tmux and a model exist, and the token, `launchedAt` and the
@@ -345,6 +376,7 @@ function launchSuccessor(
     );
     return;
   }
+  const successorModel = successorLaunchModel(ctx, model);
   const issued = issueSuccessionToken({
     coordinationDir: runtime.coordinationDir,
     chain,
@@ -360,7 +392,7 @@ function launchSuccessor(
       pane,
       cwd: ctx.cwd,
       env: process.env,
-      model,
+      model: successorModel,
       thinking,
       extensions: cliExtensionPaths(process.argv, ctx.cwd),
       firstPrompt: firstPrompt({
