@@ -1265,18 +1265,36 @@ describe("the successor launch model after a refusal fallback", () => {
     });
   }
 
-  for (const { name, failure, reason } of [
-    { name: "a throwing getBranch", failure: { throws: "branch unavailable" }, reason: "branch unavailable" },
+  for (const { name, arrange, reason } of [
+    {
+      name: "a throwing getBranch",
+      arrange: (main: FakeSession) => main.setBranchFailure({ throws: "branch unavailable" }),
+      reason: "branch unavailable",
+    },
     {
       name: "a getBranch error spanning lines",
-      failure: { throws: "branch unavailable\r\nretry later" },
+      arrange: (main: FakeSession) => main.setBranchFailure({ throws: "branch unavailable\r\nretry later" }),
       reason: "branch unavailable retry later",
     },
-    { name: "a non-array getBranch", failure: { returns: { entries: [] } }, reason: "getBranch() returned a non-array" },
+    {
+      name: "a non-array getBranch",
+      arrange: (main: FakeSession) => main.setBranchFailure({ returns: { entries: [] } }),
+      reason: "getBranch() returned a non-array",
+    },
+    {
+      name: "a getBranch throwing a value with no string form",
+      arrange: (main: FakeSession) => main.setBranchFailure({ throws: Object.create(null) }),
+      reason: "the thrown value has no string form",
+    },
+    {
+      name: "a branch with a malformed entry",
+      arrange: (main: FakeSession) => main.setBranch([null as never]),
+      reason: "Cannot read properties of null (reading 'type')",
+    },
   ]) {
     test(`${name} launches on the current model with one diagnostic (story 8)`, async (t) => {
       const errors = t.mock.method(console, "error", () => {});
-      const args = await launchedArgs(opus55, (main) => main.setBranchFailure(failure));
+      const args = await launchedArgs(opus55, arrange);
 
       assert.equal(modelOf(args), OPUS_55);
       assert.deepEqual(
