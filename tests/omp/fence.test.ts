@@ -182,7 +182,7 @@ describe("owner fence under a durable stop (hand 3992, tool_call part)", () => {
 
   test("exact-owner status and subagent_ready run as single bash tool commands", async () => {
     assert.equal(await call(owner, "bash", bashCommand("subagent_handover", { action: "status", implementation: IMPL })), undefined);
-    assert.equal(await call(owner, "bash", bashCommand("subagent_ready", { handover_id: "h", generation: 1 })), undefined);
+    assert.equal(await call(owner, "bash", bashCommand("subagent_ready", { handover_id: "h", generation: 1, checkpoint: "c" })), undefined);
   });
 
   test("a bash tool command with a mutating action is blocked by the stop", async () => {
@@ -193,6 +193,8 @@ describe("owner fence under a durable stop (hand 3992, tool_call part)", () => {
 
   test("a bash command that chains anything onto a tool command stays a bash call", async () => {
     const status = bashCommand("subagent_handover", { action: "status", implementation: IMPL }).command;
+    const control = `subagent_handover status --implementation ${IMPL}`;
+    assert.equal(await call(owner, "bash", { command: control }), undefined, control);
     for (const command of [
       `${status}; touch x`,
       `${status} && touch x`,
@@ -308,28 +310,105 @@ describe("flag-form bash tool commands (issue 121)", () => {
       }
     });
 
-    test(`${label}, too many or too few positionals stay a bash call`, async () => {
+    const passes = async (commands: string[]) => {
+      for (const command of commands) assert.equal(await call(owner, "bash", { command }), undefined, command);
+    };
+    const blocked = async (commands: string[]) => {
+      for (const command of commands) assert.equal((await call(owner, "bash", { command }))?.block, true, command);
+    };
+
+    test(`${label}, every argument form omp binds is read as the tool call`, async () => {
       fenceOwner();
-      for (const command of [
-        "subagent_ready h 1 x extra",
-        "subagent_ready h 1",
+      await passes([
+        `subagent_handover status --implementation=${IMPL}`,
+        `subagent_handover --action=status --implementation='${IMPL}'`,
+        `subagent_handover --implementation ${IMPL} status`,
+        `subagent_handover --implementation ${IMPL} -- status`,
         "subagent_ready h --generation 1 --checkpoint x",
-        "subagent_adopt abc-123 extra",
-        `subagent_handover status ${IMPL}`,
-        "subagent_adopt @token.json",
-        "subagent_adopt '@token.json'",
-      ]) {
-        assert.equal((await call(owner, "bash", { command }))?.block, true, command);
-      }
+        "subagent_ready --checkpoint x h 1",
+        "subagent_ready --generation=0x1 h x",
+        `subagent_ready -j '{"handover_id":"h"}' 1 x`,
+        `subagent_ready h 1 --json='{"checkpoint":"x"}'`,
+        `${status} -j '{"reason":"r"}'`,
+        `subagent_handover --action status -j '{"action":"record"}' --implementation ${IMPL}`,
+        `subagent_handover record --implementation ${IMPL} -j '{"action":"status"}'`,
+        `subagent_handover --action record --action status --implementation ${IMPL}`,
+        `${status} --reason '--action=record'`,
+        `${status} --confirm --check-gaps a b --review-gaps=c d`,
+        `${status} --no-confirm --confirm=false --confirm true`,
+        `${status} --candidates '{"ref":"r","integrated":true}'`,
+        `${status} --totals.tests 1 --totals.passed 1 --totals.failed 0`,
+      ]);
     });
 
-    test(`${label}, a mutating or unrecognised flag-form command stays blocked`, async () => {
+    test(`${label}, inert double quotes are literal`, async () => {
       fenceOwner();
-      for (const command of [
+      await passes([
+        `subagent_handover status --implementation "${IMPL}"`,
+        `subagent_handover "status" --implementation="${IMPL}" --reason "a; b | c > d * ~ {e,f}\nnext"`,
+      ]);
+      await blocked([
+        `${status} --reason "$(touch x)"`,
+        `${status} --reason "$HOME"`,
+        `${status} --reason "\`touch x\`"`,
+        `${status} --reason "a\\"; touch x; "`,
+        `${status} --reason "a!b"`,
+        `${status} --reason "a`,
+        `${status}\r`,
+        `\n${status}`,
+        `${status}\n`,
+        `"subagent_handover" status --implementation ${IMPL}`,
+        `subagent_handover -j\n'{"action":"status","implementation":"${IMPL}"}'`,
+      ]);
+    });
+
+    test(`${label}, a command omp would not dispatch takes no exception`, async () => {
+      fenceOwner();
+      await passes([ready, status]);
+      await blocked([
+        "subagent_ready",
+        "subagent_ready h 1",
+        "subagent_ready --handover-id h --generation 1",
+        `subagent_ready -j '{"handover_id":"h","generation":1}'`,
+        `subagent_ready -j '{"handover_id":"h","generation":"x","checkpoint":"c"}'`,
+        "subagent_ready h one x",
+        "subagent_ready h '' x",
+        "subagent_ready h 1 x extra",
+        "subagent_adopt",
+        "subagent_adopt abc-123 extra",
+        `subagent_handover status ${IMPL}`,
+        `subagent_handover --implementation ${IMPL}`,
+        `${status} --reason`,
+        `${status} --confirm record`,
+        `${status} --no-confirm=true`,
+        `${status} --unknown x`,
+        `${status} -x`,
+        `${status} --totals.tests 1`,
+        `${status} --candidates '{"ref":"r"}'`,
+        `${status} -j '[1]'`,
+        `subagent_handover --implementation ${IMPL} -j '{"__proto__":{"action":"status"}}'`,
+        `${status} -j`,
+        `${status} --help`,
+        `${status} --reason -h`,
+        "subagent_adopt @token.json",
+        "subagent_adopt '@token.json'",
+        `${status} --reason @notes.json`,
+        `${status} --reason=@notes.json`,
+        `${status} -j @args.json`,
+        `${status} @args.json`,
+        `${status} -`,
+        `${status} --reason -`,
+      ]);
+    });
+
+    test(`${label}, a mutating or shell-active flag-form command stays blocked`, async () => {
+      fenceOwner();
+      await passes([ready, status]);
+      await blocked([
         `subagent_handover record --implementation ${IMPL}`,
         `subagent_handover --action record --implementation ${IMPL}`,
         `subagent_handover status --action record --implementation ${IMPL}`,
-        `${status} --implementation ${IMPL}`,
+        `${status} -j '{"action":"record"}'`,
         `${status}; touch x`,
         `${status} && touch x`,
         `${status} | tee x`,
@@ -339,7 +418,6 @@ describe("flag-form bash tool commands (issue 121)", () => {
         `${status}\ntouch x`,
         `touch x; ${status}`,
         `(${status})`,
-        `subagent_handover status --implementation "${IMPL}"`,
         `subagent_handover status --implementation $IMPL`,
         `${status} --reason $(touch x)`,
         `${status} --reason \`touch x\``,
@@ -348,20 +426,9 @@ describe("flag-form bash tool commands (issue 121)", () => {
         `${status} --reason ~`,
         `${status} --reason {a,b}`,
         `${status} --reason 'a'$HOME`,
-        `${status} --reason @notes.json`,
-        `${status} --reason '--action=record'`,
-        `${status} @args.json`,
-        `${status} -`,
-        `${status} --reason`,
-        `${status} --confirm record`,
-        `${status} extra`,
-        `${status} -j '{"action":"record"}'`,
+        `${status} # x`,
         `subagent_ready --handover-id h --generation 1 --checkpoint x > x`,
-        `subagent_ready --handover-id h --generation 1 --checkpoint "$(touch x)"`,
-      ]) {
-        const result = await call(owner, "bash", { command });
-        assert.equal(result?.block, true, command);
-      }
+      ]);
     });
   }
 });
@@ -417,6 +484,39 @@ describe("owner fence before mandate reconciliation", () => {
       command: `subagent_handover reconcile --implementation ${IMPL} --expected-revision 1 --expected-digest ${digest} --scope widen`,
     });
     assert.equal(widened?.block, true);
+  });
+
+  test("flag-form numbers are coerced as omp coerces them", async () => {
+    const reconcile = (revision: string) =>
+      `subagent_handover reconcile --implementation ${IMPL} --expected-digest ${digest} --expected-revision ${revision}`;
+    for (const revision of ["1.0", "0x1", "' 1 '", "1e0"]) {
+      assert.equal(await call(owner, "bash", { command: reconcile(revision) }), undefined, revision);
+    }
+    for (const revision of ["1.5", "''", "Infinity", "1n"]) {
+      assert.equal((await call(owner, "bash", { command: reconcile(revision) }))?.block, true, revision);
+    }
+  });
+
+  test("a numeric string in -j JSON is the number omp makes of it", async () => {
+    const command = `subagent_handover -j '${JSON.stringify({ action: "reconcile", implementation: IMPL, expected_revision: "1", expected_digest: digest })}'`;
+    assert.equal(await call(owner, "bash", { command }), undefined);
+  });
+
+  test("optional null arguments are dropped as omp drops them", async () => {
+    const reconcile = `subagent_handover reconcile --implementation ${IMPL} --expected-revision 1 --expected-digest ${digest}`;
+    for (const command of [`${reconcile} --reason null`, `${reconcile} -j '{"scope":1,"mode":null,"reason":""}'`]) {
+      const widened = command.includes('"scope"');
+      assert.equal((await call(owner, "bash", { command }))?.block, widened ? true : undefined, command);
+    }
+  });
+
+  test("a -j key omp would rename or rebuild takes no exception", async () => {
+    const status = `subagent_handover status --implementation ${IMPL}`;
+    assert.equal(await call(owner, "bash", { command: status }), undefined);
+    for (const json of ['{"\\"action\\"":"record"}', '{"candidates[0].ref":"r"}']) {
+      const command = `${status} -j '${json}'`;
+      assert.equal((await call(owner, "bash", { command }))?.block, true, command);
+    }
   });
 
   test("ordinary bash stays fenced until reconciliation", async () => {
