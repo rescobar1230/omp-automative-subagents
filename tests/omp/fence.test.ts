@@ -128,15 +128,36 @@ function disposition(h: Harness, workerId: string, runId: string) {
   return current(h).shutdown?.workers.find((entry) => entry.workerId === workerId && entry.runId === runId);
 }
 
-/** `command` chained, redirected, grouped or widened by something bash would expand. */
-function shellActiveTwins(command: string): string[] {
+/**
+ * Values for one string flag, each as omp binds it literally and as a spelling
+ * bash would chain, redirect or expand.
+ */
+const SHELL_ACTIVE_VALUES: Array<[literal: string, active: string]> = [
+  ...["; touch x", " && touch x", " | tee x", " > x", " < x", " &", "\ntouch x", " # x"].map(
+    (tail): [string, string] => [`'v${tail}'`, `v${tail}`],
+  ),
+  ["'$HOME'", "$HOME"],
+  ["'$(touch x)'", "$(touch x)"],
+  ["'`touch x`'", "`touch x`"],
+  ["'a b'", "a\\ b"],
+  ["'*'", "*"],
+  ["'~'", "~"],
+  ["'{a,b}'", "{a,b}"],
+  ["'a$HOME'", "'a'$HOME"],
+  ['"touch x"', '"$(touch x)"'],
+  ['"HOME"', '"$HOME"'],
+  ['"a b"', '"a!b"'],
+  ['"a"', '"a'],
+];
+
+/** `[accepted, shell-active twin]` commands; `flag` is a string flag the tool of `command` has. */
+function shellActiveTwins(command: string, flag: "--reason" | "--summary"): Array<[string, string]> {
   return [
-    ...["; touch x", " && touch x", " | tee x", " > x", " < x", " &", "\ntouch x", " # x"].map((tail) => command + tail),
-    ...["$HOME", "$(touch x)", "`touch x`", "a\\ b", "*", "~", "{a,b}", "'a'$HOME", '"$(touch x)"', '"$HOME"', '"a!b"', '"a'].map(
-      (value) => `${command} --reason ${value}`,
+    ...SHELL_ACTIVE_VALUES.map(
+      ([literal, active]): [string, string] => [`${command} ${flag} ${literal}`, `${command} ${flag} ${active}`],
     ),
-    `touch x; ${command}`,
-    `(${command})`,
+    [command, `touch x; ${command}`],
+    [command, `(${command})`],
   ];
 }
 
@@ -150,6 +171,16 @@ function call(session: FakeSession, toolName: string, input: Record<string, unkn
   callCount += 1;
   const event: ToolCallEvent = { toolName, toolCallId: `tc-${callCount}`, input };
   return session.fire("tool_call", event);
+}
+
+/** Every accepted command passes the fence and every twin is blocked; all misses are reported. */
+async function assertTwins(session: FakeSession, twins: Array<[string, string]>) {
+  const wrong: string[] = [];
+  for (const [accepted, twin] of twins) {
+    if ((await call(session, "bash", { command: accepted })) !== undefined) wrong.push(`refused: ${accepted}`);
+    if ((await call(session, "bash", { command: twin }))?.block !== true) wrong.push(`passed: ${twin}`);
+  }
+  assert.deepEqual(wrong, []);
 }
 
 describe("owner fence under a durable stop (hand 3992, tool_call part)", () => {
@@ -205,11 +236,10 @@ describe("owner fence under a durable stop (hand 3992, tool_call part)", () => {
 
   test("a bash command that chains anything onto a tool command stays a bash call", async () => {
     const mixed = `subagent_handover status -j "{}" --implementation=${IMPL}`;
-    assert.equal(await call(owner, "bash", { command: mixed }), undefined, mixed);
-    for (const command of [...shellActiveTwins(mixed), `subagent_handover -j "$(touch x)" status --implementation=${IMPL}`]) {
-      const result = await call(owner, "bash", { command });
-      assert.equal(result?.block, true, command);
-    }
+    await assertTwins(owner, [
+      ...shellActiveTwins(mixed, "--reason"),
+      [mixed, `subagent_handover status -j "$(touch x)" --implementation=${IMPL}`],
+    ]);
   });
 
   test("status for another implementation does not take the exact-owner exception", async () => {
@@ -362,15 +392,12 @@ describe("flag-form bash tool commands (issue 121)", () => {
 
     test(`${label}, shell-active twins of accepted commands stay bash calls`, async () => {
       fenceOwner();
-      for (const command of [
-        `subagent_handover status --implementation "${IMPL}"`,
-        `subagent_handover status --implementation=${IMPL}`,
-        `subagent_handover status -j '{"reason":"r"}' --implementation ${IMPL}`,
-        "subagent_ready h --generation=1 --checkpoint x",
-      ]) {
-        await passes([command]);
-        await blocked(shellActiveTwins(command));
-      }
+      await assertTwins(owner, [
+        ...shellActiveTwins(`subagent_handover status --implementation "${IMPL}"`, "--reason"),
+        ...shellActiveTwins(`subagent_handover status --implementation=${IMPL}`, "--reason"),
+        ...shellActiveTwins(`subagent_handover status -j '{"confirm":true}' --implementation ${IMPL}`, "--reason"),
+        ...shellActiveTwins("subagent_ready h --generation=1 --checkpoint x", "--summary"),
+      ]);
     });
 
     test(`${label}, a root __parseError marker takes no exception`, async () => {
@@ -434,33 +461,14 @@ describe("flag-form bash tool commands (issue 121)", () => {
       ]);
     });
 
-    test(`${label}, a mutating or shell-active flag-form command stays blocked`, async () => {
+    test(`${label}, a mutating flag-form command stays blocked`, async () => {
       fenceOwner();
-      await passes(["subagent_ready h --generation=1 --checkpoint x", `subagent_handover status --implementation="${IMPL}"`]);
+      await passes([`subagent_handover status --implementation="${IMPL}"`]);
       await blocked([
         `subagent_handover record --implementation ${IMPL}`,
         `subagent_handover --action record --implementation ${IMPL}`,
         `subagent_handover status --action record --implementation ${IMPL}`,
         `${status} -j '{"action":"record"}'`,
-        `${status}; touch x`,
-        `${status} && touch x`,
-        `${status} | tee x`,
-        `${status} > x`,
-        `${status} < x`,
-        `${status} &`,
-        `${status}\ntouch x`,
-        `touch x; ${status}`,
-        `(${status})`,
-        `subagent_handover status --implementation $IMPL`,
-        `${status} --reason $(touch x)`,
-        `${status} --reason \`touch x\``,
-        `${status} --reason a\\ b`,
-        `${status} --reason *`,
-        `${status} --reason ~`,
-        `${status} --reason {a,b}`,
-        `${status} --reason 'a'$HOME`,
-        `${status} # x`,
-        `subagent_ready --handover-id h --generation 1 --checkpoint x > x`,
       ]);
     });
   }
